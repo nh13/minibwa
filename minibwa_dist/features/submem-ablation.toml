@@ -1,0 +1,6 @@
+output = "conditional"
+condition = "--max-sub-occ or --min-sub-occ is set"
+negative = "align the chrM fixture with neither flag; SAM must be byte-identical to stock"
+summary = "expose --max-sub-occ and --min-sub-occ ablation flags"
+tests = ["test/submem-ablation-args.sh"]
+upstream = { pr = 12, status = "rejected" }

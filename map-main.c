@@ -9,6 +9,8 @@
 #include "kthread.h"
 #include "ketopt.h"
 
+#define MB_MAX_PEN_CLIP 32767 // upper bound for -L
+
 typedef struct {
 	int32_t n_fp, n_threads;
 	int64_t n_base, n_seq;
@@ -341,6 +343,7 @@ static int usage(FILE *fp, const mb_opt_t *opt)
 	fprintf(fp, "    -O INT1[,INT2]   gap open penalty [%d,%d]\n", opt->q, opt->q2);
 	fprintf(fp, "    -E INT1[,INT2]   gap extension penalty [%d,%d]\n", opt->e, opt->e2);
 	fprintf(fp, "    -s INT           suppress alignment with DP score lower than INT*{-A} [%d]\n", opt->min_dp_max);
+	fprintf(fp, "    -L INT[,INT]     5'/3' soft-clip penalty (extend through noisy ends if `mqe + end_bonus + L > max`) [%d,%d]\n", opt->pen_clip5, opt->pen_clip3);
 	fprintf(fp, "  Paired-end:\n");
 	fprintf(fp, "    -P               skip pairing and mate resuce\n");
 	fprintf(fp, "    --rescue=INT     mate rescue for up to INT candidates; 0 to skip rescue [%d]\n", opt->max_rescue);
@@ -372,7 +375,7 @@ static inline void yes_or_no(mb_opt_t *opt, uint64_t flag, int long_idx, const c
 
 int main_map(int argc, char *argv[])
 {
-	const char *opt_str = "x:o:k:c:m:p:A:B:U:b:O:E:t:K:N:PyYR:aul:w:W:g:5s:";
+	const char *opt_str = "x:o:k:c:m:p:A:B:U:b:O:E:L:t:K:N:PyYR:aul:w:W:g:5s:";
 	int32_t c;
 	mb_idx_t *idx;
 	mb_opt_t mo;
@@ -415,6 +418,24 @@ int main_map(int argc, char *argv[])
 		else if (c == '5') mo.flag |= MB_F_PRIMARY5;
 		else if (c == 'P') mo.flag |= MB_F_NO_PAIRING;
 		else if (c == 's') mo.min_dp_max = atoi(o.arg);
+		else if (c == 'L') {
+			long l5, l3;
+			char *s0;
+			int bad;
+			l5 = l3 = strtol(o.arg, &s, 10);
+			bad = (s == o.arg);
+			if (*s == ',') {
+				s0 = s + 1;
+				l3 = strtol(s0, &s, 10);
+				bad |= (s == s0);
+			}
+			bad |= (*s != '\0');
+			if (bad || l5 < 0 || l5 > MB_MAX_PEN_CLIP || l3 < 0 || l3 > MB_MAX_PEN_CLIP) { // bounded so end_bonus + L cannot overflow
+				fprintf(stderr, "[ERROR] -L expects INT[,INT] with each value in [0, %d]; got '%s'\n", MB_MAX_PEN_CLIP, o.arg);
+				return 1;
+			}
+			mo.pen_clip5 = l5, mo.pen_clip3 = l3;
+		}
 		else if (c == 'o') fn_out = o.arg;
 		else if (c == 't') mo.n_thread = atoi(o.arg);
 		else if (c == 'R') rg_line = o.arg;

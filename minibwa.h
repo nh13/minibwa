@@ -36,6 +36,13 @@
 
 #define MB_CIGAR_STR  "MIDNSHP=XB"
 
+/*
+ * mb_opt_t is part of the library's ABI. Callers allocate it themselves (on the
+ * stack in api-test/ex-*.c) and mb_opt_init() fills it in without checking its
+ * size or version. New fields are to be appended at the end of the struct, but
+ * that still changes its size, so a program that uses the library must be
+ * rebuilt against the matching minibwa.h whenever libminibwa.a changes.
+ */
 typedef struct {
 	uint64_t flag;
 	// seeding options
@@ -63,6 +70,7 @@ typedef struct {
 	int32_t q, q2;    // gap open, long gap open
 	int32_t e, e2;    // gap extension, long gap extension
 	int32_t end_bonus;
+	int32_t pen_clip5, pen_clip3; // 5'/3' soft-clip penalty (bwa-mem `-L`); extend-to-end is preferred to clipping iff mqe+end_bonus+pen_clip > max (a tie clips)
 	int32_t min_dp_max; // min_dp_max*a is the min score
 	int32_t zdrop;
 	int32_t zdrop_inv;

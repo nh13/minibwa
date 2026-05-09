@@ -1,0 +1,6 @@
+output = "conditional"
+condition = "-L is set"
+negative = "align the chrM fixture without -L; SAM must be byte-identical to stock"
+summary = "5'/3' soft-clip penalty (-L)"
+tests = ["test/test-soft-clip-penalty.sh"]
+upstream = { pr = 13, status = "rejected" }

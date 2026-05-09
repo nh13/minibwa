@@ -1,0 +1,6 @@
+output = "conditional"
+condition = "--meth is set"
+negative = "align the chrM fixture without --meth; SAM must be byte-identical to stock"
+summary = "emit Bismark-compatible XR/XG/XM tags"
+tests = ["test/test-meth-tag*.sh"]
+upstream = { pr = 15, status = "open" }

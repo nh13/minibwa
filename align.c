@@ -326,10 +326,12 @@ static inline int32_t max_bw_from_mm(const mb_opt_t *opt, int32_t mm)
 }
 
 static void mb_align_pair(void *km, const mb_opt_t *opt, int qlen, const uint8_t *qseq, int tlen, const uint8_t *tseq,
-						  const int8_t *mat, int w, int end_bonus, int zdrop, int ksw_flag, ksw_extz_t *ez)
+						  const int8_t *mat, int w, int end_bonus, int pen_clip, int zdrop, int ksw_flag, ksw_extz_t *ez)
 {
 	const int max_bw_adj_len = 100; // don't adjust bandwidth if sequences are too long
 	int32_t j, n_mm = -1;
+	int eff_end_bonus = end_bonus + pen_clip; // the kernels use end_bonus numerically, including the lr preset's -1
+	int32_t ug_pen = 0, ug_score = 0, ug_max = 0, ug_max_q = -1; // ungapped to-end candidate that only the penalty made acceptable
 	if ((opt->b_ts != 0 && opt->b != opt->b_ts) || (opt->flag&MB_F_METH))
 		ksw_flag |= KSW_EZ_GENERIC_SC;
 	if ((ksw_flag & KSW_EZ_EXTZ_ONLY) && tlen >= qlen) { // ungapped extension
@@ -341,10 +343,15 @@ static void mb_align_pair(void *km, const mb_opt_t *opt, int qlen, const uint8_t
 		}
 		if (n_mm <= 2) {
 			ez->mqe = ez->score, ez->mqe_t = qlen - 1;
-			if (ez->mqe + end_bonus >= ez->max) {
+			if (ez->mqe + end_bonus >= ez->max) { // unchanged from no penalty
 				ez->reach_end = 1;
 				ez->cigar = ksw_push_cigar(km, &ez->n_cigar, &ez->m_cigar, ez->cigar, MB_CIGAR_MATCH, qlen);
 				return;
+			} else if (ez->mqe + eff_end_bonus >= ez->max) {
+				// Acceptable only because of the penalty. A gapped extension may also
+				// reach the end with a better score, so run the DP first and fall back
+				// to this one only if the DP does not reach the end (see below).
+				ug_pen = 1, ug_score = ez->score, ug_max = ez->max, ug_max_q = ez->max_q;
 			}
 		}
 	} else if (qlen == tlen && !(ksw_flag & KSW_EZ_EXTZ_ONLY)) { // ungapped alignment
@@ -370,10 +377,20 @@ static void mb_align_pair(void *km, const mb_opt_t *opt, int qlen, const uint8_t
 		ksw_reset_extz(ez);
 		ez->zdropped = 1;
 	} else if (opt->q == opt->q2 && opt->e == opt->e2) { // affine gap
-		ksw_extz2_sse(km, qlen, qseq, tlen, tseq, 5, mat, opt->q, opt->e, w, zdrop * opt->a, end_bonus, ksw_flag, ez);
+		ksw_extz2_sse(km, qlen, qseq, tlen, tseq, 5, mat, opt->q, opt->e, w, zdrop * opt->a, eff_end_bonus, ksw_flag, ez);
 	} else { // dual affine gap
-		ksw_extd2_sse(km, qlen, qseq, tlen, tseq, 5, mat, opt->q, opt->e, opt->q2, opt->e2, w, zdrop * opt->a, end_bonus, ksw_flag, ez);
+		ksw_extd2_sse(km, qlen, qseq, tlen, tseq, 5, mat, opt->q, opt->e, opt->q2, opt->e2, w, zdrop * opt->a, eff_end_bonus, ksw_flag, ez);
 		//fprintf(stderr, "D2\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", tlen, qlen, !!(ksw_flag&KSW_EZ_EXTZ_ONLY), ez->max_t, ez->max_q, ez->max, ez->zdropped);
+	}
+	// The ungapped path lies on diagonal 0, inside any band, so a DP that reaches
+	// the end scores at least ug_score there and is kept. Otherwise extend
+	// ungapped to the end when it is within the penalty of the DP's local max.
+	if (ug_pen && !ez->reach_end && ug_score + eff_end_bonus >= (ez->max > ug_max? ez->max : ug_max)) {
+		ksw_reset_extz(ez);
+		ez->score = ez->mqe = ug_score, ez->mqe_t = qlen - 1;
+		ez->max = ug_max, ez->max_q = ez->max_t = ug_max_q;
+		ez->reach_end = 1;
+		ez->cigar = ksw_push_cigar(km, &ez->n_cigar, &ez->m_cigar, ez->cigar, MB_CIGAR_MATCH, qlen);
 	}
 	if (kom_dbg_flag & MB_DBG_ALN_SEQ) {
 		int i;
@@ -553,6 +570,9 @@ static void mb_align1(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qle
 	int64_t ts0, te0, ts1, te1, ts, te; // ts0/te0: range of extracted sequence; ts1/te1: range of alignment; ts/te: moving temporary
 	int32_t qs0, qe0, qs1, qe1, qs, qe;
 	int8_t mat[25];
+	// -L names the read's 5'/3' ends; on the reverse strand the query is reverse-complemented, so the left extension reaches the 3' end
+	const int32_t pen_clip_l = rev? opt->pen_clip3 : opt->pen_clip5;
+	const int32_t pen_clip_r = rev? opt->pen_clip5 : opt->pen_clip3;
 
 	is_sr = mb_is_sr_mode(opt, qlen);
 	max_back = is_sr? 0 : 10; // for long reads, allow up to 10bp "edges" from chain ends
@@ -594,10 +614,10 @@ static void mb_align1(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qle
 	if (is_sr) {
 		qs0 = 0, qe0 = qlen;
 		l = qs;
-		l += l * opt->a + opt->end_bonus > opt->q? (l * opt->a + opt->end_bonus - opt->q) / opt->e : 0;
+		l += l * opt->a + opt->end_bonus + pen_clip_l > opt->q? (l * opt->a + opt->end_bonus + pen_clip_l - opt->q) / opt->e : 0;
 		ts0 = ts - l > 0? ts - l : 0;
 		l = qlen - qe;
-		l += l * opt->a + opt->end_bonus > opt->q? (l * opt->a + opt->end_bonus - opt->q) / opt->e : 0;
+		l += l * opt->a + opt->end_bonus + pen_clip_r > opt->q? (l * opt->a + opt->end_bonus + pen_clip_r - opt->q) / opt->e : 0;
 		te0 = te + l < mi->l2b->ctg[tid].len? te + l : mi->l2b->ctg[tid].len;
 	} else {
 		// compute ts0 and qs0
@@ -610,7 +630,7 @@ static void mb_align1(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qle
 			l = qs < opt->max_gap? qs : opt->max_gap;
 			qs1 = qs1 > qs - l? qs1 : qs - l;
 			qs0 = qs0 < qs1? qs0 : qs1; // at least include qs0
-			l += l * opt->a > opt->q? (l * opt->a - opt->q) / opt->e : 0;
+			l += l * opt->a + pen_clip_l > opt->q? (l * opt->a + pen_clip_l - opt->q) / opt->e : 0; // -L: the penalty pays for a longer deletion
 			l = l < opt->max_gap? l : opt->max_gap;
 			l = l < ts? l : ts;
 			ts1 = ts1 > ts - l? ts1 : ts - l;
@@ -625,7 +645,7 @@ static void mb_align1(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qle
 			l = qlen - qe < opt->max_gap? qlen - qe : opt->max_gap;
 			qe1 = qe1 < qe + l? qe1 : qe + l;
 			qe0 = qe0 > qe1? qe0 : qe1; // at least include qe0
-			l += l * opt->a > opt->q? (l * opt->a - opt->q) / opt->e : 0;
+			l += l * opt->a + pen_clip_r > opt->q? (l * opt->a + pen_clip_r - opt->q) / opt->e : 0;
 			l = l < opt->max_gap? l : opt->max_gap;
 			l = l < mi->l2b->ctg[tid].len - te? l : mi->l2b->ctg[tid].len - te;
 			te1 = te1 < te + l? te1 : te + l;
@@ -641,7 +661,7 @@ static void mb_align1(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qle
 		l2b_getseq(mi->l2b, tid, ts0, ts, tseq);
 		mb_seq_rev(qs - qs0, qseq);
 		mb_seq_rev(ts - ts0, tseq);
-		mb_align_pair(km, opt, qs - qs0, qseq, ts - ts0, tseq, mat, bw, opt->end_bonus, r->split_inv? opt->zdrop_inv : opt->zdrop, ksw_flag|KSW_EZ_EXTZ_ONLY|KSW_EZ_RIGHT|KSW_EZ_REV_CIGAR, ez);
+		mb_align_pair(km, opt, qs - qs0, qseq, ts - ts0, tseq, mat, bw, opt->end_bonus, pen_clip_l, r->split_inv? opt->zdrop_inv : opt->zdrop, ksw_flag|KSW_EZ_EXTZ_ONLY|KSW_EZ_RIGHT|KSW_EZ_REV_CIGAR, ez);
 		if (ez->n_cigar > 0) {
 			mb_append_cigar(r, ez->n_cigar, ez->cigar);
 			r->p->dp_score += ez->reach_end? ez->mqe : ez->max;
@@ -686,10 +706,10 @@ static void mb_align1(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qle
 			// perform alignment
 			qseq = &qseq0[rev][qs];
 			l2b_getseq(mi->l2b, tid, ts, te, tseq);
-			mb_align_pair(km, opt, qe - qs, qseq, te - ts, tseq, mat, bw1, -1, opt->zdrop, ksw_flag|KSW_EZ_APPROX_MAX, ez); // first pass: with approximate Z-drop
+			mb_align_pair(km, opt, qe - qs, qseq, te - ts, tseq, mat, bw1, -1, 0, opt->zdrop, ksw_flag|KSW_EZ_APPROX_MAX, ez); // first pass: with approximate Z-drop
 			// test Z-drop and inversion Z-drop
 			if ((zdrop_code = mm_test_zdrop(km, opt, qseq, tseq, ez->n_cigar, ez->cigar, mat, is_sr)) != 0)
-				mb_align_pair(km, opt, qe - qs, qseq, te - ts, tseq, mat, bw1, -1, zdrop_code == 2? opt->zdrop_inv : opt->zdrop, ksw_flag, ez); // second pass: lift approximate
+				mb_align_pair(km, opt, qe - qs, qseq, te - ts, tseq, mat, bw1, -1, 0, zdrop_code == 2? opt->zdrop_inv : opt->zdrop, ksw_flag, ez); // second pass: lift approximate
 			if (kom_dbg_flag & MB_DBG_AN_POS) fprintf(stderr, "AD\t%d\t%ld\t%ld\t%d\t%d\t%d\t%d\n", r->as, (long)ts, (long)te, qs, qe, zdrop_code, ez->zdropped);
 			// update CIGAR
 			if (ez->n_cigar > 0)
@@ -731,7 +751,7 @@ static void mb_align1(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qle
 	if (!dropped && qe < qe0 && te < te0) { // right extension
 		qseq = &qseq0[rev][qe];
 		l2b_getseq(mi->l2b, tid, te, te0, tseq);
-		mb_align_pair(km, opt, qe0 - qe, qseq, te0 - te, tseq, mat, bw, opt->end_bonus, opt->zdrop, ksw_flag|KSW_EZ_EXTZ_ONLY, ez);
+		mb_align_pair(km, opt, qe0 - qe, qseq, te0 - te, tseq, mat, bw, opt->end_bonus, pen_clip_r, opt->zdrop, ksw_flag|KSW_EZ_EXTZ_ONLY, ez);
 		if (ez->n_cigar > 0) {
 			mb_append_cigar(r, ez->n_cigar, ez->cigar);
 			r->p->dp_score += ez->reach_end? ez->mqe : ez->max;
@@ -788,7 +808,7 @@ static int mb_align1_inv(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int 
 	mb_seq_rev(tl, tseq);
 	if (score < opt->min_dp_max * opt->a) goto end_align1_inv;
 	q_off = ql - (q_off + 1), t_off = tl - (t_off + 1);
-	mb_align_pair(km, opt, ql - q_off, qseq + q_off, tl - t_off, tseq + t_off, mat, (int)(opt->bw * 1.5), -1, opt->zdrop, KSW_EZ_EXTZ_ONLY, ez);
+	mb_align_pair(km, opt, ql - q_off, qseq + q_off, tl - t_off, tseq + t_off, mat, (int)(opt->bw * 1.5), -1, 0, opt->zdrop, KSW_EZ_EXTZ_ONLY, ez);
 	if (ez->n_cigar == 0) goto end_align1_inv; // should never be here
 	mb_append_cigar(r_inv, ez->n_cigar, ez->cigar);
 	r_inv->p->dp_score = ez->max;

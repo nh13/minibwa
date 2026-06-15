@@ -1,0 +1,5 @@
+# Comments and one test only: the align.c hunk replaces a TODO with the explanation.
+output = "identical"
+summary = "a --meth CI test; documents the mb_align1_inv strand flip and b_ts (comments only)"
+tests = ["test/test-meth-align.sh"]
+upstream = { pr = 19, status = "rejected" }

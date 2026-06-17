@@ -1,0 +1,9 @@
+# The gain depends on input size. This and parallel-encode can only save the time when no
+# mapping is running, which is fixed: 8% of the run with 2 mini-batches, 4.55% with 4.
+# Measured on c8g.4xlarge at -t 16 (rep spread 0.02-0.20%):
+#   2 batches +3.66pp | 4 (wgs-1M default) +3.72pp | 7 +2.30pp | 13 +1.13pp
+#   31 +0.04pp | 61 -0.06pp | wgs-5M default, 15 batches, +1.09pp
+# Above about 31 batches (3.1 Gbp, 10M pairs) it is gone, so always quote the size.
+output = "identical"
+summary = "format SAM/PAF records with inline appenders; with parallel-encode worth +3.7 pp at the default -K on wgs-1M but ~0 above ~10M pairs (input-size dependent, see notes)"
+upstream = { pr = 32, status = "rejected" }

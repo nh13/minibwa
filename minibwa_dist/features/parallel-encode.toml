@@ -1,0 +1,5 @@
+# Moves work rather than removing it: total CPU is unchanged (medians 102.9-104.4 s either
+# way). See inline-appenders for how the gain depends on input size.
+output = "identical"
+summary = "format SAM/PAF in the mapping step instead of the output thread; relocates work rather than removing it, so it pays only on inputs small enough to be starvation-bound"
+upstream = { pr = 33, status = "open" }

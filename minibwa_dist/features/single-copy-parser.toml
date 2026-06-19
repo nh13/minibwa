@@ -1,0 +1,6 @@
+# Removes a copy instead of moving it to another thread, so it reduces total work.
+# Not confirmed at production scale.
+output = "identical"
+summary = "read FASTQ records with a single copy instead of two; 0.67-1.24 pp whole-stack ladder increment"
+tests = ["test/fr-fastq/test-*.sh"]
+upstream = { status = "unsubmitted" }

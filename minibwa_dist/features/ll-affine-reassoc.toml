@@ -1,0 +1,3 @@
+output = "identical"
+summary = "reassociate the affine-gap recurrence in ksw2_ll for arm64"
+upstream = { pr = 37, status = "rejected" }

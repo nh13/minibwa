@@ -1,0 +1,8 @@
+# Inert without ALT contigs, so only these suites run its code. It touches nine files that
+# other features also change, so it stays last.
+output = "conditional"
+condition = "the index has ALT contigs"
+negative = "align the chrM fixture (no ALT contigs); SAM must be byte-identical to stock"
+summary = "ALT-aware mapping via post-extension liftover groups"
+tests = ["test/altlg/test-*.sh"]
+upstream = { status = "unsubmitted" }

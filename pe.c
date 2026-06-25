@@ -16,7 +16,7 @@ static inline int mb_insert_dir(const mb_hit_t *h0, const mb_hit_t *h1, int64_t 
 	return ((int32_t)h0->rev << 1 | (int32_t)h1->rev) ^ (p0 < p1? 0 : 3);
 }
 
-/* ALT liftover-group (Hook C): true iff two hits are DISTINCT lifted groups --
+/* ALT liftover-group (cross-group guard): true iff two hits are DISTINCT lifted groups --
  * both liftable, but sharing NO lifted sub-interval within lift_tol (different
  * primary contigs, opposite lifted strands, or all sub-placement pairs > lift_tol
  * apart -- i.e. real paralogs).  Used to STOP the chimeric demotion from
@@ -438,7 +438,7 @@ static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t
 				ht.tid = h0->tid;
 				/* Stamp is_alt from the contig: mb_matesw_align memset(h,0) cleared
 				 * it, and a mate rescued onto an ALT contig must be visible to the
-				 * liftover-group reconciliation (Hook A), else grouping is blind to
+				 * liftover-group reconciliation (post-rescue regroup), else grouping is blind to
 				 * exactly the reads mate rescue exists to recover.  Mirrors the stamp
 				 * mb_gen_hit applies to seeded hits. */
 				ht.is_alt = l2b->ctg[ht.tid].is_alt;
@@ -583,7 +583,7 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 				}
 				mb_hit_sort(km, &n_hit[r], hit[r]);
 				mb_set_parent(km, opt->mask_level, opt->mask_len, n_hit[r], hit[r], sub_diff, 0);
-				/* Hook A (ALT liftover-group): mate rescue zeroed the suboptimal
+				/* post-rescue regroup (ALT liftover-group): mate rescue zeroed the suboptimal
 				 * fields (:481) and mb_set_parent re-derived `parent` with no group
 				 * knowledge, wiping the SE-path reconciliation for THIS read.  Re-
 				 * impose liftover groups before mb_set_mapq consumes the group-scoped
@@ -687,7 +687,7 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 				h[r]->parent = h[r]->id; // already set above unless h[r] was two levels down
 				p->mapq = 0;
 			}
-			/* Hook C gate (ALT liftover-group): only consult lifted placement when
+			/* cross-group guard gate (ALT liftover-group): only consult lifted placement when
 			 * this mate actually has ALT hits, so a reference with no .alt loaded is
 			 * byte-identical (mb_any_alt is false => no behavior change). */
 			int r_any_alt = mb_any_alt(n_hit[r], hit[r]);
@@ -696,7 +696,7 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 				mb_hit_t *p = &hit[r][i];
 				if (q != p && p->id == p->parent) { // p is a chimeric hit that is not h[r]
 					int32_t j, ol = p->qe <= q->qs || p->qs >= q->qe? 0 : (p->qe < q->qe? p->qe : q->qe) - (p->qs > q->qs? p->qs : q->qs);
-					/* Hook C (ALT liftover-group): the demotion below collapses `p`
+					/* cross-group guard (ALT liftover-group): the demotion below collapses `p`
 					 * under the pair-hit `q` by QUERY overlap alone.  When `p` and `q`
 					 * are co-located copies (same lifted group) the demotion is
 					 * correct -- the ALT twin SHOULD become secondary.  But when they

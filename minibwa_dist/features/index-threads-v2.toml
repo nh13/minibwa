@@ -1,0 +1,6 @@
+# The suite checks that the OpenMP parallelisation stays inside mb_bwt_libsais. Losing it
+# would only make indexing slower, which byte identity cannot see.
+output = "identical"
+summary = "parallelize the SA-to-BWT pipeline (OpenMP, gated on the existing LIBSAIS_OPENMP probe)"
+tests = ["test/index-threads/test-*.sh"]
+upstream = { status = "unsubmitted" }

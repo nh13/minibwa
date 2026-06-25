@@ -798,6 +798,7 @@ static int mb_align1_inv(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int 
 	r_inv->inv = 1;
 	r_inv->rev = !r1->rev;
 	r_inv->tid = r1->tid;
+	r_inv->is_alt = r1->is_alt; // same target as r1 (checked above), so the same ALT class
 	if (r_inv->rev == 0) {
 		r_inv->qs = r2->qe + q_off;
 		r_inv->qe = r_inv->qs + ez->max_q + 1;

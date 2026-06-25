@@ -199,6 +199,7 @@ void mb_fmt_sam(void *km, kstring_t *s, const l2b_t *l2b, const mb_bseq1_t *t, i
 	int this_tid = -1, this_pos = -1;
 	const mb_hit_t *h = hit[seg_idx], *r_prev = NULL, *r_next;
 	const mb_hit_t *r = n_h > 0 && hit_idx < n_h && hit_idx >= 0? &h[hit_idx] : NULL;
+	int64_t rec_flag = opt->flag; // per-record clipping/SEQ decision; see below
 
 	assert(n_seg == 1 || n_seg == 2);
 
@@ -234,9 +235,13 @@ void mb_fmt_sam(void *km, kstring_t *s, const l2b_t *l2b, const mb_bseq1_t *t, i
 			kom_sprintf_lite(s, "\t%s\t%d\t0\t*", l2b->ctg[this_tid].name, this_pos+1);
 		} else kom_sprintf_lite(s, "\t*\t0\t0\t*");
 	} else {
+		/* --alt-records writes an ALT hit's full read in SEQ (below), so its CIGAR
+		 * must soft-clip: a hard clip would leave CIGAR and SEQ lengths unequal.
+		 * Folding the decision into the flag word keeps the two in step. */
+		if ((opt->flag & MB_F_ALT_RECORDS) && r->is_alt) rec_flag |= MB_F_SUPP_SOFT;
 		this_tid = r->tid, this_pos = r->ts;
 		kom_sprintf_lite(s, "\t%s\t%d\t%d\t", l2b->ctg[r->tid].name, r->ts+1, r->mapq);
-		write_sam_cigar(s, flag, 0, t->l_seq, r, opt->flag);
+		write_sam_cigar(s, flag, 0, t->l_seq, r, rec_flag);
 	}
 
 	// write mate positions
@@ -274,7 +279,7 @@ void mb_fmt_sam(void *km, kstring_t *s, const l2b_t *l2b, const mb_bseq1_t *t, i
 		if (t->qual) sam_write_sq(s, t->qual, t->l_seq, 0, 0);
 		else kom_sprintf_lite(s, "*");
 	} else {
-		if ((flag & 0x900) == 0 || (opt->flag & MB_F_SUPP_SOFT)) {
+		if ((flag & 0x900) == 0 || (rec_flag & MB_F_SUPP_SOFT)) {
 			sam_write_sq(s, t->seq, t->l_seq, r->rev, r->rev);
 			kom_sprintf_lite(s, "\t");
 			if (t->qual) sam_write_sq(s, t->qual, t->l_seq, r->rev, 0);

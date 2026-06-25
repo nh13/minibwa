@@ -244,6 +244,74 @@ int mb_places_colocate(const mb_place_t *a, const mb_place_t *b, int lift_tol)
 	return 0;
 }
 
+/* Primary boundary positions that ALT boundary position `p` (a point between
+ * bases, 0..len) of ALT contig `ctg` can correspond to, on `pri_tid` and block
+ * strand `blk_rev`, within `tol` bp.  `target` is a primary boundary position;
+ * returns 1 iff it is within `tol` of one of:
+ *   - the extrapolated lift of `p` through a block whose ALT span lies within
+ *     `tol` of `p` (an exact twin, or one clipped a few bases past a block edge);
+ *   - the primary interval between two consecutive blocks that `p` falls
+ *     between (within `tol`).  This is the gap an .alt indel opens: a deletion
+ *     (primary bases with no ALT counterpart) or an insertion hole (ALT bases
+ *     with no primary counterpart).  Which side of such a gap the aligner put
+ *     the indel on is arbitrary, so a twin may sit anywhere across it. */
+static int mb_alt_bound_near(const l2b_ctg_t *ctg, int64_t p, int64_t pri_tid, int blk_rev, int64_t target, int tol)
+{
+	uint32_t b;
+	for (b = 0; b < ctg->n_lift; ++b) {
+		const l2b_lift_t *x = &ctg->lift[b];
+		if ((int64_t)x->pri_tid != pri_tid || (int)x->rev != blk_rev) continue;
+		if (p >= (int64_t)x->alt_st - tol && p <= (int64_t)x->alt_en + tol) {
+			int64_t pt = !x->rev? (int64_t)x->pri_st + (p - (int64_t)x->alt_st)
+			                    : (int64_t)x->pri_en - (p - (int64_t)x->alt_st);
+			if (target >= pt - tol && target <= pt + tol) return 1;
+		}
+		if (b + 1 < ctg->n_lift) {
+			const l2b_lift_t *y = &ctg->lift[b + 1];
+			int64_t e, t, lo, hi;
+			if ((int64_t)y->pri_tid != pri_tid || (int)y->rev != blk_rev) continue;
+			if (y->alt_st < x->alt_en) continue;   /* overlapping blocks: no gap */
+			if (p < (int64_t)x->alt_en - tol || p > (int64_t)y->alt_st + tol) continue;
+			e = !x->rev? (int64_t)x->pri_en : (int64_t)x->pri_st;  /* x's end boundary */
+			t = !x->rev? (int64_t)y->pri_st : (int64_t)y->pri_en;  /* y's start boundary */
+			lo = e < t? e : t, hi = e < t? t : e;
+			if (target >= lo - tol && target <= hi + tol) return 1;
+		}
+	}
+	return 0;
+}
+
+/* Is ALT hit `h` locally supported, through its own lift blocks, as an
+ * alternate placement of the primary footprint `pj` (a non-ALT hit's
+ * placement)?  Used to fold an ALT twin onto a primary hit when the exact
+ * per-base lift could not co-locate them (mb_reconcile_alt step 2b): an .alt
+ * indel next to the twin displaces its lifted start, or the twin sits in an
+ * insertion hole and does not lift at all.  Support requires the matching
+ * primary strand and one footprint end of `h`, lifted through the blocks at or
+ * next to it (mb_alt_bound_near), landing within `tol` of the corresponding end
+ * of `pj`.  The whole primary span of the ALT contig is NOT enough: an ALT hit
+ * that lifts to P:100 is a competitor of a primary hit at P:1000 even when the
+ * ALT contig covers both. */
+static int mb_alt_fold_supported(const l2b_t *l2b, const mb_hit_t *h, const mb_place_t *pj, int tol)
+{
+	const l2b_ctg_t *ctg;
+	int64_t fs, fe;
+	int r;
+	if (h->tid < 0 || h->tid >= (int64_t)l2b->n_ctg) return 0;
+	ctg = &l2b->ctg[h->tid];
+	if (!ctg->is_alt || ctg->n_lift == 0) return 0;
+	mb_hit_footprint(h, &fs, &fe);
+	for (r = 0; r < 2; ++r) {   /* r: .alt block strand */
+		int64_t pst, pen;   /* primary boundaries matched by the ALT start and end */
+		if ((r ^ (int)h->rev) != (int)pj->rev) continue;
+		pst = !r? pj->lifted_st : pj->lifted_en;   /* a reverse block maps ALT start to primary end */
+		pen = !r? pj->lifted_en : pj->lifted_st;
+		if (mb_alt_bound_near(ctg, fs, pj->pri_tid, r, pst, tol)) return 1;
+		if (mb_alt_bound_near(ctg, fe, pj->pri_tid, r, pen, tol)) return 1;
+	}
+	return 0;
+}
+
 void mb_idx_destroy(mb_idx_t *idx)
 {
 	if (idx == 0) return;
@@ -754,15 +822,70 @@ void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int 
 		}
 	}
 
-	/* 3. representative per group = max dp-score (ties: non-ALT, then larger
-	 *    hash) -- determined AFTER the new grouping. */
+	/* 2b. ALT-ALTERNATE fold-in (placement-based, via the .alt correspondence).
+	 *
+	 * The per-base lift in step 2 groups an ALT twin with its primary only where
+	 * the lift is EXACT.  It fails when an .alt-internal structural indel
+	 * displaces the ALT twin's lifted placement beyond lift_tol, or drops the ALT
+	 * footprint into an insertion HOLE (unliftable) -- leaving the ALT twin as a
+	 * co-equal group representative that both steals the SAM-primary slot (read
+	 * placed on the ALT contig) and dilutes the primary's MAPQ to 0.  Recognize,
+	 * via the .alt record, that an ALT hit which (a) shares read bases with a
+	 * non-ALT hit -- same fragment, not a chimeric segment -- and (b) whose own
+	 * footprint lifts, through the lift blocks at or next to its ends, to within
+	 * lift_tol of that non-ALT hit's footprint (mb_alt_fold_supported), is an
+	 * ALTERNATE PLACEMENT of that locus.  Fold its whole group into the non-ALT
+	 * hit's group when every member of it shares read bases with that hit.  The
+	 * correspondence must be local: an ALT contig's overall primary span can
+	 * cover a genuinely competing locus far from where this hit lifts.
+	 *
+	 * Applied ONLY to an ALT hit whose group has NO non-ALT member (the exact
+	 * lift already failed to co-locate it).  Paralog-safe: only ALT-vs-non-ALT
+	 * folds; two genuine primary loci are both non-ALT and never merge here, so a
+	 * truly ambiguous multi-mapper keeps MAPQ 0.  This does NOT discard ALT hits
+	 * categorically -- an ALT hit with no overlapping primary (a read genuinely
+	 * from an ALT-only region) stays an independent representative. */
+	{
+		uint8_t *grp_has_pri = Kcalloc(km, uint8_t, n_hit);
+		if (grp_has_pri) {
+			for (i = 0; i < n_hit; ++i)
+				if (!hit[i].is_alt) grp_has_pri[grp[i]] = 1;
+			for (i = 0; i < n_hit; ++i) {
+				if (!hit[i].is_alt) continue;            /* fold ALT hits only */
+				if (grp_has_pri[grp[i]]) continue;        /* already grouped with a primary */
+				for (j = 0; j < n_hit; ++j) {
+					int old, neu, t;
+					if (hit[j].is_alt) continue;          /* into a non-ALT hit */
+					if (grp[j] == grp[i]) continue;
+					if (!mb_qspan_overlap(&hit[i], &hit[j])) continue;
+					if (!mb_alt_fold_supported(l2b, &hit[i], &pl[j], lift_tol))
+						continue;
+					for (t = 0; t < n_hit; ++t)
+						if (grp[t] == grp[i] && !mb_qspan_overlap(&hit[t], &hit[j])) break;
+					if (t < n_hit) continue;              /* a member is a different segment */
+					old = grp[i]; neu = grp[j];
+					for (t = 0; t < n_hit; ++t) if (grp[t] == old) grp[t] = neu;
+					grp_has_pri[grp[i]] = 1;
+					break;
+				}
+			}
+			kfree(km, grp_has_pri);
+		}
+	}
+
+	/* 3. representative per group -- determined AFTER the new grouping.  Within a
+	 *    group every member is the SAME primary locus, so the primary-assembly
+	 *    (non-ALT) member is the representative the read is reported on: an ALT
+	 *    copy is an ALTERNATE of this locus, never a "better" locus, so a non-ALT
+	 *    member outranks an ALT member REGARDLESS of DP score.  DP score (then
+	 *    larger hash) decides only between members of the same is_alt class. */
 	for (i = 0; i < n_hit; ++i) rep[i] = grp[i];   /* seed with the label index */
 	for (i = 0; i < n_hit; ++i) {
 		int g = grp[i], r = rep[g];
 		int32_t si = mb_hit_dpscore(&hit[i]), sr = mb_hit_dpscore(&hit[r]);
 		int better;
-		if (si != sr) better = (si > sr);
-		else if (hit[i].is_alt != hit[r].is_alt) better = (!hit[i].is_alt); /* prefer non-ALT */
+		if (hit[i].is_alt != hit[r].is_alt) better = (!hit[i].is_alt); /* prefer non-ALT */
+		else if (si != sr) better = (si > sr);
 		else better = (hit[i].hash > hit[r].hash);
 		if (better) rep[g] = i;
 	}

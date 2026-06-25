@@ -97,8 +97,10 @@ Use the old low-memory algorithm for BWT construction. Minibwa uses the libsais
 algorithm by default which uses over 50 GB for a human genome.
 .TP
 .BI -t \ INT
-Number of threads for the libsais algorithm [1]. Minibwa needs to be compiled
-with OpenMP to enable this option.
+Number of threads for the libsais algorithm and the BWT construction that
+follows it [4]. A value of 0 or less uses all available cores (as reported by OpenMP, so
+.B OMP_NUM_THREADS
+caps it). Minibwa needs to be compiled with OpenMP to enable this option.
 .TP
 .B --meth
 Generate an index for aligning bisulfite sequencing reads. Minibwa will

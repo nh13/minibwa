@@ -410,6 +410,10 @@ static int usage_map(FILE *fp, const mb_opt_t *opt)
 	fprintf(fp, "    --index-regime=STR  force a specific on-disk SA regime (e.g. sa8, sa16) []\n");
 	fprintf(fp, "    --index-mem=NUM  cap the memory budget used to auto-select an SA regime []\n");
 	fprintf(fp, "    --list-regimes   list the SA regimes available in <in.idx> and exit\n");
+#ifdef MB_HAVE_B2
+	fprintf(fp, "                     cp_occ regimes (sa*-b2, from a bwa-mem3 index at the same prefix) are opt-in:\n");
+	fprintf(fp, "                     auto-selection never picks one; name it with --index-regime, and use -x sr\n");
+#endif
 	fprintf(fp, "    --version        print version number\n");
 	fprintf(fp, "    --help           print this help message\n");
 	return fp == stdout? 0 : 1;
@@ -449,6 +453,7 @@ int main_map(int argc, char *argv[])
 	const char *forced_regime = 0;
 	uint64_t index_mem_cap = 0;
 	int list_regimes = 0;
+	int is_hic = 0;
 	ketopt_t o = KETOPT_INIT;
 	kstring_t hdr_ins = {0,0,0}, hdr = {0,0,0};
 
@@ -570,6 +575,9 @@ int main_map(int argc, char *argv[])
 			return usage_map(stdout, &mo);
 		}
 	}
+	/* Hi-C is --hic or an explicit -5P; record it before --chain-only adds
+	 * MB_F_NO_PAIRING below, so -5 --chain-only is not mistaken for Hi-C. */
+	is_hic = (mo.flag & (MB_F_PRIMARY5|MB_F_NO_PAIRING)) == (MB_F_PRIMARY5|MB_F_NO_PAIRING);
 	if (mo.flag & MB_F_NO_ALN) mo.flag |= MB_F_NO_PAIRING | MB_F_PAF;
 	// --list-regimes only needs the index prefix; every other mode also needs >=1 read file
 	if (argc - o.ind < (list_regimes? 1 : 2)) {
@@ -579,14 +587,32 @@ int main_map(int argc, char *argv[])
 
 	is_meth = !!(mo.flag & MB_F_METH);
 	{
-		mb_regime_t rgs[16];
-		uint32_t mode = is_meth? MB_MODE_METH : MB_MODE_SRPE;  /* refine for hic/lr as needed */
+		/* Room for every native regime an incremental -u build can leave (bundled
+		 * plus sidecars) and a co-located cp_occ index, so neither crowds out the other. */
+		mb_regime_t rgs[64];
+		/* Pick the mode bit that the regime's mode_mask must satisfy. cp_occ
+		 * regimes advertise MB_MODE_SRPE only, so anything that is not plain
+		 * short-read/paired-end must map to a non-SRPE bit to exclude them
+		 * (native BWT regimes carry all four bits and stay eligible). The
+		 * default "adap" preset sets MB_F_PE|MB_F_ADAP (never MB_F_LONG), so
+		 * it stays SRPE here; a named cp_occ regime is still refused under it
+		 * below, because adap maps reads longer than max_sr_len in long mode
+		 * and cp_occ requires -x sr. */
+		uint32_t mode;
+		if (is_meth)                        mode = MB_MODE_METH;
+		else if (mo.flag & MB_F_LONG)       mode = MB_MODE_LR;   /* -x lr / --long */
+		/* --hic sets both bits (-5P); require both so plain -5 (with or without
+		 * --chain-only) stays SR/PE and keeps the cp_occ regimes eligible (they
+		 * advertise MB_MODE_SRPE only). */
+		else if (is_hic)
+			mode = MB_MODE_HIC;  /* --hic (-5P) */
+		else                                mode = MB_MODE_SRPE;
 #ifdef MB_HAVE_B2
 		int b2_available = 1;
 #else
 		int b2_available = 0;
 #endif
-		int nrg = mb_regime_discover(argv[o.ind], is_meth, b2_available, rgs, 16);
+		int nrg = mb_regime_discover(argv[o.ind], is_meth, b2_available, rgs, (int)(sizeof rgs / sizeof rgs[0]));
 		if (list_regimes) {
 			if (nrg == 0) {
 				fprintf(stderr, "[ERROR] index not found (missing .l2b/.mbw); build one with 'minibwa index'\n");
@@ -594,10 +620,51 @@ int main_map(int argc, char *argv[])
 				return 1;
 			}
 			mb_regime_list_print(stdout, rgs, nrg);
+#ifdef MB_HAVE_B2
+			for (int i = 0; i < nrg; ++i)
+				if (rgs[i].backend == MB_BACKEND_CP_OCC) {
+					printf("# cp_occ (-b2) regimes are opt-in: auto-selection never picks them; use --index-regime NAME with -x sr\n");
+					break;
+				}
+#endif
 			if (hdr_ins.s) free(hdr_ins.s);
 			return 0;
 		}
 		kom_assert(nrg > 0, "index not found (missing .l2b/.mbw); build one with 'minibwa index'");
+#ifdef MB_HAVE_B2
+		/* cp_occ is opt-in: it differs from native for a small fraction of reads,
+		 * so auto-selection (no --index-regime) never considers it, whatever
+		 * bwa-mem3 index happens to sit at the prefix. Drop those regimes from
+		 * the candidates; --list-regimes above still shows them. */
+		if (!forced_regime) {
+			int i, k, n_b2 = 0;
+			for (i = k = 0; i < nrg; ++i) {
+				if (rgs[i].backend == MB_BACKEND_CP_OCC) { ++n_b2; continue; }
+				rgs[k++] = rgs[i];
+			}
+			nrg = k;
+			if (nrg == 0 && n_b2 > 0) {
+				fprintf(stderr, "[ERROR] '%s' has only a bwa-mem3 (cp_occ) index; cp_occ regimes are opt-in, so name one with --index-regime and use -x sr (see --list-regimes)\n", argv[o.ind]);
+				if (hdr_ins.s) free(hdr_ins.s);
+				return 1;
+			}
+		}
+		/* A named cp_occ regime requires -x sr. The adaptive mode (the default
+		 * "adap" preset, or --adap=yes) maps reads longer than max_sr_len in
+		 * long-read mode but would still seed them on cp_occ, which is validated
+		 * on short reads only. --long/-x lr, --hic and --meth are excluded by
+		 * the regime's mode mask in mb_regime_pick below. */
+		if (forced_regime && (mo.flag & MB_F_ADAP)) {
+			int i;
+			for (i = 0; i < nrg; ++i)
+				if (rgs[i].backend == MB_BACKEND_CP_OCC && strcmp(rgs[i].name, forced_regime) == 0) break;
+			if (i < nrg) {
+				fprintf(stderr, "[ERROR] cp_occ regime '%s' requires -x sr; the adaptive mode (default preset, or --adap=yes) would seed reads longer than -l on it\n", forced_regime);
+				if (hdr_ins.s) free(hdr_ins.s);
+				return 1;
+			}
+		}
+#endif
 		/* Always compute the real budget. mb_regime_pick applies it correctly per
 		 * regime under --mmap: a bundled regime is demand-paged (budget-exempt),
 		 * but a sidecar regime heap-loads its SA even under mmap and stays gated,
@@ -617,6 +684,11 @@ int main_map(int argc, char *argv[])
 			if (hdr_ins.s) free(hdr_ins.s);
 			return 1;
 		}
+		/* The cp_occ loader always reads the index onto the heap, so a --mmap
+		 * request cannot share one mapped copy across processes; say so rather
+		 * than let the run look like a mapped load. */
+		if (use_mmap && rgs[pick].backend == MB_BACKEND_CP_OCC && kom_verbose >= 1)
+			fprintf(stderr, "[WARNING] cp_occ regime '%s' is loaded onto the heap; --mmap is ignored for it\n", rgs[pick].name);
 		if (kom_verbose >= 3)
 			fprintf(stderr, "[M::regime] selected '%s' (est %.1f GB; budget %.1f GB)\n",
 			        rgs[pick].name, rgs[pick].est_ram/1e9, budget/1e9);

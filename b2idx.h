@@ -19,6 +19,7 @@
 #define MB_B2IDX_H
 
 #include "bwt.h"   /* mb_sai_t, mb_sai_v, mb_smem_entry_t (minibwa types) */
+#include "l2bit.h" /* l2b_t, for mb_b2_check_ref */
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,8 +27,19 @@ extern "C" {
 
 /* Load the bwa-mem2 FM-index at `prefix` (.bwt.2bit.64 + .amb/.ann/.pac) and
  * build the 10-mer SMEM cache over its cp_occ. Returns an opaque handle, or
- * NULL on failure. */
+ * NULL (with a message on stderr) if loading throws, e.g. on allocation
+ * failure. A missing or malformed index file is not reported as NULL:
+ * bwa-mem3's loader prints a diagnostic and exits the process. */
 void *mb_b2_load(const char *prefix);
+
+/* Check that the bwa-mem3 index at `prefix` describes the same reference as
+ * `l2b` (minibwa's reference layer, which the cp_occ positions are resolved
+ * against): the .bwt.2bit.64 length must be 2*l2b->tot_len+1, the .ann contigs
+ * must match l2b's names, lengths and offsets, and a sample of .pac bases
+ * outside ambiguous runs must match l2b. A stale bwa-mem3 index left at the
+ * prefix otherwise leaves every read unmapped without an error. Returns 0 on a
+ * match; otherwise prints the first difference to stderr and returns -1. */
+int mb_b2_check_ref(const char *prefix, const l2b_t *l2b);
 
 /* Free the handle (deletes the FMI_search, which frees cp_occ / sa_*). */
 void  mb_b2_destroy(void *b2);
@@ -50,6 +62,19 @@ void  mb_b2_sa_batch(void *km, void *b2, int64_t n, uint64_t *a);
  * regime discovery to label/rank a cp_occ regime without paying the cost of
  * loading it. */
 int mb_b2_peek_sa_intv(const char *prefix);
+
+/* Phase-2 reference-layer reconstruction: load bwa-mem3's bns (<prefix>.ann +
+ * <prefix>.amb) and slurp the packed 2-bit reference (<prefix>.pac) into a
+ * heap buffer, so the cp_occ backend no longer needs minibwa's own <prefix>.l2b
+ * file. `*bns_out` is an opaque bntseq_t* (declared void* here so this header
+ * stays C-callable without pulling in bwa-mem3's bntseq.h); pass it to
+ * l2b_from_bns (l2bit.h) or mb_b2_free_bns. Returns 0 on success, -1 on any
+ * failure (nothing left allocated on failure). */
+int mb_b2_load_bns(const char *prefix, void **bns_out, uint8_t **pac_out, int64_t *l_pac_out);
+
+/* Free the bns handle and pac buffer produced by mb_b2_load_bns. Safe to call
+ * after l2b_from_bns, which deep-copies everything it needs. */
+void mb_b2_free_bns(void *bns, uint8_t *pac);
 
 #ifdef __cplusplus
 }

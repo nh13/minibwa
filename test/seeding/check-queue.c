@@ -20,7 +20,7 @@ int main(int argc, char *argv[])
 		mb_seed_intv_batch(km, &idx, r.n, r.len, r.seq, opt[j][0], opt[j][1], opt[j][2], v);
 		for (i = 0; i < r.n; ++i) {
 			size_t k;
-			mb_seed_intv(0, idx.bwt, r.len[i], r.seq[i], opt[j][0], opt[j][1], opt[j][2], &u);
+			mb_seed_intv(0, &idx, r.len[i], r.seq[i], opt[j][0], opt[j][1], opt[j][2], &u);
 			sort_sai(&u), sort_sai(&v[i]);
 			if (u.n != v[i].n) DIE("-k %d --max-sub-occ %d --min-sub-occ %d, read %d: %d intervals, expected %d", opt[j][0], opt[j][1], opt[j][2], i, (int)v[i].n, (int)u.n);
 			for (k = 0; k < u.n; ++k)

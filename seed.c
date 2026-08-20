@@ -4,6 +4,9 @@
 #include "mbpriv.h"
 #include "kalloc.h"
 #include "ksort.h"
+#ifdef MB_HAVE_B2
+#include "b2idx.h"
+#endif
 
 #define key_sai0(a) ((a).x[0])
 // key_sai0 is an SA/BWT coordinate, < 2^40 by mb_idx_len_ok(); 5 bytes suffice.
@@ -23,11 +26,18 @@ KRADIX_SORT_INIT(mb_anchor, mb_anchor_t, key_anchor, 5)
  * Seeding *
  ***********/
 
-void mb_seed_intv(void *km, const mb_bwt_t *bwt, int32_t len, const uint8_t *seq, int32_t min_len, int32_t max_sub_occ, int32_t min_sub_occ, mb_sai_v *v)
+void mb_seed_intv(void *km, const mb_idx_t *idx, int32_t len, const uint8_t *seq, int32_t min_len, int32_t max_sub_occ, int32_t min_sub_occ, mb_sai_v *v)
 {
+	const mb_bwt_t *bwt = idx->bwt;
 	int64_t x = 0, i, n_a0;
 	mb_sai_t p;
 
+	if (idx->b2) { // the b2 backend has no scalar SMEM; route through the batch path with n=1
+		int32_t len1 = len;
+		const uint8_t *seq1 = seq;
+		mb_seed_intv_batch(km, idx, 1, &len1, (uint8_t *const*)&seq1, min_len, max_sub_occ, min_sub_occ, v);
+		return;
+	}
 	v->n = 0;
 	do { // pass 1: standard SMEMs
 		x = mb_bwt_smem(bwt, len, seq, x, min_len, 1, &p);
@@ -86,6 +96,19 @@ static int seed_feed(void *data, mb_smem_entry_t *s, int fin)
 	return 1;
 }
 
+/* Run the batch SMEM loop on the native or the b2 cp_occ index, depending on
+ * which one this mb_idx_t carries. Without MB_HAVE_B2 nothing sets idx->b2. */
+static inline void seed_smem_feed(void *km, const mb_idx_t *idx, const uint64_t *pac, int32_t n, mb_smem_entry_t *a, mb_smem_feed_f feed, void *data)
+{
+#ifdef MB_HAVE_B2
+	if (idx->b2) {
+		mb_b2_smem_feed(km, idx->b2, n, a, feed, data);
+		return;
+	}
+#endif
+	mb_bwt_smem_feed(km, idx->bwt, pac, n, a, feed, data);
+}
+
 void mb_seed_intv_batch(void *km, const mb_idx_t *idx, int32_t n_seq, const int32_t *len, uint8_t *const* seq, int32_t min_len, int32_t max_sub_occ, int32_t min_sub_occ, mb_sai_v *v)
 { // identical to mb_seed_intv() except that the order of intervals is often different and x[1] may carry MB_SA_KNOWN
 	const int max_batch_size = 50;
@@ -108,8 +131,8 @@ void mb_seed_intv_batch(void *km, const mb_idx_t *idx, int32_t n_seq, const int3
 		t->v = &v[i];
 	}
 	s = Kcalloc(km, mb_smem_entry_t, max_batch_size);
-	pac = !idx->is_meth && idx->bwt->sa && idx->bwt->seq_len == idx->l2b->tot_len * 2? idx->l2b->pac : 0; // the BWT text is pac and its reverse complement, but not in the methylation index; without an SA (raw2bwt) there is no text position to walk to
-	mb_bwt_smem_feed(km, idx->bwt, pac, max_batch_size, s, seed_feed, &f);
+	pac = !idx->b2 && !idx->is_meth && idx->bwt->sa && idx->bwt->seq_len == idx->l2b->tot_len * 2? idx->l2b->pac : 0; // the BWT text is pac and its reverse complement, but not in the methylation index; without an SA (raw2bwt) there is no text position to walk to, and on cp_occ idx->bwt is NULL
+	seed_smem_feed(km, idx, pac, max_batch_size, s, seed_feed, &f);
 	kfree(km, f.a);
 	kfree(km, s);
 }
@@ -185,8 +208,20 @@ static void mb_anchor_dedup(mb_anchor_v *v) // NB: assuming sorted by tpos
 static inline int sa_same_rows(const mb_sai_t *p, const mb_sai_t *q) { return p->x[0] == q->x[0] && p->size == q->size; } // then they share SA values
 static inline int64_t sa_n_rows(const mb_sai_t *p, int32_t max_occ) { return p->size < max_occ? p->size : max_occ; } // rows seed_sa() resolves; all if max_occ is negative
 
+// resolve n SA rows in place, on the native or the b2 cp_occ index
+static inline void seed_sa_batch(void *km, const mb_idx_t *idx, int64_t n, uint64_t *a)
+{
+#ifdef MB_HAVE_B2
+	if (idx->b2) {
+		mb_b2_sa_batch(km, idx->b2, n, a);
+		return;
+	}
+#endif
+	mb_bwt_sa_batch(km, idx->bwt, n, a);
+}
+
 // sort and dedup the intervals of n_seq reads, and get the SA of min(size,max_occ) rows per interval
-static uint64_t *seed_sa(void *km, const mb_bwt_t *bwt, int32_t n_seq, mb_sai_v *v, int32_t max_occ, int64_t *n_sa)
+static uint64_t *seed_sa(void *km, const mb_idx_t *idx, int32_t n_seq, mb_sai_v *v, int32_t max_occ, int64_t *n_sa)
 {
 	const int64_t batch_size = 4096; // not sensitive: other sizes timed the same on arm64
 	int64_t i, i0, j, n = 0, m = 0;
@@ -217,7 +252,7 @@ static uint64_t *seed_sa(void *km, const mb_bwt_t *bwt, int32_t n_seq, mb_sai_v 
 		}
 	}
 	for (i = 0; i < n; i += batch_size)
-		mb_bwt_sa_batch(km, bwt, n - i < batch_size? n - i : batch_size, &a[i]);
+		seed_sa_batch(km, idx, n - i < batch_size? n - i : batch_size, &a[i]);
 	*n_sa = n;
 	return a;
 }
@@ -225,11 +260,11 @@ static uint64_t *seed_sa(void *km, const mb_bwt_t *bwt, int32_t n_seq, mb_sai_v 
 /* Get the SA used by mb_anchor() for all reads in a sub-batch, so that
  * mb_bwt_sa_batch() has many rows to prefetch. Return NULL with --dbg-seed,
  * which prints unsorted intervals; mb_anchor() then works per read. */
-uint64_t *mb_seed_sa(void *km, const mb_bwt_t *bwt, int32_t n_seq, mb_sai_v *v, int32_t max_occ, int64_t *n_sa)
+uint64_t *mb_seed_sa(void *km, const mb_idx_t *idx, int32_t n_seq, mb_sai_v *v, int32_t max_occ, int64_t *n_sa)
 {
 	*n_sa = 0;
 	if (kom_dbg_flag & MB_DBG_SEED) return 0;
-	return seed_sa(km, bwt, n_seq, v, max_occ, n_sa);
+	return seed_sa(km, idx, n_seq, v, max_occ, n_sa);
 }
 
 // add the anchors of intervals u->a[st..en), which share the m SA values in a[]
@@ -330,7 +365,7 @@ double mb_anchor(void *km, const mb_idx_t *idx, mb_sai_v *u, uint64_t **sa, int3
 
 	v->n = 0;
 	if (u->n == 0 || max_occ == 0) return seed_ratio; // no anchors; a negative max_occ takes every row, here and in seed_sa()
-	if (sa == 0) a = p = seed_sa(km, idx->bwt, 1, u, max_occ, &n_a), sa = &p;
+	if (sa == 0) a = p = seed_sa(km, idx, 1, u, max_occ, &n_a), sa = &p;
 
 	for (i = 0, k = 0; i < u->n; ++i) // pre-calculate the size of v->a
 		k += sa_n_rows(&u->a[i], max_occ);

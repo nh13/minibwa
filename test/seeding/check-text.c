@@ -11,7 +11,7 @@ static int64_t compare(const mb_idx_t *idx, const reads_t *r, int32_t min_len, c
 	mb_seed_intv_batch(km, idx, r->n, r->len, r->seq, min_len, 10, 1, v);
 	for (i = 0; i < r->n; ++i) {
 		size_t k;
-		mb_seed_intv(0, idx->bwt, r->len[i], r->seq[i], min_len, 10, 1, &u);
+		mb_seed_intv(0, idx, r->len[i], r->seq[i], min_len, 10, 1, &u);
 		sort_sai(&u), sort_sai(&v[i]);
 		if (u.n != v[i].n) DIE("%s, -k %d, read %d: %d intervals, expected %d", what, min_len, i, (int)v[i].n, (int)u.n);
 		for (k = 0; k < u.n; ++k) {

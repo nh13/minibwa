@@ -9,6 +9,10 @@
 #include "mbpriv.h"
 #include "kalloc.h"
 
+#ifndef NO_N_RUN // check-b2.c sets it: minibwa and bwa-mem3 fill an N run with different bases
+#define NO_N_RUN 0
+#endif
+
 static uint64_t rng = 11;
 
 static uint32_t rnd(uint32_t n) // xorshift64*
@@ -31,7 +35,7 @@ static int write_genome(const char *fn)
 	for (i = 0; i < 300; ++i) unit[i] = nt[rnd(4)];
 	for (j = 0; j < 400; ++j)
 		for (i = 0; i < 300; ++i) s[n++] = rnd(500) == 0? nt[rnd(4)] : unit[i];
-	for (i = 0; i < 40; ++i) s[n++] = 'N';
+	for (i = 0; i < 40; ++i) s[n++] = NO_N_RUN? nt[rnd(4)] : 'N';
 	for (i = 0; i < 20000; ++i) s[n] = s[i + 1000], n++;
 	for (i = 0; i < 20000; ++i) s[n++] = nt[rnd(4)];
 	half = n / 2;

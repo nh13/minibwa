@@ -10,7 +10,7 @@ static void seed(const mb_idx_t *idx, const reads_t *r, int32_t min_len, int is_
 {
 	int32_t i;
 	if (is_batch) mb_seed_intv_batch(0, idx, r->n, r->len, r->seq, min_len, 10, 1, v);
-	else for (i = 0; i < r->n; ++i) mb_seed_intv(0, idx->bwt, r->len[i], r->seq[i], min_len, 10, 1, &v[i]);
+	else for (i = 0; i < r->n; ++i) mb_seed_intv(0, idx, r->len[i], r->seq[i], min_len, 10, 1, &v[i]);
 	for (i = 0; i < r->n; ++i) sort_sai(&v[i]);
 }
 

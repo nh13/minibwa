@@ -6,6 +6,11 @@
 #include "kommon.h"
 #include "mbpriv.h"
 #include "ketopt.h"
+#if defined(MB_HAVE_B2) && !defined(HAVE_KALLOC) // HAVE_KALLOC: built with mimalloc=0
+#include "mimalloc/mimalloc.h"
+#include "b2idx.h"
+#define USE_B2_ALLOC_ERROR
+#endif
 
 int main_index(int argc, char *argv[]);
 int main_map(int argc, char *argv[]);
@@ -55,6 +60,9 @@ static int usage(FILE *fp, int is_long)
 int main(int argc, char *argv[])
 {
 	int ret = 0;
+#ifdef USE_B2_ALLOC_ERROR
+	mi_register_error(mb_b2_alloc_error, 0); // mimalloc's operator new abort()s without a message
+#endif
 	kom_realtime();
 	if (argc == 1) return usage(stdout, 0);
 	else if (strcmp(argv[1], "index") == 0) ret = main_index(argc-1, argv+1);

@@ -177,7 +177,7 @@ static void l2b_add_seq(l2b_t *l2b, uint64_t len, const char *seq, const char *n
 	}
 }
 
-static void l2b_collate_str(l2b_t *l2b)
+static void l2b_collate_str(l2b_t *l2b) // if out of memory, leaves cat_name/cat_comm NULL and every ctg[] string as it was
 {
 	uint64_t i, tot_name = 0, tot_comm = 0;
 	char *p_name, *p_comm;
@@ -189,6 +189,11 @@ static void l2b_collate_str(l2b_t *l2b)
 	}
 	p_name = l2b->cat_name = kom_calloc(char, tot_name);
 	p_comm = l2b->cat_comm = kom_calloc(char, tot_comm);
+	if (tot_name && (p_name == 0 || p_comm == 0)) { // tot_comm is 0 only when tot_name is
+		free(p_name); free(p_comm);
+		l2b->cat_name = l2b->cat_comm = 0;
+		return;
+	}
 	for (i = 0; i < l2b->n_ctg; ++i) {
 		l2b_ctg_t *ctg = &l2b->ctg[i];
 		uint64_t len;
@@ -205,6 +210,13 @@ static void l2b_collate_str(l2b_t *l2b)
 		} else len = 0;
 		p_comm += len + 1;
 	}
+}
+
+static void l2b_destroy_uncollated(l2b_t *l2b) // l2b_destroy for an l2b whose ctg[] strings are still individually allocated
+{
+	uint64_t i;
+	for (i = 0; l2b->ctg && i < l2b->n_ctg; ++i) { free(l2b->ctg[i].name); free(l2b->ctg[i].comm); }
+	l2b_destroy(l2b);
 }
 
 l2b_t *l2b_import(const char *fn, uint64_t seed)
@@ -225,8 +237,89 @@ l2b_t *l2b_import(const char *fn, uint64_t seed)
 	kseq_destroy(ks);
 	gzclose(fp);
 	l2b_collate_str(l2b);
+	if (l2b->n_ctg && l2b->cat_name == 0) { l2b_destroy_uncollated(l2b); return 0; }
 	return l2b;
 }
+
+#ifdef MB_HAVE_B2
+/* bntseq.h is bwa-mem3's reference-sequence API; found via the
+ * -I$(BWAMEM3_DIR)/src path this translation unit's compile rule adds under
+ * `make B2=1` (Makefile). Guarded by MB_HAVE_B2 so a native (no-B2) build
+ * never needs that path and l2bit.o's command line is unchanged. */
+#include "bntseq.h"
+
+/* Phase-2: reconstruct an l2b_t from bwa-mem3's bns+pac instead of reading
+ * <prefix>.l2b. `bns_` is the opaque bntseq_t* from mb_b2_load_bns (b2idx.h);
+ * `pac`/`l_pac` are its packed 2-bit reference buffer and base count.
+ *
+ * Converts bwa's high-bit-first packed reference (_get_pac) to minibwa's
+ * low-bit-first uint64 word layout (l2b_get0/l2b_pac's convention: base i
+ * lives at bit offset (i&31)*2 within pac[i>>5]), and bwa's N-run holes
+ * (bns->ambs[], offset+len) into l2b's ambi[] (st/en), which is how
+ * l2b_getseq marks N bases (the base value packed at those pac positions is
+ * irrelevant -- l2b_getseq overwrites them with 4 via ambi -- matching the
+ * benign N-substitution difference already characterized between the two
+ * indexes' pac content).
+ *
+ * bns has no soft-mask concept, so l->mask/n_mask stay empty (kom_calloc
+ * zeroes the whole struct); nothing downstream of seeding+chaining+extension
+ * consults l2b's mask table. Deep-copies everything, so the caller may free
+ * bns/pac immediately after this returns. */
+static char *l2b_strdup_or_null(const char *s) // kom_strdup does not check malloc
+{
+	size_t len = strlen(s);
+	char *d = (char*)malloc(len + 1);
+	if (d) memcpy(d, s, len + 1);
+	return d;
+}
+
+l2b_t *l2b_from_bns(const void *bns_, const uint8_t *pac, int64_t l_pac)
+{
+	const bntseq_t *bns = (const bntseq_t*)bns_;
+	l2b_t *l = kom_calloc(l2b_t, 1);
+	int64_t i;
+	int t;
+
+	if (l == 0) return 0;
+	l->tot_len = l_pac;
+	l->n_ctg = l->m_ctg = bns->n_seqs;
+	l->ctg = kom_calloc(l2b_ctg_t, l->n_ctg? l->n_ctg : 1);
+	if (l->ctg == 0) goto from_bns_failure;
+	for (t = 0; t < bns->n_seqs; ++t) {
+		const bntann1_t *ann = &bns->anns[t];
+		l->ctg[t].name = l2b_strdup_or_null(ann->name);
+		l->ctg[t].comm = (ann->anno && ann->anno[0])? l2b_strdup_or_null(ann->anno) : 0;
+		if (l->ctg[t].name == 0 || (ann->anno && ann->anno[0] && l->ctg[t].comm == 0)) goto from_bns_failure;
+		l->ctg[t].len  = ann->len;
+		l->ctg[t].off  = ann->offset;
+	}
+
+	l->n_pac = l->m_pac = (l_pac + 31) >> 5; // 32 bases per uint64
+	l->pac = kom_calloc(uint64_t, l->n_pac? l->n_pac : 1);
+	if (l->pac == 0) goto from_bns_failure;
+	for (i = 0; i < l_pac; ++i) { // bit-order conversion: high-bit-first -> low-bit-first
+		int c = _get_pac(pac, i);
+		l->pac[i>>5] |= (uint64_t)c << ((i & 31) << 1);
+	}
+
+	l->n_ambi = l->m_ambi = bns->n_holes;
+	l->ambi = kom_calloc(l2b_intv_t, l->n_ambi? l->n_ambi : 1);
+	if (l->ambi == 0) goto from_bns_failure;
+	for (t = 0; t < bns->n_holes; ++t) {
+		l->ambi[t].st = bns->ambs[t].offset;
+		l->ambi[t].en = bns->ambs[t].offset + bns->ambs[t].len;
+	}
+
+	l->n_mask = l->m_mask = 0; // bns has no soft-mask
+	l2b_collate_str(l); // collate ctg[].name/comm into cat_name/cat_comm (matches l2b_import)
+	if (l->n_ctg && l->cat_name == 0) goto from_bns_failure;
+	return l;
+
+from_bns_failure: // l2b_collate_str has not run, or failed and left the strings alone
+	l2b_destroy_uncollated(l);
+	return 0;
+}
+#endif
 
 void l2b_destroy(l2b_t *l2b)
 {
@@ -301,7 +394,7 @@ l2b_t *l2b_load(const char *fn)
 		l2b->ctg[i].off = off;
 		off += l2b->ctg[i].len;
 	}
-	if (off != l2b->tot_len) goto load_failure;
+	if (off != l2b->tot_len || l2b->n_pac != l2b->tot_len / 32 + (l2b->tot_len % 32 != 0)) goto load_failure;
 	l2b->ambi = kom_malloc(l2b_intv_t, l2b->n_ambi);
 	l2b->mask = kom_malloc(l2b_intv_t, l2b->n_mask);
 	l2b->pac = kom_malloc(uint64_t, l2b->n_pac);
@@ -361,7 +454,7 @@ l2b_t *l2b_load_mmap(const char *fn, int preload)
 		l2b->ctg[i].off = off;
 		off += lens[i];
 	}
-	if (off != l2b->tot_len) goto mmap_failure;
+	if (off != l2b->tot_len || l2b->n_pac != l2b->tot_len / 32 + (l2b->tot_len % 32 != 0)) goto mmap_failure;
 
 	foff = 64 + l2b->n_ctg * 8; // point large arrays into the mapped file
 	l2b->ambi = (l2b_intv_t*)(base + foff); foff += l2b->n_ambi * 16;

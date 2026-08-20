@@ -4,7 +4,7 @@ CPPFLAGS=
 LDFLAGS=
 INCLUDES=
 LOBJS=		kommon.o kalloc.o bwt.o l2bit.o options.o seed.o map-algo.o lchain.o align.o pe.o cs.o format.o \
-			ksw2_extz2_sse.o $(EXTD2_OBJS) ksw2_ll_sse.o
+			ksw2_extz2_sse.o $(EXTD2_OBJS) ksw2_ll_sse.o regime.o
 AOBJS=		kthread.o libsais.o libsais64.o index.o bseq.o fr_fastq.o map-main.o fastmap.o
 MALLOC_O=	mimalloc.o
 PROG=		minibwa
@@ -114,4 +114,5 @@ map-main.o: kommon.h mbpriv.h minibwa.h l2bit.h bwt.h bseq.h kalloc.h
 map-main.o: kthread.h ketopt.h kseq.h
 options.o: minibwa.h
 pe.o: mbpriv.h minibwa.h l2bit.h bwt.h kommon.h bseq.h kalloc.h ksw2.h
+regime.o: regime.h kommon.h bwt.h
 seed.o: mbpriv.h minibwa.h l2bit.h bwt.h kommon.h bseq.h kalloc.h ksort.h

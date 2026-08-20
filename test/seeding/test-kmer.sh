@@ -1,7 +1,7 @@
 #!/bin/sh
 # The 12-mer table must not change any interval. No genome in these tests is large enough to get it.
 . "$(dirname -- "$0")/run.sh"
-run_check kmer
+run_check kmer -u 3,4 # with a sidecar SA for check-prelen.c
 
 # min_occ 0 without a k-mer to load must start from one base: the same SMEMs as with min_occ 1 on a read from the genome
 { echo '>r'; sed -n 2p "$TMPD/ref.fa" | cut -c101-250; } > "$TMPD/one.fa"
@@ -17,7 +17,7 @@ for want in 12 10; do
 	for omp in -fopenmp ""; do # libminibwa.a may have been built with OpenMP
 		ok=1
 		(cd "$MDIR" && ${CC:-cc} -std=gnu99 -O2 $ARCH_FLAGS ${CFLAGS:-} -I. $omp -DMB_PRE12_MIN_LEN=$min "$SDIR/check-prelen.c" \
-			map-algo.c libminibwa.a -lz -lm -lpthread -o "$TMPD/prelen") > "$TMPD/log" 2>&1 && break
+			map-algo.c regime.c libminibwa.a -lz -lm -lpthread -o "$TMPD/prelen") > "$TMPD/log" 2>&1 && break
 		ok=0
 	done
 	[ $ok = 1 ] || { cat "$TMPD/log" >&2; exit 1; }

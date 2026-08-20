@@ -1,0 +1,4 @@
+output = "identical"
+summary = "--index-regime picker with auto speed/memory selection over byte-identical native SA densities (--index-mem, --list-regimes)"
+tests = ["test/regime-*.sh", "test/index-fp-regress.sh", "test/gensa-load-null.sh"]
+upstream = { status = "unsubmitted" }

@@ -16,10 +16,21 @@
 #include <cstring>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <exception>
 
 #include "fmi_seed_api.h"   /* FmiSeed, SMEM, CP_OCC, one_hot_mask_array,
                                CP_SHIFT/CP_MASK, _mm_countbits_64,
                                fmi_seed_open/close/cp_occ/count/sentinel/sa_prefetch */
+
+/* Phase-2 reference-layer reconstruction (drops the .l2b file dependency for
+ * the cp_occ backend) needs bwa-mem3's reference-sequence API directly:
+ * bns_restore/bns_destroy/_get_pac/bntseq_t/bntann1_t/bntamb1_t. This is
+ * orthogonal to the cp_occ *seeding* surface that fmi_seed_api.h exists to
+ * hide (B1's facade), so it is included directly here rather than added to
+ * that facade. bntseq.h is found via the -I$(BWAMEM3_DIR)/src path already
+ * set for this translation unit's compile rule (Makefile). */
+#include "bntseq.h"
 
 /* fmi_seed_api.h is a lean facade and does not pull in NEON intrinsics (unlike
  * FMI_search.h, which drags simd_compat.h in transitively). b2_occ_sp_sz below
@@ -298,13 +309,27 @@ extern "C" void mb_b2_sa_batch(void *km, void *b2_, int64_t n, uint64_t *a)
 
 extern "C" void *mb_b2_load(const char *prefix)
 {
-    mb_b2_t *b2 = new mb_b2_t();
-    b2->fmi = fmi_seed_open(prefix);
-    b2->cp_occ   = fmi_seed_cp_occ(b2->fmi);
-    b2->count    = fmi_seed_count(b2->fmi);
-    b2->sentinel = fmi_seed_sentinel(b2->fmi);
-    b2_build_cache(b2, 10);   /* match minibwa's mb_bwt_cache(bwt, 10) */
-    return b2;
+    /* Nothing may unwind out of this extern "C" boundary into the C caller:
+     * fmi_seed_open rethrows whatever the loader throws (std::bad_alloc in
+     * practice), and the cache build allocates too. Catch here so the
+     * documented NULL-on-failure contract holds. bwa-mem3's loader exit()s on
+     * a missing or malformed file; that cannot be caught (see b2idx.h). */
+    mb_b2_t *b2 = nullptr;
+    try {
+        b2 = new mb_b2_t();
+        b2->fmi = fmi_seed_open(prefix);
+        b2->cp_occ   = fmi_seed_cp_occ(b2->fmi);
+        b2->count    = fmi_seed_count(b2->fmi);
+        b2->sentinel = fmi_seed_sentinel(b2->fmi);
+        b2_build_cache(b2, 10);   /* match minibwa's mb_bwt_cache(bwt, 10) */
+        return b2;
+    } catch (const std::exception &e) {
+        fprintf(stderr, "[ERROR] failed to load the bwa-mem3 index '%s': %s\n", prefix, e.what());
+    } catch (...) {
+        fprintf(stderr, "[ERROR] failed to load the bwa-mem3 index '%s'\n", prefix);
+    }
+    if (b2) { fmi_seed_close(b2->fmi); delete b2; } /* fmi_seed_close is NULL-safe */
+    return nullptr;
 }
 
 extern "C" void mb_b2_destroy(void *b2_)
@@ -313,6 +338,18 @@ extern "C" void mb_b2_destroy(void *b2_)
     if (!b2) return;
     fmi_seed_close(b2->fmi);   /* frees cp_occ / sa_ms_byte / sa_ls_word */
     delete b2;
+}
+
+/* The int64 at byte `off` of `fn`, or -1 if it cannot be read (every value
+ * this is compared against is >= 0). */
+static int64_t b2_read_i64_at(const char *fn, off_t off)
+{
+    FILE *fp = fopen(fn, "rb");
+    if (!fp) return -1;
+    int64_t v = -1;
+    if (fseeko(fp, off, SEEK_SET) != 0 || fread(&v, 8, 1, fp) != 1) v = -1;
+    fclose(fp);
+    return v;
 }
 
 /* Cheap peek at <prefix>.bwt.2bit.64's SA sampling rate, without a full
@@ -347,9 +384,119 @@ extern "C" int mb_b2_peek_sa_intv(const char *prefix)
     for (int u = 0; u <= CP_SHIFT; ++u) { /* find the u whose layout matches sz */
         int64_t ns = (ref_len >> u) + 1;
         off_t base = HDR + cp * (off_t)sizeof(CP_OCC) + ns * (1 + 4) + 8 /*sentinel*/;
-        if (sz == base + 8 /*sa_compx tail*/) return 1 << u; /* tail present -> this u */
+        /* A size match alone is not enough: a corrupt tail, or another layout
+         * whose size coincides (possible for very small references), must not
+         * be offered. The trailing int64 must hold this u. */
+        if (sz == base + 8 /*sa_compx tail*/ && b2_read_i64_at(fn, sz - 8) == (int64_t)u)
+            return 1 << u;
     }
     const int legacy_u = 3; /* bwa-mem3's compile-time SA_COMPX */
     off_t legacy = HDR + cp * (off_t)sizeof(CP_OCC) + ((ref_len >> legacy_u) + 1) * (1 + 4) + 8 /*sentinel*/;
     return sz == legacy? 1 << legacy_u : -1; /* untagged legacy layout, or malformed */
+}
+
+/* ---------------------- reference consistency check ----------------------- */
+
+/* Is 0-based forward-strand position `pos` inside one of the sorted, disjoint
+ * ambiguous runs? `st(i)`/`en(i)` give run i's half-open bounds. */
+template <class ST, class EN>
+static bool b2_in_runs(int64_t n, ST st, EN en, int64_t pos)
+{
+    int64_t lo = 0, hi = n; /* first run with en > pos */
+    while (lo < hi) { int64_t mid = lo + (hi - lo) / 2; if (en(mid) <= pos) lo = mid + 1; else hi = mid; }
+    return lo < n && st(lo) <= pos;
+}
+
+extern "C" int mb_b2_check_ref(const char *prefix, const l2b_t *l2b)
+{
+    char fn[1024];
+    snprintf(fn, sizeof fn, "%s.bwt.2bit.64", prefix);
+    const int64_t ref_len = b2_read_i64_at(fn, 0);
+    const int64_t want = 2 * (int64_t)l2b->tot_len + 1;
+    if (ref_len < 0) {
+        fprintf(stderr, "[ERROR] could not read the reference length from bwa-mem3 index '%s'\n", fn);
+        return -1;
+    }
+    if (ref_len != want) {
+        fprintf(stderr, "[ERROR] bwa-mem3 index '%s' is for a %lld bp reference but the minibwa reference is %lld bp; "
+                "the two indexes at '%s' are from different references -- rebuild the stale one\n",
+                fn, (long long)((ref_len - 1) / 2), (long long)l2b->tot_len, prefix);
+        return -1;
+    }
+    bntseq_t *bns = bns_restore(prefix); /* exits on a malformed .ann/.amb, like the loader */
+    if (!bns) return -1;
+    int ret = 0;
+    char why[512] = "";
+    if (bns->l_pac != (int64_t)l2b->tot_len || (uint64_t)bns->n_seqs != l2b->n_ctg) {
+        snprintf(why, sizeof why, "%d contig(s) / %lld bp in '%s.ann' vs %llu contig(s) / %llu bp in the minibwa reference",
+                 bns->n_seqs, (long long)bns->l_pac, prefix, (unsigned long long)l2b->n_ctg, (unsigned long long)l2b->tot_len);
+        ret = -1;
+    }
+    for (int t = 0; ret == 0 && t < bns->n_seqs; ++t) {
+        const bntann1_t *a = &bns->anns[t];
+        const l2b_ctg_t *c = &l2b->ctg[t];
+        if (strcmp(a->name, c->name) != 0 || (uint64_t)a->len != c->len || (uint64_t)a->offset != c->off) {
+            snprintf(why, sizeof why, "contig %d is '%s' (%lld bp) in '%s.ann' but '%s' (%llu bp) in the minibwa reference",
+                     t + 1, a->name, (long long)a->len, prefix, c->name, (unsigned long long)c->len);
+            ret = -1;
+        }
+    }
+    /* Same layout is not the same sequence (e.g. a rotated or edited contig of
+     * equal length), so compare a spread of bases. Ambiguous runs are skipped:
+     * bwa and minibwa each fill them with their own random bases. */
+    const int64_t n_sample = 4096;
+    for (int64_t k = 0; ret == 0 && k < n_sample && bns->l_pac > 0; ++k) {
+        const int64_t pos = (int64_t)((__int128)bns->l_pac * k / n_sample);
+        if (b2_in_runs(bns->n_holes, [&](int64_t i) { return bns->ambs[i].offset; },
+                       [&](int64_t i) { return bns->ambs[i].offset + bns->ambs[i].len; }, pos)) continue;
+        if (b2_in_runs((int64_t)l2b->n_ambi, [&](int64_t i) { return (int64_t)l2b->ambi[i].st; },
+                       [&](int64_t i) { return (int64_t)l2b->ambi[i].en; }, pos)) continue;
+        uint8_t byte;
+        if (fseeko(bns->fp_pac, (off_t)(pos >> 2), SEEK_SET) != 0 || fread(&byte, 1, 1, bns->fp_pac) != 1) {
+            snprintf(why, sizeof why, "'%s.pac' could not be read", prefix);
+            ret = -1;
+            break;
+        }
+        const int b = byte >> ((~pos & 3) << 1) & 3; /* bwa packs high-bit-first, as _get_pac */
+        if (b != l2b_get0(l2b, (uint64_t)pos)) {
+            snprintf(why, sizeof why, "the sequence differs at reference offset %lld", (long long)pos);
+            ret = -1;
+        }
+    }
+    if (ret != 0)
+        fprintf(stderr, "[ERROR] the bwa-mem3 index at '%s' does not match the minibwa reference: %s; "
+                "rebuild the stale index\n", prefix, why);
+    bns_destroy(bns);
+    return ret;
+}
+
+/* --------------------- Phase-2: bns + pac reconstruction ------------------ */
+/* Loads bwa-mem3's bns (<prefix>.ann/.amb, opening <prefix>.pac) and slurps
+ * the packed 2-bit reference into a heap buffer, so l2b_from_bns (l2bit.c)
+ * can rebuild an in-memory l2b_t equivalent to <prefix>.l2b without minibwa
+ * ever reading that file. The pac read size (l_pac/4+1 bytes) intentionally
+ * undershoots the on-disk .pac file's true size (bwa-mem3's bns_dump always
+ * writes l_pac/4+2 bytes: ceil(l_pac/4) data bytes plus a 1- or 2-byte tail
+ * recording l_pac%4) -- l_pac/4+1 is always <= that, so the read never runs
+ * past EOF, and it covers every byte _get_pac needs for i in [0, l_pac). */
+extern "C" int mb_b2_load_bns(const char *prefix, void **bns_out, uint8_t **pac_out, int64_t *l_pac_out)
+{
+    bntseq_t *bns = bns_restore(prefix);
+    if (!bns) return -1;
+    int64_t nbytes = bns->l_pac / 4 + 1;
+    uint8_t *pac = (uint8_t*)calloc((size_t)nbytes, 1);
+    if (!pac) { bns_destroy(bns); return -1; }
+    if (fread(pac, 1, (size_t)nbytes, bns->fp_pac) != (size_t)nbytes) {
+        free(pac); bns_destroy(bns); return -1;
+    }
+    fclose(bns->fp_pac); bns->fp_pac = 0; /* bns_destroy would otherwise close it again */
+    *bns_out = bns; *pac_out = pac; *l_pac_out = bns->l_pac;
+    return 0;
+}
+
+extern "C" void mb_b2_free_bns(void *bns_, uint8_t *pac)
+{
+    bntseq_t *bns = (bntseq_t*)bns_;
+    if (bns) bns_destroy(bns);
+    free(pac);
 }

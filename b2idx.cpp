@@ -18,6 +18,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <string>
+#include <utility>
+#include <algorithm>
 
 #include "fmi_seed_api.h"   /* FmiSeed, SMEM, CP_OCC, one_hot_mask_array,
                                CP_SHIFT/CP_MASK, _mm_countbits_64,
@@ -352,6 +355,14 @@ static int64_t b2_read_i64_at(const char *fn, off_t off)
     return v;
 }
 
+/* <prefix><suffix> at the prefix's full length: a fixed buffer would
+ * truncate a long prefix that bwa-mem3 (which builds PATH_MAX paths) still
+ * loads, hiding a valid regime. */
+static std::string b2_path(const char *prefix, const char *suffix)
+{
+    return std::string(prefix) + suffix;
+}
+
 /* Cheap peek at <prefix>.bwt.2bit.64's SA sampling rate, without a full
  * mb_b2_load. The file stores ref_seq_len as the leading int64 (offset 0);
  * PR B2 appends sa_compx as a trailing int64 tag (see bwa_shm.cpp's
@@ -365,8 +376,8 @@ static int64_t b2_read_i64_at(const char *fn, off_t off)
  * (which outranks native sa8). */
 extern "C" int mb_b2_peek_sa_intv(const char *prefix)
 {
-    char fn[1024];
-    snprintf(fn, sizeof fn, "%s.bwt.2bit.64", prefix);
+    const std::string fn_s = b2_path(prefix, ".bwt.2bit.64");
+    const char *fn = fn_s.c_str();
     FILE *fp = fopen(fn, "rb");
     if (!fp) return -1;
     int64_t ref_len = 0;
@@ -397,20 +408,31 @@ extern "C" int mb_b2_peek_sa_intv(const char *prefix)
 
 /* ---------------------- reference consistency check ----------------------- */
 
-/* Is 0-based forward-strand position `pos` inside one of the sorted, disjoint
- * ambiguous runs? `st(i)`/`en(i)` give run i's half-open bounds. */
-template <class ST, class EN>
-static bool b2_in_runs(int64_t n, ST st, EN en, int64_t pos)
+/* Sorted, disjoint, non-adjacent half-open runs: adjacent or overlapping input
+ * runs are merged, so two descriptions of the same ambiguous positions compare
+ * equal however each tool split them (bwa starts a new hole per character). */
+typedef std::vector<std::pair<int64_t, int64_t> > b2_runs_t;
+static void b2_runs_add(b2_runs_t &r, int64_t st, int64_t en)
 {
-    int64_t lo = 0, hi = n; /* first run with en > pos */
-    while (lo < hi) { int64_t mid = lo + (hi - lo) / 2; if (en(mid) <= pos) lo = mid + 1; else hi = mid; }
-    return lo < n && st(lo) <= pos;
+    if (en <= st) return;
+    if (!r.empty() && st <= r.back().second) { if (en > r.back().second) r.back().second = en; }
+    else r.push_back(std::make_pair(st, en));
 }
 
-extern "C" int mb_b2_check_ref(const char *prefix, const l2b_t *l2b)
+/* bwa's .pac byte holds 4 bases high-bits-first; an l2b word holds 32 bases
+ * low-bits-first. Reversing the four 2-bit fields of each byte maps 8 .pac
+ * bytes onto one l2b word. */
+static uint8_t b2_rev2[256];
+static void b2_rev2_init(void)
 {
-    char fn[1024];
-    snprintf(fn, sizeof fn, "%s.bwt.2bit.64", prefix);
+    for (int b = 0; b < 256; ++b)
+        b2_rev2[b] = (uint8_t)((b >> 6 & 3) | (b >> 4 & 3) << 2 | (b >> 2 & 3) << 4 | (b & 3) << 6);
+}
+
+extern "C" int mb_b2_check_ref(const char *prefix, const l2b_t *l2b, int check_bases)
+{
+    const std::string fn_s = b2_path(prefix, ".bwt.2bit.64");
+    const char *fn = fn_s.c_str();
     const int64_t ref_len = b2_read_i64_at(fn, 0);
     const int64_t want = 2 * (int64_t)l2b->tot_len + 1;
     if (ref_len < 0) {
@@ -442,25 +464,65 @@ extern "C" int mb_b2_check_ref(const char *prefix, const l2b_t *l2b)
         }
     }
     /* Same layout is not the same sequence (e.g. a rotated or edited contig of
-     * equal length), so compare a spread of bases. Ambiguous runs are skipped:
-     * bwa and minibwa each fill them with their own random bases. */
-    const int64_t n_sample = 4096;
-    for (int64_t k = 0; ret == 0 && k < n_sample && bns->l_pac > 0; ++k) {
-        const int64_t pos = (int64_t)((__int128)bns->l_pac * k / n_sample);
-        if (b2_in_runs(bns->n_holes, [&](int64_t i) { return bns->ambs[i].offset; },
-                       [&](int64_t i) { return bns->ambs[i].offset + bns->ambs[i].len; }, pos)) continue;
-        if (b2_in_runs((int64_t)l2b->n_ambi, [&](int64_t i) { return (int64_t)l2b->ambi[i].st; },
-                       [&](int64_t i) { return (int64_t)l2b->ambi[i].en; }, pos)) continue;
-        uint8_t byte;
-        if (fseeko(bns->fp_pac, (off_t)(pos >> 2), SEEK_SET) != 0 || fread(&byte, 1, 1, bns->fp_pac) != 1) {
+     * equal length), so compare every base. Both tools fill ambiguous runs with
+     * their own random bases, so first require the same ambiguous positions,
+     * then allow a base difference only inside them. Skipped when l2b was
+     * itself rebuilt from this .pac/.amb: the two cannot differ. */
+    b2_runs_t amb_bns, amb_l2b;
+    if (ret == 0 && check_bases) {
+        for (int i = 0; i < bns->n_holes; ++i)
+            b2_runs_add(amb_bns, bns->ambs[i].offset, bns->ambs[i].offset + bns->ambs[i].len);
+        for (uint64_t i = 0; i < l2b->n_ambi; ++i)
+            b2_runs_add(amb_l2b, (int64_t)l2b->ambi[i].st, (int64_t)l2b->ambi[i].en);
+        if (amb_bns != amb_l2b) {
+            size_t k = 0;
+            while (k < amb_bns.size() && k < amb_l2b.size() && amb_bns[k] == amb_l2b[k]) ++k;
+            const int64_t at = k < amb_bns.size() && k < amb_l2b.size()? std::min(amb_bns[k].first, amb_l2b[k].first)
+                             : k < amb_bns.size()? amb_bns[k].first : amb_l2b[k].first;
+            snprintf(why, sizeof why, "the ambiguous (non-ACGT) bases differ near reference offset %lld", (long long)at);
+            ret = -1;
+        }
+    }
+    if (ret == 0 && check_bases && l2b->n_pac < ((uint64_t)bns->l_pac + 31) >> 5) { /* the word loop below reads that many */
+        snprintf(why, sizeof why, "the minibwa reference holds %llu packed words, too few for %lld bp",
+                 (unsigned long long)l2b->n_pac, (long long)bns->l_pac);
+        ret = -1;
+    }
+    if (ret == 0 && check_bases && bns->l_pac > 0) {
+        static const size_t CHUNK = 1 << 20; /* .pac bytes per read; a multiple of 8 */
+        const int64_t l_pac = bns->l_pac, n_bytes = (l_pac + 3) / 4;
+        std::vector<uint8_t> buf(CHUNK);
+        size_t cur = 0; /* first ambiguous run not wholly before the current base */
+        b2_rev2_init();
+        if (fseeko(bns->fp_pac, 0, SEEK_SET) != 0) {
             snprintf(why, sizeof why, "'%s.pac' could not be read", prefix);
             ret = -1;
-            break;
         }
-        const int b = byte >> ((~pos & 3) << 1) & 3; /* bwa packs high-bit-first, as _get_pac */
-        if (b != l2b_get0(l2b, (uint64_t)pos)) {
-            snprintf(why, sizeof why, "the sequence differs at reference offset %lld", (long long)pos);
-            ret = -1;
+        for (int64_t off = 0; ret == 0 && off < n_bytes; off += CHUNK) {
+            const size_t want_b = (size_t)std::min<int64_t>(CHUNK, n_bytes - off);
+            if (fread(buf.data(), 1, want_b, bns->fp_pac) != want_b) {
+                snprintf(why, sizeof why, "'%s.pac' could not be read", prefix);
+                ret = -1;
+                break;
+            }
+            if (want_b & 7) memset(buf.data() + want_b, 0, 8 - (want_b & 7));
+            for (size_t j = 0; ret == 0 && j < want_b; j += 8) {
+                const int64_t w = (off + (int64_t)j) >> 3, base0 = w << 5;
+                uint64_t v = 0;
+                for (int k = 0; k < 8; ++k) v |= (uint64_t)b2_rev2[buf[j + k]] << (k << 3);
+                uint64_t diff = v ^ l2b->pac[w];
+                if (l_pac - base0 < 32) diff &= (1ULL << ((l_pac - base0) << 1)) - 1; /* bases past the end */
+                while (diff) {
+                    const int k = __builtin_ctzll(diff) >> 1;
+                    const int64_t pos = base0 + k;
+                    diff &= ~(3ULL << (k << 1));
+                    while (cur < amb_l2b.size() && amb_l2b[cur].second <= pos) ++cur;
+                    if (cur < amb_l2b.size() && amb_l2b[cur].first <= pos) continue; /* random fill on both sides */
+                    snprintf(why, sizeof why, "the sequence differs at reference offset %lld", (long long)pos);
+                    ret = -1;
+                    break;
+                }
+            }
         }
     }
     if (ret != 0)

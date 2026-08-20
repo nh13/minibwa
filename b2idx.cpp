@@ -314,3 +314,42 @@ extern "C" void mb_b2_destroy(void *b2_)
     fmi_seed_close(b2->fmi);   /* frees cp_occ / sa_ms_byte / sa_ls_word */
     delete b2;
 }
+
+/* Cheap peek at <prefix>.bwt.2bit.64's SA sampling rate, without a full
+ * mb_b2_load. The file stores ref_seq_len as the leading int64 (offset 0);
+ * PR B2 appends sa_compx as a trailing int64 tag (see bwa_shm.cpp's
+ * off_sent_for / FMI_search::load_index's disk-path tail detection, which
+ * this mirrors). Solve for the sampling rate from the file size: for each
+ * candidate u in [0, CP_SHIFT], compute the layout size the on-disk file
+ * would have if it were sampled at 1<<u and tagged, and match it against the
+ * actual size. No tail match -> a legacy pre-B2 index, which bwa-mem3 always
+ * built at 1/8; accept it only when the size matches that exact untagged
+ * layout, so a truncated or malformed file is not offered as an sa8-b2 regime
+ * (which outranks native sa8). */
+extern "C" int mb_b2_peek_sa_intv(const char *prefix)
+{
+    char fn[1024];
+    snprintf(fn, sizeof fn, "%s.bwt.2bit.64", prefix);
+    FILE *fp = fopen(fn, "rb");
+    if (!fp) return -1;
+    int64_t ref_len = 0;
+    if (fread(&ref_len, 8, 1, fp) != 1) { fclose(fp); return -1; }
+    fseeko(fp, 0, SEEK_END);
+    off_t sz = ftello(fp);
+    fclose(fp);
+    /* Every layout spends at least one byte per base on cp_occ, so a ref_len
+     * above the file size is a corrupt header; rejecting it also keeps the
+     * size arithmetic below far from signed overflow. */
+    if (ref_len <= 0 || sz < 0 || ref_len > (int64_t)sz) return -1;
+
+    const int64_t HDR = 6 * 8; /* ref_seq_len + count[5] */
+    int64_t cp = (ref_len >> CP_SHIFT) + 1;
+    for (int u = 0; u <= CP_SHIFT; ++u) { /* find the u whose layout matches sz */
+        int64_t ns = (ref_len >> u) + 1;
+        off_t base = HDR + cp * (off_t)sizeof(CP_OCC) + ns * (1 + 4) + 8 /*sentinel*/;
+        if (sz == base + 8 /*sa_compx tail*/) return 1 << u; /* tail present -> this u */
+    }
+    const int legacy_u = 3; /* bwa-mem3's compile-time SA_COMPX */
+    off_t legacy = HDR + cp * (off_t)sizeof(CP_OCC) + ((ref_len >> legacy_u) + 1) * (1 + 4) + 8 /*sentinel*/;
+    return sz == legacy? 1 << legacy_u : -1; /* untagged legacy layout, or malformed */
+}

@@ -365,6 +365,30 @@ multiple minibwa processes on the same machine can also use the same index
 without duplicating it in memory. Mapping may be slower depending on the
 system.
 .TP
+.BI --index-regime \fR= STR
+Use the SA regime
+.I STR
+(as listed by
+.BR --list-regimes )
+instead of selecting one automatically. In a
+.B make B2=1
+build, the cp_occ regimes (named
+.BI sa N -b2\fR,
+from a bwa-mem3 index at the same prefix) are opt-in: automatic selection never
+picks one, so this option is the only way to use them. They support
+short-read and paired-end mapping only and require
+.BR "-x sr" ;
+naming one in the adaptive mode (the default
+.B adap
+preset, or
+.BR --adap=yes )
+or with
+.BR --long ,
+.B --hic
+or
+.B --meth
+is an error.
+.TP
 .B --version
 Print version number
 

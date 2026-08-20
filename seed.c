@@ -4,6 +4,9 @@
 #include "mbpriv.h"
 #include "kalloc.h"
 #include "ksort.h"
+#ifdef MB_HAVE_B2
+#include "b2idx.h"
+#endif
 
 #define key_sai0(a) ((a).x[0])
 KRADIX_SORT_INIT(mb_sai0, mb_sai_t, key_sai0, 8)
@@ -21,11 +24,18 @@ KRADIX_SORT_INIT(mb_anchor, mb_anchor_t, key_anchor, 8)
  * Seeding *
  ***********/
 
-void mb_seed_intv(void *km, const mb_bwt_t *bwt, int32_t len, const uint8_t *seq, int32_t min_len, int32_t max_sub_occ, mb_sai_v *v)
+void mb_seed_intv(void *km, const mb_idx_t *idx, int32_t len, const uint8_t *seq, int32_t min_len, int32_t max_sub_occ, mb_sai_v *v)
 {
+	const mb_bwt_t *bwt = idx->bwt;
 	int64_t x = 0, i, n_a0;
 	mb_sai_t p;
 
+	if (idx->b2) { // the b2 backend has no scalar SMEM; route through the batch path with n=1
+		int32_t len1 = len;
+		const uint8_t *seq1 = seq;
+		mb_seed_intv_batch(km, idx, 1, &len1, (uint8_t *const*)&seq1, min_len, max_sub_occ, v);
+		return;
+	}
 	v->n = 0;
 	do { // pass 1: standard SMEMs
 		x = mb_bwt_smem(bwt, len, seq, x, min_len, 1, &p);
@@ -52,6 +62,57 @@ void mb_seed_intv(void *km, const mb_bwt_t *bwt, int32_t len, const uint8_t *seq
 		} while (x < en);
 	}
 }
+
+#ifdef MB_HAVE_B2
+static void b2_seed_intv_batch(void *km, const mb_idx_t *idx, int32_t n_seq, const int32_t *len, uint8_t *const* seq, int32_t min_len, int32_t max_sub_occ, mb_sai_v *v)
+{ // mb_seed_intv_batch() on the b2 cp_occ backend: first passes, then sub-SMEMs, 50 entries at a time
+	const int max_batch_size = 50;
+	mb_smem_entry_t *s;
+	int32_t i, j, n_s, *nv;
+
+	// first pass: standard SMEMs
+	s = Kcalloc(km, mb_smem_entry_t, max_batch_size);
+	nv = Kcalloc(km, int32_t, n_seq);
+	for (i = 0; i < n_seq; ++i) v[i].n = 0;
+	for (i = 0; i < n_seq; i += max_batch_size) {
+		int32_t en = i + max_batch_size < n_seq? i + max_batch_size : n_seq;
+		for (j = i; j < en; ++j) {
+			mb_smem_entry_t *t = &s[j - i];
+			t->min_len = min_len;
+			t->min_occ = 1;
+			t->st = 0, t->en = len[j];
+			t->q = seq[j];
+			t->v = &v[j];
+		}
+		mb_b2_smem_batch(km, idx->b2, en - i, s);
+	}
+
+	// second pass; sub-SMEMs
+	for (i = 0; i < n_seq; ++i) nv[i] = v[i].n;
+	for (i = n_s = 0; i < n_seq; ++i) {
+		for (j = 0; j < nv[i]; ++j) {
+			mb_smem_entry_t *t;
+			uint32_t st = v[i].a[j].info>>32, en = (uint32_t)v[i].a[j].info;
+			if (en - st < min_len * 2 || v[i].a[j].size > max_sub_occ)
+				continue;
+			t = &s[n_s++];
+			t->min_len = (en - st) / 2 > min_len? (en - st) / 2 : min_len;
+			t->min_occ = v[i].a[j].size + 1;
+			t->st = st, t->en = en;
+			t->q = seq[i];
+			t->v = &v[i];
+			if (n_s == max_batch_size) {
+				mb_b2_smem_batch(km, idx->b2, n_s, s);
+				n_s = 0;
+			}
+		}
+	}
+	if (n_s > 0)
+		mb_b2_smem_batch(km, idx->b2, n_s, s);
+	kfree(km, nv);
+	kfree(km, s);
+}
+#endif
 
 typedef struct { // pending jobs of mb_seed_intv_batch()
 	void *km;
@@ -91,6 +152,10 @@ void mb_seed_intv_batch(void *km, const mb_idx_t *idx, int32_t n_seq, const int3
 	seed_jobs_t f;
 	const uint64_t *pac;
 	int32_t i;
+
+#ifdef MB_HAVE_B2
+	if (idx->b2) { b2_seed_intv_batch(km, idx, n_seq, len, seq, min_len, max_sub_occ, v); return; }
+#endif
 
 	// queue first passes; seed_feed() queues the sub-SMEMs of a read when its first pass finishes
 	f.km = km, f.min_len = min_len, f.max_sub_occ = max_sub_occ;
@@ -180,8 +245,20 @@ static void mb_anchor_dedup(mb_anchor_v *v) // NB: assuming sorted by tpos
  * Get contig positions *
  ************************/
 
+// resolve n SA rows in place, on the native or the b2 cp_occ index
+static inline void seed_sa_batch(void *km, const mb_idx_t *idx, int64_t n, uint64_t *a)
+{
+#ifdef MB_HAVE_B2
+	if (idx->b2) {
+		mb_b2_sa_batch(km, idx->b2, n, a);
+		return;
+	}
+#endif
+	mb_bwt_sa_batch(km, idx->bwt, n, a);
+}
+
 // sort and dedup the intervals of n_seq reads, and get the SA of min(size,max_occ) rows per interval
-static uint64_t *seed_sa(void *km, const mb_bwt_t *bwt, int32_t n_seq, mb_sai_v *v, int32_t max_occ, int64_t *n_sa)
+static uint64_t *seed_sa(void *km, const mb_idx_t *idx, int32_t n_seq, mb_sai_v *v, int32_t max_occ, int64_t *n_sa)
 {
 	const int64_t batch_size = 4096;
 	int64_t i, i0, j, n = 0, m = 0;
@@ -212,7 +289,7 @@ static uint64_t *seed_sa(void *km, const mb_bwt_t *bwt, int32_t n_seq, mb_sai_v 
 		}
 	}
 	for (i = 0; i < n; i += batch_size)
-		mb_bwt_sa_batch(km, bwt, n - i < batch_size? n - i : batch_size, &a[i]);
+		seed_sa_batch(km, idx, n - i < batch_size? n - i : batch_size, &a[i]);
 	*n_sa = n;
 	return a;
 }
@@ -220,11 +297,11 @@ static uint64_t *seed_sa(void *km, const mb_bwt_t *bwt, int32_t n_seq, mb_sai_v 
 /* Get the SA used by mb_anchor() for all reads in a sub-batch, so that
  * mb_bwt_sa_batch() has many rows to prefetch. Return NULL with --dbg-seed,
  * which prints unsorted intervals; mb_anchor() then works per read. */
-uint64_t *mb_seed_sa(void *km, const mb_bwt_t *bwt, int32_t n_seq, mb_sai_v *v, int32_t max_occ, int64_t *n_sa)
+uint64_t *mb_seed_sa(void *km, const mb_idx_t *idx, int32_t n_seq, mb_sai_v *v, int32_t max_occ, int64_t *n_sa)
 {
 	*n_sa = 0;
 	if (kom_dbg_flag & MB_DBG_SEED) return 0;
-	return seed_sa(km, bwt, n_seq, v, max_occ, n_sa);
+	return seed_sa(km, idx, n_seq, v, max_occ, n_sa);
 }
 
 // add the anchors of intervals u->a[st..en), which share the m SA values in a[]
@@ -325,7 +402,7 @@ double mb_anchor(void *km, const mb_idx_t *idx, mb_sai_v *u, uint64_t **sa, int3
 
 	v->n = 0;
 	if (u->n == 0 || max_occ == 0) return seed_ratio; // no anchors; a negative max_occ takes every row, here and in seed_sa()
-	if (sa == 0) a = p = seed_sa(km, idx->bwt, 1, u, max_occ, &n_a), sa = &p;
+	if (sa == 0) a = p = seed_sa(km, idx, 1, u, max_occ, &n_a), sa = &p;
 
 	for (i = 0, k = 0; i < u->n; ++i) // pre-calculate the size of v->a
 		k += u->a[i].size < max_occ? u->a[i].size : max_occ;

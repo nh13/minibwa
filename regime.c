@@ -193,6 +193,32 @@ static int read_u64_at(const char *path, long offset, uint64_t *out){
 	return n == 1 ? 0 : -1;
 }
 
+#ifdef MB_HAVE_B2
+/* Would l2b_load accept `fn`? Mirrors its two rejections without reading the
+ * sequence: the magic, and contig lengths that must sum to tot_len (header:
+ * magic[4], pad[4], n_ctg@8, tot_len@16, ..., then n_ctg u64 lengths at 64).
+ * On success stores the file size in *size. */
+static int l2b_loadable(const char *fn, uint64_t *size){
+	struct stat st;
+	char magic[4];
+	uint64_t n_ctg, tot_len, sum = 0, len, i;
+	FILE *fp;
+	if (stat(fn, &st) != 0) return 0;
+	if (read_u64_at(fn, 8, &n_ctg) != 0 || read_u64_at(fn, 16, &tot_len) != 0) return 0;
+	if (n_ctg > (uint64_t)st.st_size / 8) return 0; /* corrupt count: the lengths alone would not fit */
+	if ((fp = fopen(fn, "rb")) == 0) return 0;
+	if (fread(magic, 1, 4, fp) != 4 || memcmp(magic, L2B_MAGIC, 4) != 0 || fseek(fp, 64, SEEK_SET) != 0) { fclose(fp); return 0; }
+	for (i = 0; i < n_ctg; ++i) {
+		if (fread(&len, 8, 1, fp) != 1) { fclose(fp); return 0; }
+		sum += len;
+	}
+	fclose(fp);
+	if (sum != tot_len) return 0;
+	*size = (uint64_t)st.st_size;
+	return 1;
+}
+#endif
+
 /* Read `len` raw bytes at byte offset `offset` in `path` into `buf`. Returns 0
  * on success, -1 if the file can't be opened, seeked, or is too short. Used to
  * read the sidecar magic for validation (a byte compare, so endianness-safe
@@ -276,7 +302,14 @@ int mb_regime_discover(const char *prefix, int is_meth, int b2_available, mb_reg
 	 * .l2b/.mbw simply skips the native bundled/sidecar regimes instead of
 	 * failing discovery outright. */
 	have_native = stat(fn_l2b, &st_l2b) == 0 && stat(fn_mbw, &st_mbw) == 0;
-	if (have_native && read_u32_at(fn_mbw, 4, &bundled_sa_bit) != 0) have_native = 0;
+	/* A present-but-unreadable .mbw header (truncated/corrupt file) drops the
+	 * native BWT regimes rather than aborting discovery -- the index may still
+	 * offer a cp_occ regime. Warn so the degrade is not silent (the old code
+	 * failed hard here; the fall-through to cp_occ is easy to miss). */
+	if (have_native && read_u32_at(fn_mbw, 4, &bundled_sa_bit) != 0) {
+		if (kom_verbose >= 1) fprintf(stderr, "[WARNING] '%s' is present but its header could not be read; ignoring native BWT regime(s)\n", fn_mbw);
+		have_native = 0;
+	}
 	/* An out-of-range bundled sa_bit (>=32, or the (uint32_t)-1 no-SA sentinel)
 	 * is a corrupt/unusable native header: skip the native regimes rather than
 	 * fail all discovery, before it reaches the 1U<<sa_bit / 1ULL<<sa_bit shifts
@@ -286,7 +319,10 @@ int mb_regime_discover(const char *prefix, int is_meth, int b2_available, mb_reg
 	if (have_native && bundled_sa_bit >= 32) have_native = 0;
 	/* .mbw header: magic[4], sa_bit u32 @4, primary u64 @8, L2[1..4] 4*u64 @16
 	 * -- L2[4] (== seq_len) is at offset 16 + 3*8 = 40. */
-	if (have_native && read_u64_at(fn_mbw, 40, &seq_len) != 0) have_native = 0;
+	if (have_native && read_u64_at(fn_mbw, 40, &seq_len) != 0) {
+		if (kom_verbose >= 1) fprintf(stderr, "[WARNING] '%s' header is truncated (cannot read seq_len); ignoring native BWT regime(s)\n", fn_mbw);
+		have_native = 0;
+	}
 
 	if (have_native) {
 		l2b_size = (uint64_t)st_l2b.st_size;
@@ -376,16 +412,17 @@ int mb_regime_discover(const char *prefix, int is_meth, int b2_available, mb_reg
 	/* cp_occ regime: a second SA-lookup backend (bwa-mem2/bwa-mem3's
 	 * checkpointed OCC structure) that trades RAM for SMEM/SA-lookup speed.
 	 * Only offered when the caller says the backend is compiled in AND a
-	 * co-located bwa-mem3 index is present for this prefix. */
-	if (b2_available && n < max) {
-		char fn_b2[1152], fn_pac[1152], fn_amb[1152], fn_ann[1152];
+	 * co-located bwa-mem3 index is present for this prefix. Paths are built at
+	 * the prefix's full length, as mb_b2_peek_sa_intv and the loader build
+	 * theirs, so discovery and loading agree on a long prefix. */
+	char *fn_cp = b2_available && n < max? (char*)malloc(strlen(prefix) + 16) : 0; /* + ".bwt.2bit.64" */
+	if (fn_cp) {
 		struct stat st_b2, st_pac, st_amb, st_ann;
-		snprintf(fn_b2,  sizeof fn_b2,  "%s.bwt.2bit.64", prefix);
-		snprintf(fn_pac, sizeof fn_pac, "%s.pac", prefix);
-		snprintf(fn_amb, sizeof fn_amb, "%s.amb", prefix);
-		snprintf(fn_ann, sizeof fn_ann, "%s.ann", prefix);
-		if (stat(fn_b2, &st_b2) == 0 && stat(fn_pac, &st_pac) == 0 &&
-		    stat(fn_amb, &st_amb) == 0 && stat(fn_ann, &st_ann) == 0) {
+		int have_b2 = stat(strcat(strcpy(fn_cp, prefix), ".bwt.2bit.64"), &st_b2) == 0 &&
+			stat(strcat(strcpy(fn_cp, prefix), ".pac"), &st_pac) == 0 &&
+			stat(strcat(strcpy(fn_cp, prefix), ".amb"), &st_amb) == 0 &&
+			stat(strcat(strcpy(fn_cp, prefix), ".ann"), &st_ann) == 0;
+		if (have_b2) {
 			int intv = mb_b2_peek_sa_intv(prefix); /* 8, 16, ... or -1 if absent or malformed */
 			if (intv > 0) {
 				mb_regime_t *g = &out[n];
@@ -395,20 +432,45 @@ int mb_regime_discover(const char *prefix, int is_meth, int b2_available, mb_reg
 				g->backend = MB_BACKEND_CP_OCC;
 				g->sa_bit = sa_bit;
 				snprintf(g->name, sizeof g->name, "sa%d-b2", intv);
-				g->est_ram = (uint64_t)st_b2.st_size + (uint64_t)st_pac.st_size + MB_REGIME_MARGIN;
+				/* mb_idx_load_b2 always builds idx->l2b (loaded from a co-located
+				 * .l2b or reconstructed from .pac/.amb/.ann), so charge the
+				 * reference layer too -- otherwise this estimate omits what
+				 * est_ram_for counts for native regimes and the budget check
+				 * compares the two backends on different bases. The .pac itself
+				 * is never resident (the facade loads no pac). A co-located .l2b
+				 * is loaded whether or not the native .mbw exists, so stat it
+				 * here rather than reuse the native-only l2b_size. Without one,
+				 * reconstruction holds the slurped .pac and the l2b copy, both
+				 * 2 bits/base, at once: about twice the .pac. A .l2b that l2b_load
+				 * would reject (bad magic, inconsistent contig lengths) also
+				 * falls back to reconstruction, so it is charged the same way. */
+				{
+					uint64_t own_l2b_size;
+					uint64_t ref_ram = l2b_loadable(strcat(strcpy(fn_cp, prefix), ".l2b"), &own_l2b_size)? own_l2b_size
+						: 2 * (uint64_t)st_pac.st_size;
+					g->est_ram = (uint64_t)st_b2.st_size + ref_ram + MB_REGIME_MARGIN;
+				}
 				/* +1 places a cp_occ regime just above the same-density BWT
 				 * rung (cp_occ's SMEM search has a per-step edge over
 				 * classic-BWT rank at equal sampling density). The full
-				 * cross-backend grid rank -- e.g. sa16-b2 vs sa8 -- is NOT
-				 * assumed here; it is confirmed by the manual campaign
-				 * measurement pass and these constants should be revisited
-				 * against that data before shipping. */
+				 * cross-backend grid rank -- e.g. sa16-b2 vs sa8 -- was
+				 * confirmed by the manual hg38 campaign (see
+				 * docs/sa-density-and-backends.md): cp_occ adds ~5-12% over
+				 * native at equal density, and cp_occ 1/4 even beats native
+				 * 1/1, so the +1 ordering holds.
+				 *
+				 * The rank is informational (--list-regimes): cp_occ is opt-in,
+				 * and main_map drops every cp_occ regime before auto-selection,
+				 * so a cp_occ regime is used only when named with
+				 * --index-regime. Hence no off-frontier clamp like the native
+				 * ladder's sa_bit<3 -> -1. */
 				g->speed_rank = 2 * (6 - sa_bit) + 1;
 				g->mode_mask = MB_MODE_SRPE; /* SR/PE only: not eligible for meth/hic/lr */
 				g->sa_path[0] = '\0';
 				n++;
 			}
 		}
+		free(fn_cp);
 	}
 #else
 	(void)b2_available; /* M3's cp_occ backend isn't compiled in; nothing to discover */

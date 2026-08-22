@@ -109,12 +109,13 @@ The cp_occ SA sampling rate is fixed by the bwa-mem3 build (there is no `-u` on
 shown by `minibwa map --list-regimes`.
 
 minibwa's `-b2` seeding then loads `ref.bwt.2bit.64`/`.pac`/`.amb`/`.ann`. It
-prefers a co-located `ref.l2b` for the reference layer (fast); if none exists it
+prefers a co-located `ref.l2b` for the reference layer (fast); if there is none,
+or it is not a valid regular file (a FIFO or a truncated copy, say), it
 reconstructs the reference from the bwa-mem3 index itself, so a bwa-mem3-only
 index still maps. At load it checks that the bwa-mem3 index describes the same
 reference as `ref.l2b` (total length, contig names and lengths, the ambiguous
-positions, and every base outside them) and refuses a stale one with an error, so
-rebuild both indexes after a reference change. Without a `ref.l2b` it instead
+positions, and every base outside them) and refuses a stale one with an error,
+so rebuild both indexes after a reference change. Without a `ref.l2b` it instead
 requires the `.ann` contigs to tile the reference from offset 0 and the `.amb`
 runs to lie inside it. The contig names and lengths in the SAM header then come
 from `.ann` alone, with nothing to compare them with: a stale `.ann` that tiles
@@ -156,9 +157,16 @@ exits with status 1; it never falls back to another regime. (Rebuilding the
 reference when there is no usable `ref.l2b` reports `out of memory loading the
 cp_occ index` and aborts instead.) A `make B2=1` build
 inspects a bwa-mem3 index at the prefix even when no `-b2` regime is named, so
-such a run ends the same way if memory runs out during that brief check. An
-index file that is missing or malformed, by contrast, only makes the `-b2` regime
-unavailable, and native regimes are selected as before.
+such a run ends the same way if memory runs out during that brief check. (Reading
+a usable `ref.l2b` is the exception: that loader is shared with the native regimes
+and does not report running out of memory, so `map` may crash there.)
+
+An index file that is missing, is not a regular file, or fails the checks made
+during discovery (the header, size and trailer of `.bwt.2bit.64`), by contrast, only
+makes the `-b2` regime unavailable, and native regimes are selected as before. Discovery
+does not read the contents of `.pac`, `.amb` and `.ann`. If one of those is
+truncated or damaged, the `-b2` regime is still listed, and naming it makes `map`
+fail while loading instead of falling back to a native regime.
 
 The cp_occ backend is **compile-optional** — it is present only in a
 `make B2=1` build (linked against a bwa-mem3 `libbwa.a`). A stock `make` build

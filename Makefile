@@ -50,11 +50,20 @@ endif
 LINK       = $(CC)
 LINK_FLAGS = $(CFLAGS)
 B2OBJS     =
+B3_DEPS    =
 B3_LDLIBS  =
 ifeq ($(B2),1)
 	override CPPFLAGS += -DMB_HAVE_B2
-	CXX ?= c++
-	BWAMEM3_DIR ?= /Users/nhomer/work/git/bwa-mem3/main
+	# b2idx.o compiles and the B2 link runs with $(CXX), make's built-in C++
+	# compiler unless overridden (`make B2=1 CXX=...`); use the one that built
+	# libbwa.a.
+	BWAMEM3_DIR ?= ../bwa-mem3/main
+# Fail fast with a clear message rather than an obscure -I / missing-libbwa.a
+# error deep in the build. Only evaluated under B2=1, so a stock `make` is
+# unaffected. Flush-left: a leading tab would make `$(error)` a recipe line.
+ifeq (,$(wildcard $(BWAMEM3_DIR)/libbwa.a))
+$(error B2=1 needs a pre-built bwa-mem3: no libbwa.a under BWAMEM3_DIR ($(BWAMEM3_DIR)); set BWAMEM3_DIR to a checkout containing libbwa.a)
+endif
 	# Phase-2 reference reconstruction: l2bit.c's l2b_from_bns (built via the
 	# generic .c.o rule, not the b2idx.o-specific one below) needs bwa-mem3's
 	# bntseq.h directly under MB_HAVE_B2, so extend INCLUDES for every .c
@@ -66,7 +75,10 @@ ifeq ($(B2),1)
 		                -D__SSE__=1 -D__SSE2__=1 -D__SSE3__=1 -D__SSSE3__=1 \
 		                -D__SSE4_1__=1 -D__SSE4_2__=1 -I$(BWAMEM3_DIR)/ext/sse2neon
 	else
-		B3_ARCH_FLAGS =
+		# b2idx.cpp's occ leaf uses __builtin_popcountl, which is a software
+		# popcount unless the hardware instruction is enabled; minibwa already
+		# requires these on x86_64 (see CFLAGS above).
+		B3_ARCH_FLAGS = -msse4.2 -mpopcnt
 	endif
 	# libbwa.a's FMI_search.o references libsais_build_fm_index(), which in
 	# turn needs libsais{,64}_gsa_omp -- present in bwa-mem3's own libsais.o /
@@ -95,10 +107,17 @@ ifeq ($(B2),1)
 	# this, so it isn't in the prototype's Makefile. Use the vendored static
 	# archive bwa-mem3 itself builds (ext/zlib-ng/build/libz-ng.a).
 	B3_ZLIBNG = $(BWAMEM3_DIR)/ext/zlib-ng/build/libz-ng.a
-	B3_LDLIBS = $(BWAMEM3_DIR)/libbwa.a $(BWAMEM3_DIR)/ext/htslib/libhts.a $(B3_LIBSAIS) \
-	            $(B3_ZLIBNG) $(B3_OMP) $(B3_FRAMEWORKS) $(B3_EXTRA)
+	# The file inputs are split out as B3_DEPS so they are also prerequisites
+	# of minibwa: rebuilding any of them in bwa-mem3 forces a relink.
+	B3_DEPS   = $(BWAMEM3_DIR)/libbwa.a $(BWAMEM3_DIR)/ext/htslib/libhts.a $(B3_LIBSAIS) $(B3_ZLIBNG)
+	B3_LDLIBS = $(B3_DEPS) $(B3_OMP) $(B3_FRAMEWORKS) $(B3_EXTRA)
 	B2OBJS = b2idx.o
 	LINK       = $(CXX)
+	# Intentionally empty (native builds use LINK_FLAGS = $(CFLAGS)): under B2=1
+	# the CFLAGS bits that matter at link are carried elsewhere -- any -fsanitize
+	# rides in via $(LDFLAGS), and OpenMP/arch libs via $(B3_LDLIBS)/$(B3_OMP) --
+	# so folding $(CFLAGS) in here would only re-add compile-only flags (and could
+	# duplicate -fopenmp against the C++ linker). See the link recipe below.
 	LINK_FLAGS =
 	# bwa-mem3's libbwa.a pulls in its own libsais (needs the gsa_omp variant
 	# above); linking minibwa's libsais.o/libsais64.o too would duplicate
@@ -116,27 +135,36 @@ endif
 # no sa*-b2 regime). Record the current mode in a stamp file, rewritten only
 # when the mode actually changes; every $(CPPFLAGS) object depends on it, so a
 # mode flip refreshes the stamp's mtime and forces those objects to recompile.
+# A B2 mode also records the canonical BWAMEM3_DIR: l2bit.o and b2idx.o compile
+# against its headers, so pointing at another bwa-mem3 checkout must recompile
+# them rather than link objects built against checkout A with libbwa.a from B.
 # force_build_mode is the first target rule in the file; without an explicit
 # default goal, GNU make would otherwise silently adopt it as the thing a
 # bare `make`/`make B2=1` builds instead of `all`.
 .DEFAULT_GOAL := all
-BUILD_MODE := $(if $(filter 1,$(B2)),b2,native)
+BUILD_MODE := $(if $(filter 1,$(B2)),b2:$(abspath $(BWAMEM3_DIR)),native)
 .PHONY: force_build_mode
 force_build_mode:
 .build-mode: force_build_mode
 	@[ "$$(cat $@ 2>/dev/null)" = "$(BUILD_MODE)" ] || echo "$(BUILD_MODE)" > $@
-$(LOBJS) $(AOBJS) main.o: .build-mode
+$(LOBJS) $(AOBJS) $(B2OBJS) main.o: .build-mode
+ifeq ($(B2),1)
+l2bit.o: $(BWAMEM3_DIR)/src/bntseq.h # l2b_from_bns, compiled only under MB_HAVE_B2
+# bwa-mem3 builds these; the empty recipe stops make's .c.o rule from
+# "updating" bwa-mem3's libsais{,64}.o in place with this Makefile's flags.
+$(B3_DEPS): ;
+endif
 # ===========================================================================
 
 .SUFFIXES:.c .o
-.PHONY:all clean depend
+.PHONY:all clean depend test-b2
 
 .c.o:
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) $(INCLUDES) $< -o $@
 
 all:$(PROG)
 
-b2idx.o:b2idx.cpp b2idx.h bwt.h
+b2idx.o:b2idx.cpp b2idx.h bwt.h l2bit.h kalloc.h $(BWAMEM3_DIR)/src/fmi_seed_api.h $(BWAMEM3_DIR)/src/bntseq.h
 		$(CXX) -c -std=c++14 -O3 -g -Wall $(B3_ARCH_FLAGS) -I$(BWAMEM3_DIR)/src -I. $< -o $@
 
 mimalloc.o:
@@ -145,14 +173,33 @@ mimalloc.o:
 libminibwa.a:$(LOBJS)
 		$(AR) -csru $@ $(LOBJS)
 
-minibwa:libminibwa.a $(MALLOC_O) $(AOBJS) $(B2OBJS) main.o
-		$(LINK) $(LINK_FLAGS) $(LDFLAGS) $(MALLOC_O) $(AOBJS) $(B2OBJS) main.o -o $@ -L. -lminibwa $(LIBS) $(B3_LDLIBS)
+# $(LIBS) (-lz ...) MUST follow $(B3_LDLIBS): static libhts.a in there needs zlib
+# resolved after it, or the B2 link fails on undefined zlib symbols. Native builds
+# have an empty $(B3_LDLIBS), so this is just $(LIBS) at the end as before.
+minibwa:libminibwa.a $(MALLOC_O) $(AOBJS) $(B2OBJS) $(B3_DEPS) main.o
+		$(LINK) $(LINK_FLAGS) $(LDFLAGS) $(MALLOC_O) $(AOBJS) $(B2OBJS) main.o -o $@ -L. -lminibwa $(B3_LDLIBS) $(LIBS)
+
+# cp_occ backend tests (test/b2-regime.sh): need a B2 build and the bwa-mem3
+# executable that matches its libbwa.a. Under B2=1 a BWAMEM3_DIR without
+# libbwa.a is already refused when the Makefile is read.
+test-b2:minibwa
+ifneq ($(B2),1)
+		@echo "test-b2 needs a cp_occ build: make test-b2 B2=1 BWAMEM3_DIR=<bwa-mem3 checkout>" >&2; exit 1
+else
+		@[ -x "$(BWAMEM3_DIR)/bwa-mem3" ] || { echo "test-b2: no bwa-mem3 executable in BWAMEM3_DIR ($(BWAMEM3_DIR)); build it there first" >&2; exit 1; }
+		MINIBWA=./minibwa BWAMEM3="$(BWAMEM3_DIR)/bwa-mem3" sh test/b2-regime.sh
+endif
 
 clean:
 		rm -fr *.o a.out $(PROG) *~ *.a *.dSYM .build-mode
 
 depend:
 		(LC_ALL=C; export LC_ALL; makedepend -Y -- $(CFLAGS) $(DFLAGS) -- *.c *.cpp)
+
+# Headers the makedepend block below does not list (it predates them):
+# b2idx.h is included under MB_HAVE_B2, regime.h unconditionally.
+seed.o map-algo.o regime.o:b2idx.h l2bit.h
+map-algo.o map-main.o regime.o:regime.h
 
 # DO NOT DELETE
 

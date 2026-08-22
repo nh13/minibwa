@@ -95,6 +95,7 @@ static mb_idx_t *mb_idx_load_b2(const char *prefix, int32_t is_meth)
 	int64_t l_pac;
 	l2b_t *l2b;
 	char *fn_l2b;
+	uint64_t l2b_size;
 	int l2b_from_pac = 0;
 	if (is_meth) return 0; /* not supported by the cp_occ backend yet */
 	b2 = mb_b2_load(prefix);
@@ -102,7 +103,7 @@ static mb_idx_t *mb_idx_load_b2(const char *prefix, int32_t is_meth)
 	fn_l2b = (char*)malloc(strlen(prefix) + 5); /* sized to the prefix: no truncation */
 	if (!fn_l2b) { fprintf(stderr, "[ERROR] out of memory loading the cp_occ index\n"); mb_b2_destroy(b2); return 0; }
 	strcat(strcpy(fn_l2b, prefix), ".l2b");
-	l2b = l2b_load(fn_l2b); /* fast path: co-located .l2b present */
+	l2b = mb_l2b_loadable(fn_l2b, &l2b_size)? l2b_load(fn_l2b) : 0; /* fast path: co-located .l2b that discovery also counts as usable */
 	if (!l2b) { /* .l2b absent or unloadable -> Phase-2 reconstruction from the cp_occ index's bns/pac */
 		if (mb_b2_load_bns(prefix, &bns, &pac, &l_pac) != 0) {
 			fprintf(stderr, "[ERROR] no usable '%s' and the reference could not be rebuilt from the bwa-mem3 index's .pac/.ann/.amb\n", fn_l2b);
@@ -112,7 +113,7 @@ static mb_idx_t *mb_idx_load_b2(const char *prefix, int32_t is_meth)
 		}
 		l2b = l2b_from_bns(bns, pac, l_pac);
 		mb_b2_free_bns(bns, pac); /* l2b_from_bns deep-copies; bns/pac not needed anymore */
-		if (!l2b) { free(fn_l2b); mb_b2_destroy(b2); return 0; }
+		if (!l2b) { fprintf(stderr, "[ERROR] out of memory loading the cp_occ index\n"); free(fn_l2b); mb_b2_destroy(b2); return 0; }
 		l2b_from_pac = 1;
 	}
 	free(fn_l2b);

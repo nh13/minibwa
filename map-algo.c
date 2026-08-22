@@ -809,7 +809,11 @@ static inline int mb_qspan_overlap(const mb_hit_t *a, const mb_hit_t *b)
  *   - dp_max2 = the best such group score
  *   - subsc   = that competing score
  *   - n_sub   = count of other groups whose score is within sub_diff of this rep
- * Intra-group members contribute nothing.  A hit promoted from subordinate to
+ * Intra-group members contribute nothing as competitors, but each member that
+ * overlaps the rep passes on the competitors it recorded that are not in the
+ * hit list (xsub_sc/xsub_dp: a distinct locus mb_select_sub pruned, or a
+ * mate-rescue second peak), which raise subsc and dp_max2 but not n_sub.
+ * A hit promoted from subordinate to
  * representative by the new grouping is zeroed too: it still carries stale
  * numbers from when it was a child under the old parent.
  *
@@ -846,10 +850,25 @@ void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int 
 	for (i = 0; i < n_hit; ++i)
 		pl[i] = mb_hit_place(l2b, &hit[i]);
 
-	/* 2. group by lifted placement.  n_hit is small (a handful), so an O(n^2)
-	 * transitive close-up is cheaper and clearer than a real union-find: assign
-	 * each hit to the lowest-index hit it co-locates with that already has a
-	 * group.  Unliftable hits never match and stay singletons. */
+	/* 2. group by lifted placement via transitive close-up: for each co-locating
+	 * pair in different groups, unite the groups -- but only after an all-cross-
+	 * pairs guard (the t/u loops below) confirms EVERY member pair co-locates AND
+	 * query-overlaps, which is what stops chimeric segments and paralogs from
+	 * drifting together.  Unliftable hits never match and stay singletons.
+	 *
+	 * Complexity: the guard makes a single merge O(n_hit^2), so the loop is
+	 * O(n_hit^4) in the worst case, NOT O(n_hit^2).  In practice it stays near
+	 * O(n_hit^2): (a) n_hit is small -- mb_select_sub keeps the self-parented
+	 * hits, at most best_n (-N) other secondaries, and the ALT twins of loci it
+	 * kept, and even a 40-copy segdup measured n_hit=41 (out_n only limits what
+	 * is printed, and max_occ only limits seed positions); (b) the
+	 * `grp[j]==grp[i]` short-circuit skips within-group pairs, and hits of one
+	 * read that co-locate also query-overlap, so they merge on first contact and
+	 * collapse to one group instead of re-triggering the guard.  A true union-
+	 * find would drop the exponent but cannot express the all-cross-pairs guard
+	 * (it unites on a single edge), so it would merge groups this must keep apart.
+	 * If a profile ever shows this hot, cap n_hit rather than change the grouping
+	 * semantics. */
 	for (i = 0; i < n_hit; ++i) grp[i] = i;            /* initially own group */
 	for (i = 0; i < n_hit; ++i) {
 		if (!pl[i].liftable) continue;
@@ -1041,36 +1060,67 @@ void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int 
 	 *     stored shifted by the rep's deficit to its own group's best (`lead`):
 	 *     dp_max - dp_max2 is then the gap between the two groups.  Each group
 	 *     counts once toward n_sub however many of its members overlap, and
-	 *     intra-group members contribute nothing. */
-	for (i = 0; i < n_hit; ++i) {
-		mb_hit_t *ri = &hit[i];
-		int32_t own, lead, k;
-		if (rep[grp[i]] != i) continue;            /* ri is a representative */
-		for (k = 0, own = mb_hit_dpscore(ri); k < n_hit; ++k)
-			if (grp[k] == grp[i] && mb_qspan_overlap(ri, &hit[k]) && mb_hit_dpscore(&hit[k]) > own)
-				own = mb_hit_dpscore(&hit[k]);
-		lead = own - mb_hit_dpscore(ri);
-		for (j = 0; j < n_hit; ++j) {
-			int32_t sj = 0, found = 0, s2;
-			if (rep[grp[j]] != j) continue;        /* j stands for its group */
-			if (grp[j] == grp[i]) continue;        /* same group: not a competitor */
-			for (k = 0; k < n_hit; ++k) {
-				int32_t sk;
-				if (grp[k] != grp[j] || !mb_qspan_overlap(ri, &hit[k])) continue;
-				sk = mb_hit_dpscore(&hit[k]);
-				if (!found || sk > sj) sj = sk, found = 1;
+	 *     intra-group members are not competitors (but see xsub below). */
+	{
+		/* Members of each group, listed once (a counting sort on the group
+		 * label), so a representative scans only the members of each competing
+		 * group instead of every hit per group: O(R*n_hit) rather than
+		 * O(R^2*n_hit) for R representatives.  With a large -N (best_n) R can
+		 * reach the hundreds on a read with many exact copies. */
+		int *gofs = Kcalloc(km, int, n_hit + 1), *gmem = Kmalloc(km, int, n_hit);
+		for (i = 0; i < n_hit; ++i) ++gofs[grp[i] + 1];
+		for (i = 0; i < n_hit; ++i) gofs[i + 1] += gofs[i];
+		for (i = 0; i < n_hit; ++i) gmem[gofs[grp[i]]++] = i;
+		for (i = n_hit; i > 0; --i) gofs[i] = gofs[i - 1];   /* restore the starts */
+		gofs[0] = 0;
+		for (i = 0; i < n_hit; ++i) {
+			mb_hit_t *ri = &hit[i];
+			int32_t own, lead, k, m;
+			if (rep[grp[i]] != i) continue;            /* ri is a representative */
+			for (m = gofs[grp[i]], own = mb_hit_dpscore(ri); m < gofs[grp[i] + 1]; ++m) {
+				k = gmem[m];
+				if (mb_qspan_overlap(ri, &hit[k]) && mb_hit_dpscore(&hit[k]) > own)
+					own = mb_hit_dpscore(&hit[k]);
 			}
-			if (!found) continue;                  /* no member overlaps ri */
-			/* competitor relative to this rep's own score; keep it positive so
-			 * a present competitor is never mistaken for "none" (dp_max2 == 0) */
-			s2 = sj - lead > 0? sj - lead : 1;
-			if (s2 > ri->subsc) ri->subsc = s2;
-			if (ri->p && s2 > ri->p->dp_max2) ri->p->dp_max2 = s2;
-			/* n_sub counts near-tied competing groups: the competitor is within
-			 * sub_diff of this group's best (mirrors the dp_max-dp_max <=
-			 * sub_diff test in update_sub). */
-			if (own - sj <= sub_diff) ++ri->n_sub;
+			lead = own - mb_hit_dpscore(ri);
+			for (j = 0; j < n_hit; ++j) {
+				int32_t sj = 0, found = 0, s2;
+				if (rep[grp[j]] != j) continue;        /* j stands for its group */
+				if (grp[j] == grp[i]) continue;        /* same group: not a competitor */
+				for (m = gofs[grp[j]]; m < gofs[grp[j] + 1]; ++m) {
+					int32_t sk;
+					k = gmem[m];
+					if (!mb_qspan_overlap(ri, &hit[k])) continue;
+					sk = mb_hit_dpscore(&hit[k]);
+					if (!found || sk > sj) sj = sk, found = 1;
+				}
+				if (!found) continue;                  /* no member overlaps ri */
+				/* competitor relative to this rep's own score; keep it positive so
+				 * a present competitor is never mistaken for "none" (dp_max2 == 0) */
+				s2 = sj - lead > 0? sj - lead : 1;
+				if (s2 > ri->subsc) ri->subsc = s2;
+				if (ri->p && s2 > ri->p->dp_max2) ri->p->dp_max2 = s2;
+				/* n_sub counts near-tied competing groups: the competitor is within
+				 * sub_diff of this group's best (mirrors the dp_max-dp_max <=
+				 * sub_diff test in update_sub). */
+				if (own - sj <= sub_diff) ++ri->n_sub;
+			}
+			/* Competitors that are not in the hit list: a distinct locus
+			 * mb_select_sub() pruned, or a mate-rescue window's second peak
+			 * (xsub_sc/xsub_dp, recorded on the group's members).  Their DP score
+			 * is absolute, so shift it by `lead` like any other competitor; the
+			 * chain score feeds subsc unshifted, as mb_set_parent() would. */
+			for (m = gofs[grp[i]]; m < gofs[grp[i] + 1]; ++m) {
+				const mb_hit_t *hk = &hit[gmem[m]];
+				if (!mb_qspan_overlap(ri, hk)) continue;
+				if (hk->xsub_sc > ri->subsc) ri->subsc = hk->xsub_sc;
+				if (ri->p && hk->xsub_dp > 0) {
+					int32_t s2 = hk->xsub_dp - lead > 0? hk->xsub_dp - lead : 1;
+					if (s2 > ri->p->dp_max2) ri->p->dp_max2 = s2;
+				}
+			}
 		}
+		kfree(km, gofs); kfree(km, gmem);
 	}
 
 	kfree(km, pl); kfree(km, grp); kfree(km, rep);

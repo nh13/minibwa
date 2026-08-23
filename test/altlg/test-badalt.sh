@@ -20,6 +20,10 @@
 #   5. A rejected record does not count as a loaded ALT record.
 #   6. Records that run past either contig are rejected, forward ones included.
 #   7. A read error on --alt is a load failure, not an empty file.
+#   8. An adjacent .alt that exists but fails to load is reported, not silently
+#      treated as absent -- a dangling symlink included.
+#   9. FLAG and POS must be whole numbers, and a record must add at least one
+#      aligned block (no empty, all-clip or zero-length CIGAR).
 #
 # Usage: test/altlg/test-badalt.sh [<minibwa-dir>]
 set -eu
@@ -133,6 +137,45 @@ rejected_alone 'chrP_alt	0	chrP	401	60	150M	*	0	0	*	*
 ok "record starting past the end of its primary contig is rejected"
 
 # ============================================================
+# 9. FLAG and POS must be plain decimal numbers: atol() read FLAG "abc" as 0
+#     (a forward record) and POS "101junk" as 101, and strtol() still takes a
+#     sign or leading space.  A record must also add at
+#     least one aligned block: an empty CIGAR, an all-clip "150S" and a
+#     zero-length "0M" lift nothing.  FLAG 0 and POS 101 stay valid.
+# ============================================================
+rejected_alone 'chrP_alt	0	chrP	101	60	150M	*	0	0	*	*
+' && fail "control: FLAG 0, POS 101 reported 0 loaded records"
+ok "control: FLAG 0, POS 101 loads"
+rejected_alone 'chrP_alt	abc	chrP	101	60	150M	*	0	0	*	*
+' || fail "FLAG 'abc' was accepted"
+ok "non-numeric FLAG is rejected"
+rejected_alone 'chrP_alt	16x	chrP	101	60	150M	*	0	0	*	*
+' || fail "FLAG '16x' was accepted"
+ok "FLAG with a trailing suffix is rejected"
+rejected_alone 'chrP_alt	0	chrP	101junk	60	150M	*	0	0	*	*
+' || fail "POS '101junk' was accepted"
+ok "POS with a trailing suffix is rejected"
+rejected_alone 'chrP_alt	-0	chrP	101	60	150M	*	0	0	*	*
+' || fail "FLAG '-0' was accepted"
+rejected_alone 'chrP_alt	 0	chrP	101	60	150M	*	0	0	*	*
+' || fail "FLAG ' 0' was accepted"
+ok "FLAG with a sign or leading space is rejected"
+rejected_alone 'chrP_alt	0	chrP	+101	60	150M	*	0	0	*	*
+' || fail "POS '+101' was accepted"
+rejected_alone 'chrP_alt	0	chrP	99999999999999999999	60	150M	*	0	0	*	*
+' || fail "an overflowing POS was accepted"
+ok "POS with a sign, or one that overflows, is rejected"
+rejected_alone 'chrP_alt	0	chrP	101	60		*	0	0	*	*
+' || fail "an empty CIGAR counted as a loaded record"
+ok "empty CIGAR is not counted"
+rejected_alone 'chrP_alt	0	chrP	101	60	150S	*	0	0	*	*
+' || fail "an all-clip CIGAR (150S) counted as a loaded record"
+ok "all-clip CIGAR is not counted"
+rejected_alone 'chrP_alt	0	chrP	101	60	0M	*	0	0	*	*
+' || fail "a zero-length CIGAR op (0M) counted as a loaded record"
+ok "zero-length CIGAR op is rejected"
+
+# ============================================================
 # 7. A read error is a load failure, not an empty file.  A directory opens for
 #    reading on Linux and macOS but fails the first read.
 # ============================================================
@@ -146,6 +189,28 @@ grep -q 'failed to load the ALT file' "$TMPD/dir.err" \
 [ ! -s "$TMPD/dir.sam" ] \
     || fail "an unreadable --alt (a directory) still emitted alignments"
 ok "a read error on --alt is reported as a load failure"
+
+# ============================================================
+# 8. The same read error on the auto-discovered <prefix>.alt is reported too:
+#    ALT-aware mapping must not switch off without a word.  A missing adjacent
+#    .alt stays silent (the normal case).
+# ============================================================
+mkdir "$TMPD/auto"
+for f in "$TMPD"/ref.fa.l2b "$TMPD"/ref.fa.mbw; do cp "$f" "$TMPD/auto/"; done
+"$MINIBWA" map "$TMPD/auto/ref.fa" "$TMPD/reads.fq" 2>"$TMPD/auto.err" >/dev/null || true
+! grep -q 'adjacent ALT file' "$TMPD/auto.err" \
+    || fail "a missing adjacent .alt was reported: $(cat "$TMPD/auto.err")"
+mkdir "$TMPD/auto/ref.fa.alt"
+"$MINIBWA" map "$TMPD/auto/ref.fa" "$TMPD/reads.fq" 2>"$TMPD/auto.err" >/dev/null || true
+grep -q 'failed to load the adjacent ALT file' "$TMPD/auto.err" \
+    || fail "an unreadable adjacent .alt (a directory) was not reported: $(cat "$TMPD/auto.err")"
+ok "an adjacent .alt that fails to load is reported; a missing one is not"
+rmdir "$TMPD/auto/ref.fa.alt"
+ln -s "$TMPD/auto/moved-away.alt" "$TMPD/auto/ref.fa.alt"
+"$MINIBWA" map "$TMPD/auto/ref.fa" "$TMPD/reads.fq" 2>"$TMPD/auto.err" >/dev/null || true
+grep -q 'failed to load the adjacent ALT file' "$TMPD/auto.err" \
+    || fail "a dangling adjacent .alt symlink was not reported: $(cat "$TMPD/auto.err")"
+ok "a dangling adjacent .alt symlink is reported"
 
 echo "[test-badalt] PASS"
 exit 0

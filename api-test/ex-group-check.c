@@ -36,8 +36,16 @@ int main(int argc, char *argv[])
 
 	mb_idx_t *idx = mb_idx_load(argv[1], 0);
 	assert(idx);
-	/* The loaders do not resolve .alt; the caller does.  This example needs it. */
-	mb_idx_set_alt_auto(idx, argv[1]);
+	/* The loaders do not resolve .alt; the caller does.  This probe needs it:
+	 * without ALT records every hit is a plain identity placement, and the
+	 * output would look valid while testing nothing. */
+	if (mb_idx_set_alt_auto(idx, argv[1]) <= 0) {
+		fprintf(stderr, "%s: no usable ALT records in '%s.alt'\n", "ex-group-check", argv[1]);
+		mb_idx_destroy(idx);
+		kseq_destroy(ks);
+		gzclose(f);
+		return 1;
+	}
 
 	while (kseq_read(ks) >= 0) {
 		mb_hit_t *hit;

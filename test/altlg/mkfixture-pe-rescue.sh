@@ -79,7 +79,7 @@ for i in range(n_filler):
 # cannot seed and is recovered ONLY by mate rescue -- landing on both chrP and
 # chrP_altG.  Because R1 also has a chrP_altG hit, the rescued R2 chrP_altG hit can
 # form a competing (altG,altG) PAIR.  Only if the rescued mate carries is_alt does
-# Hook A group it (parent != id) so Hook B excludes it from the second pairing;
+# Hook A group it with chrP so Hook B de-duplicates the twin pair in the second pairing;
 # without the is_alt stamp the (altG,altG) pair competes and depresses mapq_pe.
 r1 = S[3080:3200]
 r2_true = revcomp(S[3440:3560])

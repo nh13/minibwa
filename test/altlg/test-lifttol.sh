@@ -10,6 +10,7 @@
 #
 # Usage: test/altlg/test-lifttol.sh [<minibwa-dir>]
 set -eu
+. "$(dirname "$0")/lib.sh"
 
 MDIR="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
 MINIBWA="$MDIR/minibwa"
@@ -17,14 +18,8 @@ MK="$MDIR/test/altlg/mkfixture-lifttol.sh"
 
 TMPD=$(mktemp -d /tmp/altlg-lifttol.XXXXXX)
 trap 'rm -rf "$TMPD"' EXIT
-fail() { echo "FAIL: $1"; exit 1; }
-ok()   { echo "  ok: $1"; }
 
 # primary MAPQ of <qname>: the record with neither 0x100 nor 0x800 set.
-primary_mapq() {
-    awk -v q="$2" '$1==q { f=int($2);
-        if (int(f/256)%2==0 && int(f/2048)%2==0) { print $5; exit } }' "$1"
-}
 
 echo "[test-lifttol] building fixture ..."
 /bin/sh "$MK" "$TMPD" 2>/dev/null
@@ -50,6 +45,24 @@ q20=$(run_mapq 20)
 echo "  r-near primary MAPQ (tol=20) = $q20"
 [ "$q20" -gt 0 ] || fail "expected MAPQ>0 at tol=20 (twin grouped), got $q20"
 ok "tol=20: r-near MAPQ=$q20 > 0 (near-twin grouped; recovered)"
+
+echo "== malformed --alt-lift-tol is rejected by both map and mem =="
+# Exit status is not asserted (see test-noalt.sh: main() drops subcommand return
+# values before upstream r422); assert on the diagnostic and on empty output.
+for sub in map mem; do
+    for bad in 10bp abc '' -1 99999999999; do
+        "$MINIBWA" "$sub" --alt-lift-tol="$bad" "$TMPD/ref.fa" "$TMPD/reads.fq" \
+            > "$TMPD/bad.sam" 2> "$TMPD/bad.err" || true
+        grep -q 'invalid --alt-lift-tol' "$TMPD/bad.err" \
+            || fail "$sub --alt-lift-tol='$bad' was accepted (stderr: $(cat "$TMPD/bad.err"))"
+        [ ! -s "$TMPD/bad.sam" ] || fail "$sub --alt-lift-tol='$bad' still emitted output"
+    done
+    "$MINIBWA" "$sub" --alt-lift-tol=0 "$TMPD/ref.fa" "$TMPD/reads.fq" \
+        > "$TMPD/zero.sam" 2> "$TMPD/zero.err" || true
+    ! grep -q 'invalid --alt-lift-tol' "$TMPD/zero.err" || fail "$sub rejected an explicit --alt-lift-tol=0"
+    [ -s "$TMPD/zero.sam" ] || fail "$sub --alt-lift-tol=0 emitted no output"
+done
+ok "map and mem reject 10bp, abc, empty, -1 and an out-of-range value; accept 0"
 
 echo "[test-lifttol] PASS"
 exit 0

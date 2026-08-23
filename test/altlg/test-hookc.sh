@@ -23,15 +23,21 @@
 # WHAT IS PROVEN:
 #   (1) ex-place-check confirms the chrHC_altU hit is unliftable (liftable=0) --
 #       fails loudly if liftable=1 (wrong fixture; test proves nothing).
-#   (2) The unliftable ALT hit is demoted to secondary (0x100) -- NOT shielded.
-#       Would FAIL if mb_distinct_lifted_group returned 1 for unliftable hits,
-#       because the demotion "continue" would fire and the hit would stay as a
-#       supplementary (0x800) separate-group representative.
+#   (2) The unliftable ALT hit ends secondary (0x100), not supplementary.  This
+#       is integration coverage of the outcome, not of the guard: the hit is
+#       already secondary when the demotion loop runs (the chrHC hit covers the
+#       same read bases and outranks it on the tie), and the loop looks only at
+#       self-parented hits, so the guard never evaluates it.  Making
+#       mb_distinct_lifted_group return 1 for unliftable hits, or removing the
+#       guard, leaves this test green.  The guard is reached only by a
+#       self-parented hit other than the chosen endpoint's top-level hit (a
+#       split segment overlapping the endpoint); no fixture builds one.
 #   (3) The primary chrHC R2 hit is a proper-pair primary with MAPQ > 0.
 #   (4) chrM PE baseline: no .alt -> byte-identical across runs.
 #
 # Usage: test/altlg/test-hookc.sh [<minibwa-dir>]
 set -eu
+. "$(dirname "$0")/lib.sh"
 
 MDIR="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
 MINIBWA="$MDIR/minibwa"
@@ -44,15 +50,7 @@ EX_PLACE="$MDIR/api-test/ex-place-check"
 TMPD=$(mktemp -d /tmp/altlg-hookc.XXXXXX)
 trap 'rm -rf "$TMPD"' EXIT
 
-fail() { echo "FAIL: $1"; exit 1; }
-ok()   { echo "  ok: $1"; }
 
-has_bit() { awk -v f="$1" -v b="$2" 'BEGIN{ f=int(f); b=int(b);
-    printf "%d\n", (int(f/b)%2==1)?1:0; }'; }
-flag_of() { awk -v q="$2" -v c="$3" -v p="${4:-}" \
-    '$1==q && $3==c && (p=="" || $4==p){print $2; exit}' "$1"; }
-mapq_of() { awk -v q="$2" -v c="$3" -v p="${4:-}" \
-    '$1==q && $3==c && (p=="" || $4==p){print $5; exit}' "$1"; }
 
 # =========================================================================
 echo "[test-hookc] building fixture ..."
@@ -104,20 +102,19 @@ awk '$1=="r-hookc"{printf "%s flag=%d %s pos=%s mapq=%s\n",$1,$2,$3,$4,$5}' \
 echo "-------------------------------"
 
 # --- (2a) The unliftable ALT hit (chrHC_altU, last mate) must be secondary (0x100). ---
-# It is demoted because mb_distinct_lifted_group returns 0 for the unliftable hit,
-# so the chimeric demotion fires normally.
+# Reconciliation has already made it secondary (see (2) in the header); this
+# checks that nothing later in pairing promotes it back.
 alt_flag=$(flag_of "$TMPD/pe.sam" r-hookc chrHC_altU 101)
 [ -n "$alt_flag" ] || fail "no r-hookc record on chrHC_altU pos=101 (ALT hit absent)"
 [ "$(has_bit "$alt_flag" 256)" = "1" ] || \
-    fail "chrHC_altU pos=101 flag=$alt_flag NOT secondary (0x100): unliftable ALT hit was SHIELDED by Hook C (mb_distinct_lifted_group wrongly returned 1 for unliftable hit)"
-ok "chrHC_altU pos=101 (unliftable ALT hit) is secondary 0x100 (flag=$alt_flag): demoted normally, not shielded"
+    fail "chrHC_altU pos=101 flag=$alt_flag NOT secondary (0x100): the unliftable ALT hit was promoted to a separate placement"
+ok "chrHC_altU pos=101 (unliftable ALT hit) is secondary 0x100 (flag=$alt_flag)"
 
 # --- (2b) The unliftable ALT hit must NOT be supplementary (0x800). ---
-# If it were 0x800 it would mean it was kept as a separate-group representative --
-# that is the "shielded" failure mode (Hook C wrongly fired the continue).
+# 0x800 would mean it was kept as a separate split segment of the read.
 [ "$(has_bit "$alt_flag" 2048)" = "0" ] || \
-    fail "chrHC_altU pos=101 flag=$alt_flag is supplementary (0x800): unliftable ALT hit was treated as a distinct group (wrongly shielded)"
-ok "chrHC_altU pos=101 (unliftable ALT hit) is NOT supplementary: correctly NOT treated as a distinct group"
+    fail "chrHC_altU pos=101 flag=$alt_flag is supplementary (0x800): the unliftable ALT hit was kept as a separate placement"
+ok "chrHC_altU pos=101 (unliftable ALT hit) is NOT supplementary"
 
 # --- (3a) R2 primary (chrHC pos=701) must be a proper-pair primary with MAPQ > 0. ---
 r2_flag=$(flag_of "$TMPD/pe.sam" r-hookc chrHC 701)

@@ -59,14 +59,25 @@ minibwa:libminibwa.a $(MALLOC_O) $(AOBJS) main.o
 # drive the api-test helpers, which live in their own Makefile and are not part of `all`
 # -- without them those scripts fail on a fresh checkout. Set MB_STOCK to a stock
 # minibwa to enable the no-.alt byte-identity comparisons; they are skipped without it.
+# The scripts also need awk (the SAM assertions) and python3 (the fixture generators).
+# Each script is syntax-checked first: sh runs a script up to a syntax error and can
+# still exit 0.
 test:minibwa
-		$(MAKE) -C api-test
-		@fail=0; for t in test/altlg/test-*.sh; do \
+		@for t in awk python3; do \
+			command -v $$t >/dev/null 2>&1 || { echo "ERROR: 'make test' needs $$t on PATH" >&2; exit 1; }; \
+		done
+		$(MAKE) -C api-test asan=$(asan)
+		@if [ -z "$$MB_STOCK" ]; then \
+			echo "NOTE: MB_STOCK unset -> the no-.alt byte-identity-vs-stock comparisons are SKIPPED."; \
+			echo "      Set MB_STOCK=<path to a stock minibwa> to exercise that invariant."; \
+		fi
+		@d=$$(mktemp -d) || exit 1; fail=0; \
+		for t in test/altlg/test-*.sh; do \
 			printf '%s: ' "$$t"; \
-			if sh "$$t" > /tmp/altlg-log.$$$$ 2>&1; then echo PASS; \
-			else echo FAIL; cat /tmp/altlg-log.$$$$; fail=1; fi; \
-			rm -f /tmp/altlg-log.$$$$; \
-		done; exit $$fail
+			if sh -n "$$t" > "$$d/log" 2>&1 && sh "$$t" > "$$d/log" 2>&1; then echo PASS; \
+			else echo FAIL; cat "$$d/log"; fail=1; fi; \
+			rm -f "$$d/log"; \
+		done; rm -rf "$$d"; exit $$fail
 
 clean:
 		rm -fr *.o a.out $(PROG) *~ *.a *.dSYM

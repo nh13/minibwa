@@ -37,6 +37,7 @@
 #
 # Usage: test/altlg/test-projrev.sh [<minibwa-dir>]
 set -eu
+. "$(dirname "$0")/lib.sh"
 
 MDIR="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
 MINIBWA="$MDIR/minibwa"
@@ -51,11 +52,8 @@ N=20
 TMPD=$(mktemp -d /tmp/altlg-projrev.XXXXXX)
 trap 'rm -rf "$TMPD"' EXIT
 
-fail() { echo "FAIL: $1"; exit 1; }
-ok()   { echo "  ok: $1"; }
 
 # chrP POS lookup helpers (same style as test-segdup.sh).
-has_pos()     { awk -v p="$2" 'BEGIN{f=0} $1!~/^@/ && $3=="chrP" && $4==p{f=1} END{print f}' "$1"; }
 mapq_at_pos() { awk -v p="$2" '$1!~/^@/ && $3=="chrP" && $4==p{print $5; exit}' "$1"; }
 flag_at_pos() { awk -v p="$2" '$1!~/^@/ && $3=="chrP" && $4==p{print $2; exit}' "$1"; }
 
@@ -116,9 +114,15 @@ rev_bit=$(( green_flag & 0x10 ))
 ok "GREEN: chrP POS=$LIFT_POS1 is on the reverse strand (FLAG&0x10 set, folded_rev=blk_rev^alt_rev=1)"
 
 # The ALT twin chrP_altS must be present as a secondary (subordinate to chrP).
-alt_in_green=$(awk '$1!~/^@/ && $3=="chrP_altS"{print "1"; exit}' "$TMPD/green.sam")
-[ "${alt_in_green:-0}" = "1" ] || fail "GREEN: chrP_altS secondary missing (ALT seed should still produce an ALT alignment)"
-ok "GREEN: chrP_altS present as secondary subordinate in the liftover group"
+# Assert the subordinate outcome, not just presence: secondary bit set,
+# supplementary bit clear, MAPQ 0.
+alt_in_green=$(awk '$1!~/^@/ && $3=="chrP_altS"{print $2, $5; exit}' "$TMPD/green.sam")
+[ -n "$alt_in_green" ] || fail "GREEN: chrP_altS secondary missing (ALT seed should still produce an ALT alignment)"
+alt_flag=${alt_in_green% *}; alt_mapq=${alt_in_green#* }
+[ $(( alt_flag & 0x100 )) -ne 0 ] || fail "GREEN: chrP_altS FLAG=$alt_flag lacks the secondary bit (0x100)"
+[ $(( alt_flag & 0x800 )) -eq 0 ] || fail "GREEN: chrP_altS FLAG=$alt_flag has the supplementary bit (0x800)"
+[ "$alt_mapq" = "0" ] || fail "GREEN: chrP_altS MAPQ=$alt_mapq, expected 0 for a subordinate twin"
+ok "GREEN: chrP_altS is a secondary (FLAG=$alt_flag), not supplementary, with MAPQ 0"
 
 # Determinism: chrP POS=LIFT_POS1 MAPQ is stable across runs.
 "$MINIBWA" map -c "$C" --outn=999 "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/green2.sam"

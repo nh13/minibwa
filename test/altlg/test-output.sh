@@ -6,11 +6,13 @@
 #      (default out_n=0 drops secondaries/supplements on ALT contigs).
 #   2. WITH --alt-records, the ALT-contig record IS emitted with FULL-LENGTH SEQ
 #      (length == read length, not '*').
+#      A clipped ALT record soft-clips, so its CIGAR covers that full SEQ.
 #   3. --alt FILE loads a .alt from a non-adjacent path and enables ALT mapping.
 #   4. chrM baseline (no .alt): output is byte-identical with/without --alt-records.
 #
 # Usage: test/altlg/test-output.sh [<minibwa-dir>]
 set -eu
+. "$(dirname "$0")/lib.sh"
 
 MDIR="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
 MINIBWA="$MDIR/minibwa"
@@ -18,8 +20,6 @@ MINIBWA="$MDIR/minibwa"
 TMPD=$(mktemp -d /tmp/altlg-output.XXXXXX)
 trap 'rm -rf "$TMPD"' EXIT
 
-fail() { echo "FAIL: $1"; exit 1; }
-ok()   { echo "  ok: $1"; }
 
 # ============================================================
 # Build a minimal fixture:
@@ -105,6 +105,32 @@ ok "with --alt-records: SEQ is full-length ($alt_seq_len == $READ_LEN)"
 alt_flag=$(awk '$1!~/^@/ && $3=="chrP_altA"{print $2; exit}' "$TMPD/with-flag.sam")
 echo "  (info) ALT record FLAG = $alt_flag (0x$(printf '%x' $alt_flag)) -- noted for Task 6"
 
+# A clipped ALT record must soft-clip under --alt-records: its SEQ is the whole
+# read, so a hard clip would leave CIGAR and SEQ lengths unequal (invalid SAM).
+# Chimeric read: 120bp unique to chrS, then 80bp unique to chrS_alt, so the ALT
+# part is the shorter, supplementary hit (hard-clipped 120H80M before the fix).
+echo "== WITH --alt-records: clipped ALT supplementary =="
+. "$(dirname "$0")/fixlib.sh"
+CL="$TMPD/clip"; mkdir -p "$CL"
+CL_A=$(gen 51 120); CL_B=$(gen 52 80)
+printf '>chrS\n%s%s%s\n>chrS_alt\n%s%s%s\n' "$(gen 53 300)" "$CL_A" "$(gen 54 3000)" \
+    "$(gen 55 50)" "$CL_B" "$(gen 56 50)" > "$CL/ref.fa"
+printf 'chrS_alt\t0\tchrS\t1001\t60\t180M\t*\t0\t0\t*\t*\n' > "$CL/ref.fa.alt"
+printf '@r-clip\n%s%s\n+\n%s\n' "$CL_A" "$CL_B" "$(printf '%200s' '' | tr ' ' 'I')" > "$CL/reads.fq"
+"$MINIBWA" index "$CL/ref.fa" 2>/dev/null
+"$MINIBWA" map --alt-records "$CL/ref.fa" "$CL/reads.fq" 2>/dev/null > "$CL/out.sam"
+sam_body "$CL/out.sam" | cut -f1-6
+# CIGAR query length (M/I/S/=/X) of every chrS_alt record must equal its SEQ
+# length, and SEQ must be the whole 200bp read: a hard-clipped 120H80M with an
+# 80bp SEQ is self-consistent but breaks the --alt-records full-SEQ contract.
+cl_bad=$(awk '$1!~/^@/ && $3=="chrS_alt" { n++; c=$6; q=0
+    while (match(c, /^[0-9]+[MIDNSHP=X]/)) { l=substr(c,1,RLENGTH-1)+0; o=substr(c,RLENGTH,1); c=substr(c,RLENGTH+1)
+        if (o ~ /[MIS=X]/) q += l }
+    if (q != length($10) || length($10) != 200) print $2, $6, length($10) }
+    END { if (!n) print "no chrS_alt record" }' "$CL/out.sam")
+[ -z "$cl_bad" ] || fail "with --alt-records: chrS_alt CIGAR/SEQ length mismatch or SEQ not the full 200bp read: $cl_bad"
+ok "with --alt-records: clipped ALT record soft-clips, CIGAR matches the full 200bp SEQ"
+
 # ============================================================
 # 3. --alt FILE: load .alt from a non-adjacent path
 # ============================================================
@@ -167,7 +193,6 @@ CHRM_FA="$MDIR/test/chrM-human.fa.gz"
 CHRM_R1="$MDIR/test/chrM-read_1.fa.gz"
 CHRM_R2="$MDIR/test/chrM-read_2.fa.gz"
 # Filter helper: strip header lines for body-only comparison
-sam_body() { awk '$1!~/^@/{print}' "$1"; }
 
 if [ -f "$CHRM_FA" ] && [ -f "$CHRM_R1" ]; then
     # Copy and index inside TMPD rather than beside the shared fixture (same reason as

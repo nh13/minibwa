@@ -622,15 +622,10 @@ add_primary:
 
 /* Mark the SAM primary among the group representatives (parent==id).
  *
- * `pref` is the PE-pair-chosen endpoint (mb_pair sets it to paux.i[r] when a
- * proper pair was applied; -1 otherwise / on the SE path).  When present and it
- * survived as a representative, it IS the read's primary placement: the pair
- * score (DP + insert-size consistency) disambiguated near-equal paralog copies
- * that this per-read pass cannot (the reps are sorted by DP score then hash, so
- * among equal-scoring subtelomeric/segdup paralogs the first-by-index rep is
- * effectively arbitrary -- and was emitting a different copy than the mate-
- * consistent one the pairing chose).  Otherwise fall back to the 5'-most
- * (is_primary5) or the first representative. */
+ * Selection is per-read: the 5'-most representative (smallest query start) when
+ * is_primary5 is set, otherwise the first representative by index.  The pairing
+ * pass does not disambiguate the primary here -- upstream sets sam_pri on the
+ * pair-chosen endpoint separately (see the paired branch in pe.c). */
 int32_t mb_set_sam_pri(int32_t n, mb_hit_t *r, int32_t is_primary5)
 {
 	int32_t i, new_pri, n_pri = 0, min_i = -1, min_qs = -1, first_i = -1;
@@ -651,9 +646,11 @@ int32_t mb_set_sam_pri(int32_t n, mb_hit_t *r, int32_t is_primary5)
 /* Check whether hit r co-locates with any of the n_kept placements in kpl[].
  * Co-location is the multi-interval test (mb_places_colocate): any sub-interval
  * of r matches any sub-interval of a kept placement (same pri_tid, rev,
- * |Δst| <= lift_tol). */
+ * |Δst| <= lift_tol).  With alt_only set, only a kept placement of an ALT hit
+ * (kalt[j]) counts; kalt may be NULL when alt_only is 0. */
 static int mb_place_matches_any(const l2b_t *l2b, const mb_hit_t *r,
-                                const mb_place_t *kpl, int n_kept, int lift_tol)
+                                const mb_place_t *kpl, const uint8_t *kalt, int n_kept,
+                                int alt_only, int lift_tol)
 {
 	mb_place_t pl;
 	int j;
@@ -661,7 +658,7 @@ static int mb_place_matches_any(const l2b_t *l2b, const mb_hit_t *r,
 	pl = mb_hit_place(l2b, r);   /* coarse: r->p may be NULL (pre-DP) */
 	if (!pl.liftable) return 0;
 	for (j = 0; j < n_kept; ++j)
-		if (mb_places_colocate(&kpl[j], &pl, lift_tol)) return 1;
+		if ((!alt_only || kalt[j]) && mb_places_colocate(&kpl[j], &pl, lift_tol)) return 1;
 	return 0;
 }
 
@@ -671,10 +668,12 @@ void mb_select_sub(void *km, float pri_ratio, int min_diff, int best_n, int *n_,
 	if (pri_ratio > 0.0f && *n_ > 0) {
 		int i, k, n = *n_, n_2nd = 0;
 		uint8_t *keep = Kcalloc(km, uint8_t, n);
-		/* Pass 1: existing keep logic, plus record each kept hit's lifted placement
-		 * so pass 2 can find kept primaries that sit at higher indices than their
-		 * ALT twins. */
+		/* Pass 1: existing keep logic, except that an alternate placement of a
+		 * kept locus does not spend the best_n budget, plus record each kept
+		 * hit's lifted placement so pass 2 can find kept primaries that sit at
+		 * higher indices than their ALT twins. */
 		mb_place_t *kept_pl = 0;
+		uint8_t *kept_alt = 0;
 		int n_kept = 0;
 		/* The survival guard below can only fire on an ALT hit, and hit->is_alt is
 		 * copied from l2b->ctg[tid].is_alt -- so with no .alt loaded no hit is ever
@@ -682,20 +681,44 @@ void mb_select_sub(void *km, float pri_ratio, int min_diff, int best_n, int *n_,
 		 * wasted. Gating on the contig count keeps that cost off the common path;
 		 * `l2b` itself is the sequence index and is always present. */
 		const int use_lift = l2b && l2b->n_alt_ctg > 0;
-		if (use_lift) kept_pl = Kmalloc(km, mb_place_t, n); /* worst-case: all kept */
+		if (use_lift) {
+			kept_pl = Kmalloc(km, mb_place_t, n); /* worst-case: all kept */
+			kept_alt = Kmalloc(km, uint8_t, n);
+			/* Every self-parented hit is kept unconditionally, so record those
+			 * placements first: a twin can sit at a lower index than the
+			 * primary it lifts onto. */
+			for (i = 0; i < n; ++i) {
+				if (r[i].parent == i || r[i].inv) {
+					mb_place_t pl = mb_hit_place(l2b, &r[i]);
+					if (pl.liftable) kept_alt[n_kept] = r[i].is_alt, kept_pl[n_kept++] = pl;
+				}
+			}
+		}
 		for (i = 0; i < n; ++i) {
 			int p = r[i].parent;
 			if (p == i || r[i].inv) {
 				keep[i] = 1;
-			} else if ((r[i].score >= r[p].score * pri_ratio || r[i].score + min_diff >= r[p].score) && n_2nd < best_n) {
-				if (!(r[i].qs == r[p].qs && r[i].qe == r[p].qe && r[i].tid == r[p].tid && r[i].ts == r[p].ts && r[i].te == r[p].te))
-					keep[i] = 1, ++n_2nd;
+			} else if (r[i].score >= r[p].score * pri_ratio || r[i].score + min_diff >= r[p].score) {
+				if (!(r[i].qs == r[p].qs && r[i].qe == r[p].qe && r[i].tid == r[p].tid && r[i].ts == r[p].ts && r[i].te == r[p].te)) {
+					/* An alternate placement of a locus already kept -- an ALT twin
+					 * of a kept hit, or a primary-assembly hit whose ALT twin is
+					 * kept -- is grouped with it later and adds no competing
+					 * locus, so it does not spend the best_n secondary budget.
+					 * Spending it would let a locus with many ALT haplotypes crowd
+					 * a genuinely distinct near-tied locus out of the hit list, and
+					 * with it the only evidence that the read is ambiguous. */
+					if (use_lift && mb_place_matches_any(l2b, &r[i], kept_pl, kept_alt, n_kept, !r[i].is_alt, lift_tol))
+						keep[i] = 1;
+					else if (n_2nd < best_n)
+						keep[i] = 1, ++n_2nd;
+				}
 			}
-			if (use_lift && keep[i]) {
-				/* Record non-ALT primaries too: their "lifted" placement is their own
-				 * position, which is exactly the target co-location ALT twins must match. */
+			if (use_lift && keep[i] && !(p == i || r[i].inv)) {
+				/* Record kept secondaries too (self-parented hits were recorded
+				 * above).  A non-ALT hit's "lifted" placement is its own position,
+				 * which is exactly the target co-location ALT twins must match. */
 				mb_place_t pl = mb_hit_place(l2b, &r[i]);
-				if (pl.liftable) kept_pl[n_kept++] = pl;
+				if (pl.liftable) kept_alt[n_kept] = r[i].is_alt, kept_pl[n_kept++] = pl;
 			}
 		}
 		/* Pass 2 (survival guard): for each not-yet-kept ALT hit, force-keep it
@@ -703,13 +726,31 @@ void mb_select_sub(void *km, float pri_ratio, int min_diff, int best_n, int *n_,
 		 * intentionally generous: over-keeping is cheap; the authoritative grouping
 		 * happens later.  Never make this tolerance tighter than MB_LIFT_TOL. */
 		if (use_lift) {
-			for (i = 0; i < n; ++i) {
+			/* --dbg-no-alt-survive ablates just this guard (testing), so a fixture
+			 * can assert the RED state (twin dropped) as well as the GREEN one. */
+			int ablate = (kom_dbg_flag & MB_DBG_NO_ALT_SURVIVE) != 0;
+			if (!ablate) for (i = 0; i < n; ++i) {
 				if (!keep[i] && r[i].is_alt) {
-					if (mb_place_matches_any(l2b, &r[i], kept_pl, n_kept, lift_tol))
+					if (mb_place_matches_any(l2b, &r[i], kept_pl, kept_alt, n_kept, 0, lift_tol))
 						keep[i] = 1;
 				}
 			}
-			kfree(km, kept_pl);
+			/* A pruned hit at a locus no kept hit occupies is still evidence that
+			 * the read is ambiguous.  mb_set_parent() already counted it in its
+			 * parent's subsc/dp_max2, but mb_reconcile_alt() resets those to
+			 * rebuild them from the surviving groups, so record it on the parent
+			 * for reconciliation to keep.  Without this, -N 0 prunes a distinct
+			 * tied locus, keeps the best hit's ALT twin, and the best hit ends up
+			 * with no competitor at all. */
+			for (i = 0; i < n; ++i) {
+				mb_hit_t *rp;
+				if (keep[i] || r[i].parent == i || r[i].parent < 0 || r[i].parent >= n) continue;
+				if (mb_place_matches_any(l2b, &r[i], kept_pl, kept_alt, n_kept, 0, lift_tol)) continue;
+				rp = &r[r[i].parent];
+				if (r[i].score > rp->xsub_sc) rp->xsub_sc = r[i].score;
+				if (r[i].p && r[i].p->dp_max > rp->xsub_dp) rp->xsub_dp = r[i].p->dp_max;
+			}
+			kfree(km, kept_pl); kfree(km, kept_alt);
 		}
 		for (i = k = 0; i < n; ++i) {
 			if (keep[i]) r[k++] = r[i];

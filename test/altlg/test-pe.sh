@@ -10,18 +10,21 @@
 #      identical ALT twin contig.  On primary the pair is best; on the ALT twin an
 #      equally-good second PAIR forms (pairs form only within one contig).  Without
 #      Hook B that twin pair depresses paux.sub_sc => mapq_pe ~= 0 and the ALT twin
-#      can even win sam_pri.  With Hook B (exclude non-rep group members from pair
-#      enumeration) the twin pair never forms: chrP is the proper-pair primary for
-#      BOTH mates with MAPQ>0, the chrP_altF twin records are secondary (0x100).
+#      can even win sam_pri.  With Hook B (keep one pair per liftover-group pair,
+#      preferring representative endpoints) the twin pair is not a competitor:
+#      chrP is the proper-pair primary for BOTH mates with MAPQ>0, the chrP_altF
+#      twin records are secondary (0x100).
 #      [RED proven: pre-Hook-B mapq_pe collapses and chrP_altF wins the pair.]
 #  (PARALOG) Hook C: a pair where one mate is an ambiguous paralog (COPY1/COPY2 on
 #      chrP whose ALT twins lift just outside MB_LIFT_TOL).  The chimeric demotion
 #      loop (pe.c:524-535) would, by query overlap alone, fold the COPY2 hit under
 #      the chosen COPY1 pair-hit -- merging two DISTINCT lifted groups and undoing
-#      the Task-4 paralog guard.  Hook C skips the demotion across distinct lifted
-#      groups, so COPY2 stays its own group representative: it appears as a
-#      supplementary (0x800) record, NOT a demoted secondary (0x100).
-#      [RED proven: pre-Hook-C COPY2 is 0x100 (merged).]
+#      the Task-4 paralog guard.  Group membership is not SAM classification:
+#      COPY2 is a competing placement of the same read bases, so it is emitted as
+#      secondary (0x100), never supplementary (0x800) or in SA.  This checks the
+#      outcome only: COPY2 overlaps COPY1 on the whole read, so it is already
+#      secondary when the demotion loop (which looks only at self-parented hits)
+#      runs; the Hook C guard is not reached, and removing it leaves this green.
 #  (RESCUE) is_alt stamp + Hook A: one mate is peppered so it cannot seed and is
 #      recovered only by mate rescue, landing inside an ALT-twinned window.  The
 #      rescued ALT hit must carry is_alt (mb_matesw_align memset clears it) so the
@@ -29,11 +32,36 @@
 #      (unmapped single-end), the rescued chrP_altG hit is grouped (secondary,
 #      0x100) rather than a second proper-pair primary, chrP is the proper-pair
 #      primary with MAPQ>0.
+#  (ALTPAIR) a mate that exists only inside an ALT insertion pairs with its
+#      mate's ALT hit -- a non-representative member of the mate's group.  Pairs
+#      are enumerated over every physical hit and only then de-duplicated per
+#      group pair, so this pair is found (rescue off); dropping non-representative
+#      ALT endpoints up front leaves the read pair unpaired.
+#  (ALTBETTER) the ALT copy of a pair fits better than its primary copy.  The
+#      group pair is reported on its representatives: both mates proper-pair
+#      primaries on chrP, the ALT records secondary.
+#  (ALTTIE) pairs that tie exactly between a primary-assembly locus and a
+#      distinct ALT locus (different liftover groups) are reported on the
+#      primary assembly, as single-end ties are.
+#  (ALTDEEP) as ALTPAIR, but the mate's ALT hit belongs to a competing group
+#      whose representative is secondary to an exact hit elsewhere, so the pair
+#      endpoint is two levels below the SAM primary.  Re-rooting must demote that
+#      top hit to secondary: no supplementary record and no SA tag.
+#  (RESCUE-TIE) the anchor read has an ALT-twinned locus plus a paralog, and the
+#      rescue-only mate fits beside the locus and its ALT twin but not the
+#      paralog.  The two equal rescues come from ONE liftover group, so they are
+#      not a tie: the pair MAPQ must not be damped to ~1.
+#  (RESCUE-PEAK) as RESCUE, but the rescue window also holds a weaker copy of
+#      the mate's locus, so the rescue alignment has a second peak that never
+#      becomes a hit.  An exact ALT copy adds no competitor, so the pair must be
+#      reported exactly as on the same reference without the ALT contig: same
+#      MAPQ for both mates, and the rescued mate keeps its second peak (md tag).
 #  (BASELINE) chrM PE with NO .alt: every hook is gated (mb_any_alt false / no ALT
 #      hits), so output is byte-identical across runs.
 #
 # Usage: test/altlg/test-pe.sh [<minibwa-dir>]
 set -eu
+. "$(dirname "$0")/lib.sh"
 
 MDIR="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
 MINIBWA="$MDIR/minibwa"
@@ -43,19 +71,19 @@ MINIBWA="$MDIR/minibwa"
 MK_HAPPY="$MDIR/test/altlg/mkfixture-pe-happy.sh"
 MK_PARA="$MDIR/test/altlg/mkfixture-pe-paralog.sh"
 MK_RESC="$MDIR/test/altlg/mkfixture-pe-rescue.sh"
+MK_APAIR="$MDIR/test/altlg/mkfixture-pe-altpair.sh"
+MK_RTIE="$MDIR/test/altlg/mkfixture-pe-rescuetie.sh"
+MK_ADEEP="$MDIR/test/altlg/mkfixture-pe-altdeep.sh"
+MK_ABETTER="$MDIR/test/altlg/mkfixture-pe-altbetter.sh"
+MK_ATIE="$MDIR/test/altlg/mkfixture-pe-alttie.sh"
+MK_RPEAK="$MDIR/test/altlg/mkfixture-pe-rescuepeak.sh"
 
 TMPD=$(mktemp -d /tmp/altlg-pe.XXXXXX)
 trap 'rm -rf "$TMPD"' EXIT
 
-fail() { echo "FAIL: $1"; exit 1; }
-ok()   { echo "  ok: $1"; }
 
 # has_bit <flag> <bit> -> "1" if (flag & bit) else "0" (single power-of-two bit).
-has_bit() { mawk -v f="$1" -v b="$2" 'BEGIN{ f=int(f); b=int(b);
-    printf "%d\n", (int(f/b)%2==1)?1:0; }'; }
 # flag_of <sam> <qname> <rname> <pos> -> FLAG of the matching record (pos optional).
-flag_of() { mawk -v q="$2" -v c="$3" -v p="${4:-}" '$1==q && $3==c && (p=="" || $4==p){print $2; exit}' "$1"; }
-mapq_of() { mawk -v q="$2" -v c="$3" -v p="${4:-}" '$1==q && $3==c && (p=="" || $4==p){print $5; exit}' "$1"; }
 # proper-pair primary FLAG for a given mate-bit (0x40 first / 0x80 last).
 prim_flag_mate() { mawk -v q="$2" -v mb="$3" '$1==q { f=int($2);
     if (int(f/256)%2==0 && int(f/2048)%2==0 && int(f/mb)%2==1) { print $2; exit } }' "$1"; }
@@ -108,20 +136,18 @@ echo "----- paralog r-para SAM -----"
 mawk '$1=="r-para"{printf "%s flag=%d %s pos=%s mapq=%s\n",$1,$2,$3,$4,$5}' "$TMPD/para.sam"
 echo "------------------------------"
 # COPY1 is the chosen pair-hit (first mate, the unique R2 anchors it near COPY1).
-# COPY2 lives at chrP pos 2371 (0-based 2370).  Hook C must keep it a DISTINCT
-# lifted group: it must NOT be demoted to 0x100 secondary (which is what the
-# cross-group merge would do).  A separate group rep that is not sam_pri shows as
-# 0x800 supplementary.
+# COPY2 lives at chrP pos 2371 (0-based 2370) and is a DISTINCT lifted group.
+# Group membership and SAM classification are separate: COPY2 stays its own
+# group for MAPQ and pairing, but it is a competing placement of the same read
+# bases, so SAM must emit it as secondary (0x100) -- never as a supplementary
+# (0x800) record or an SA entry, which are reserved for split segments.
 c2_flag=$(flag_of "$TMPD/para.sam" r-para chrP 2371)
 [ -n "$c2_flag" ] || fail "(PARALOG) no chrP record at pos 2371 (COPY2)"
-c2_sec=$(has_bit "$c2_flag" 256)
-[ "$c2_sec" = "0" ] || fail "(PARALOG) COPY2 (pos 2371) is 0x100 secondary (flag=$c2_flag): merged into COPY1's group (Hook C failed)"
-# Pin the CURRENT state: a distinct group rep that is not sam_pri shows as 0x800
-# supplementary.  NOTE: whether distinct paralog loci should be 0x800 vs 0x100
-# (per bwa-postalt) is a DEFERRED open question for Task 6; this assertion locks
-# in today's behavior so any future change here is caught and reviewed.
-[ "$(has_bit "$c2_flag" 2048)" = "1" ] || fail "(PARALOG) COPY2 expected supplementary (0x800), got flag=$c2_flag"
-ok "(PARALOG) COPY2 (pos 2371, flag=$c2_flag) NOT demoted to secondary: distinct lifted group preserved (0x800 supplementary)"
+[ "$(has_bit "$c2_flag" 2048)" = "0" ] || fail "(PARALOG) COPY2 (pos 2371) is supplementary (flag=$c2_flag): a competing full-read placement must not be 0x800"
+[ "$(has_bit "$c2_flag" 256)" = "1" ] || fail "(PARALOG) COPY2 (pos 2371) expected secondary (0x100), got flag=$c2_flag"
+sa=$(mawk '$1=="r-para"{for(i=12;i<=NF;i++) if(substr($i,1,5)=="SA:Z:") print $i}' "$TMPD/para.sam")
+[ -z "$sa" ] || fail "(PARALOG) SA tag present ($sa): competing placements must not appear in SA"
+ok "(PARALOG) COPY2 (pos 2371, flag=$c2_flag) is secondary, not supplementary; no SA tag"
 
 # =========================================================================
 echo "[test-pe] (RESCUE / is_alt stamp + Hook A) building fixture ..."
@@ -156,6 +182,114 @@ rg_flag=$(mawk '$1=="r-rescue" && $3=="chrP_altG" && int($2/128)%2==1{print $2; 
 ok "(RESCUE) rescued chrP_altG hit is grouped (secondary 0x100, not a competing pair)"
 
 # =========================================================================
+# =========================================================================
+echo "[test-pe] (ALTPAIR) building fixture ..."
+AD="$TMPD/altpair"; /bin/sh "$MK_APAIR" "$AD" 2>/dev/null
+"$MINIBWA" index "$AD/ref.fa" 2>/dev/null
+"$MINIBWA" map --rescue=0 --outn=50 "$AD/ref.fa" "$AD/reads_1.fq" "$AD/reads_2.fq" 2>/dev/null \
+    | mawk '$1 !~ /^@/' > "$TMPD/altpair.sam"
+echo "----- altpair r-altpair SAM -----"
+mawk '$1=="r-altpair"{printf "%s flag=%d %s pos=%s mapq=%s\n",$1,$2,$3,$4,$5}' "$TMPD/altpair.sam"
+echo "---------------------------------"
+for mb in 64 128; do
+    pf=$(prim_flag_mate "$TMPD/altpair.sam" r-altpair "$mb")
+    [ -n "$pf" ] || fail "(ALTPAIR) no primary for mate bit $mb"
+    [ "$(has_bit "$pf" 2)" = "1" ] || fail "(ALTPAIR) mate $mb primary not a proper pair (flag=$pf): the ALT-to-ALT pair was dropped before pairing"
+    rn=$(mawk -v mb="$mb" '$1=="r-altpair"{f=int($2); if(int(f/256)%2==0 && int(f/2048)%2==0 && int(f/mb)%2==1){print $3; exit}}' "$TMPD/altpair.sam")
+    [ "$rn" = "chrP_altI" ] || fail "(ALTPAIR) mate $mb primary on $rn, expected chrP_altI (the only concordant placement)"
+done
+ok "(ALTPAIR) both mates proper-pair primaries on chrP_altI with rescue off"
+
+# =========================================================================
+echo "[test-pe] (ALTBETTER) building fixture ..."
+BD="$TMPD/altbetter"; /bin/sh "$MK_ABETTER" "$BD" 2>/dev/null
+run_pe "$BD" "$TMPD/altbetter.sam"
+echo "----- altbetter r-altbetter SAM -----"
+mawk '$1=="r-altbetter"{printf "%s flag=%d %s pos=%s mapq=%s\n",$1,$2,$3,$4,$5}' "$TMPD/altbetter.sam"
+echo "-------------------------------------"
+for mb in 64 128; do
+    pf=$(prim_flag_mate "$TMPD/altbetter.sam" r-altbetter "$mb")
+    [ -n "$pf" ] || fail "(ALTBETTER) no primary for mate bit $mb"
+    [ "$(has_bit "$pf" 2)" = "1" ] || fail "(ALTBETTER) mate $mb primary not a proper pair (flag=$pf)"
+    rn=$(mawk -v mb="$mb" '$1=="r-altbetter"{f=int($2); if(int(f/256)%2==0 && int(f/2048)%2==0 && int(f/mb)%2==1){print $3; exit}}' "$TMPD/altbetter.sam")
+    [ "$rn" = "chrP" ] || fail "(ALTBETTER) mate $mb primary on $rn, expected chrP (the group's representative)"
+done
+n_altpri=$(mawk '$1=="r-altbetter" && $3=="chrP_altB" && int($2/256)%2==0' "$TMPD/altbetter.sam" | wc -l | tr -d ' ')
+[ "$n_altpri" = "0" ] || fail "(ALTBETTER) $n_altpri chrP_altB record(s) not secondary"
+ok "(ALTBETTER) a better-scoring ALT pair is reported on its primary-assembly representatives"
+
+# =========================================================================
+echo "[test-pe] (ALTTIE) building fixture ..."
+ED="$TMPD/alttie"; /bin/sh "$MK_ATIE" "$ED" 2>/dev/null
+run_pe "$ED" "$TMPD/alttie.sam"
+echo "----- alttie primaries -----"
+mawk '$1~/^r-alttie/ && int($2/256)%2==0 && int($2/2048)%2==0 {printf "%s flag=%d %s pos=%s mapq=%s\n",$1,$2,$3,$4,$5}' "$TMPD/alttie.sam"
+echo "----------------------------"
+n_pri=$(mawk '$1~/^r-alttie/ && int($2/256)%2==0 && int($2/2048)%2==0 && int($2/2)%2==1 && $3=="chrP"' "$TMPD/alttie.sam" | wc -l | tr -d ' ')
+[ "$n_pri" = "20" ] || fail "(ALTTIE) $n_pri of 20 mates are proper-pair primaries on chrP: a tie between distinct groups was reported on the ALT contig"
+ok "(ALTTIE) exact ties between a primary and an ALT group pair are reported on the primary assembly"
+
+# =========================================================================
+echo "[test-pe] (ALTDEEP) building fixture ..."
+DD="$TMPD/altdeep"; /bin/sh "$MK_ADEEP" "$DD" 2>/dev/null
+"$MINIBWA" index "$DD/ref.fa" 2>/dev/null
+"$MINIBWA" map --rescue=0 --outn=50 "$DD/ref.fa" "$DD/reads_1.fq" "$DD/reads_2.fq" 2>/dev/null \
+    | mawk '$1 !~ /^@/' > "$TMPD/altdeep.sam"
+echo "----- altdeep r-altdeep SAM -----"
+mawk '$1=="r-altdeep"{printf "%s flag=%d %s pos=%s mapq=%s\n",$1,$2,$3,$4,$5}' "$TMPD/altdeep.sam"
+echo "---------------------------------"
+pf=$(prim_flag_mate "$TMPD/altdeep.sam" r-altdeep 64)
+[ -n "$pf" ] || fail "(ALTDEEP) no primary for R1"
+[ "$(has_bit "$pf" 2)" = "1" ] || fail "(ALTDEEP) R1 primary not a proper pair (flag=$pf)"
+rn=$(mawk '$1=="r-altdeep"{f=int($2); if(int(f/256)%2==0 && int(f/2048)%2==0 && int(f/64)%2==1){print $3":"$4; exit}}' "$TMPD/altdeep.sam")
+[ "$rn" = "chrP_altI:261" ] || fail "(ALTDEEP) R1 primary at $rn, expected chrP_altI:261 (the only concordant placement)"
+n_supp=$(mawk '$1=="r-altdeep" && int($2/2048)%2==1' "$TMPD/altdeep.sam" | wc -l | tr -d ' ')
+[ "$n_supp" = "0" ] || fail "(ALTDEEP) $n_supp supplementary record(s): the read's old top hit was left self-parented"
+n_sa=$(mawk '$1=="r-altdeep"{for(i=12;i<=NF;i++) if($i~/^SA:Z:/) n++} END{print n+0}' "$TMPD/altdeep.sam")
+[ "$n_sa" = "0" ] || fail "(ALTDEEP) $n_sa SA tag(s) on r-altdeep"
+af=$(flag_of "$TMPD/altdeep.sam" r-altdeep chrP 6401)
+[ -n "$af" ] && [ "$(has_bit "$af" 256)" = "1" ] || fail "(ALTDEEP) exact hit chrP:6401 not secondary (flag=${af:-none})"
+ok "(ALTDEEP) a two-level-deep pair endpoint re-roots: old top hit secondary, no supplementary/SA"
+
+# =========================================================================
+echo "[test-pe] (RESCUE-TIE) building fixture ..."
+TD="$TMPD/rtie"; /bin/sh "$MK_RTIE" "$TD" 2>/dev/null
+run_pe "$TD" "$TMPD/rtie.sam"
+echo "----- rescue-tie r-rtie SAM -----"
+mawk '$1=="r-rtie"{printf "%s flag=%d %s pos=%s mapq=%s\n",$1,$2,$3,$4,$5}' "$TMPD/rtie.sam"
+echo "---------------------------------"
+for mb in 64 128; do
+    pf=$(prim_flag_mate "$TMPD/rtie.sam" r-rtie "$mb")
+    pm=$(prim_mapq_mate "$TMPD/rtie.sam" r-rtie "$mb")
+    rn=$(mawk -v mb="$mb" '$1=="r-rtie"{f=int($2); if(int(f/256)%2==0 && int(f/2048)%2==0 && int(f/mb)%2==1){print $3":"$4; exit}}' "$TMPD/rtie.sam")
+    [ -n "$pf" ] || fail "(RESCUE-TIE) no primary for mate bit $mb"
+    [ "$(has_bit "$pf" 2)" = "1" ] || fail "(RESCUE-TIE) mate $mb primary not a proper pair (flag=$pf)"
+    case "$rn" in chrP:3081|chrP:3441) ;; *) fail "(RESCUE-TIE) mate $mb primary at $rn, expected chrP:3081/3441";; esac
+    # The coin-flip damp floors the pair MAPQ at 1; a unique group pair must be above it.
+    [ "$pm" -gt 1 ] || fail "(RESCUE-TIE) mate $mb MAPQ=$pm: a within-group rescue tie damped a unique group-pair recovery"
+done
+ok "(RESCUE-TIE) same-group rescues are not a tie: pair MAPQ kept above the damp floor"
+
+# =========================================================================
+echo "[test-pe] (RESCUE-PEAK) building fixtures ..."
+/bin/sh "$MK_RPEAK" "$TMPD/rpeak" twin 2>/dev/null
+/bin/sh "$MK_RPEAK" "$TMPD/rpeak-ctl" notwin 2>/dev/null
+"$MINIBWA" index "$TMPD/rpeak-ctl/ref.fa" 2>/dev/null
+"$MINIBWA" map --outn=50 "$TMPD/rpeak-ctl/ref.fa" "$TMPD/rpeak-ctl/reads_1.fq" "$TMPD/rpeak-ctl/reads_2.fq" 2>/dev/null \
+    | mawk '$1 !~ /^@/' > "$TMPD/rpeak-ctl.sam"
+run_pe "$TMPD/rpeak" "$TMPD/rpeak.sam"
+# FLAG, contig, POS, MAPQ and the md tag (dp_max - dp_max2) of each primary.
+prim_summary() { mawk '$1=="r-peak" { f=int($2); if (int(f/256)%2==0 && int(f/2048)%2==0) {
+    md="-"; for (i=12;i<=NF;i++) if (substr($i,1,5)=="md:i:") md=$i
+    print $2, $3, $4, $5, md } }' "$1"; }
+echo "----- rescue-peak r-peak primaries: with ALT twin / without -----"
+prim_summary "$TMPD/rpeak.sam"; echo "--"; prim_summary "$TMPD/rpeak-ctl.sam"
+echo "-----------------------------------------------------------------"
+[ -n "$(prim_summary "$TMPD/rpeak-ctl.sam")" ] || fail "(RESCUE-PEAK) the control produced no primary records"
+[ "$(prim_summary "$TMPD/rpeak.sam")" = "$(prim_summary "$TMPD/rpeak-ctl.sam")" ] \
+    || fail "(RESCUE-PEAK) primaries differ from the reference without the ALT twin (a lost rescue second peak shows in md; a twin counted as a second hit shows in MAPQ)"
+ok "(RESCUE-PEAK) primaries match the reference without the ALT twin, second peak included"
+
 echo "[test-pe] (BASELINE) chrM PE, no .alt: byte-identical to stock ..."
 chrm_baseline "(BASELINE) chrM PE" pe --outn=5
 

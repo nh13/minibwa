@@ -2,8 +2,8 @@
 # Integration test for l2b_set_alt / l2b_lift (Task 1: span-lift index).
 # Builds a synthetic fixture, indexes it with minibwa, and verifies:
 #   1. chrP_alt is flagged ALT (ex-lift-check exits 0).
-#   2. lift(100) succeeded (ok=1) and maps to pri=100 (identity, in block 0).
-#   3. lift(400) succeeded (ok=1) and maps to pri=395 (5bp insertion shifts by 5).
+#   2. lift(100) succeeds and maps to pri=100 (identity, in block 0).
+#   3. lift(400) succeeds and maps to pri=395 (5bp insertion shifts by 5).
 # Usage: test/altlg/test-lift.sh [<minibwa-dir>]
 # <minibwa-dir> defaults to two levels above this script's directory.
 set -eu
@@ -22,41 +22,19 @@ echo "[test-lift] building fixture in $TMPD ..."
 echo "[test-lift] indexing with minibwa ..."
 "$MINIBWA" index "$TMPD/ref.fa" 2>/dev/null
 
-echo "[test-lift] running ex-lift-check ..."
-OUT=$("$EX_LIFT" "$TMPD/ref.fa" 2>&1)
-echo "[test-lift] output: $OUT"
-
-# --- assertion 1: chrP_alt is flagged ALT (program exits non-zero and prints error if not) ---
-# exit-code already checked by set -e above.
-
-# Output format: lift(100)=<ok1> pri=<pp1>  lift(400)=<ok2> pri=<pp2>
-
-# --- assertion 2a: lift(100) succeeded (ok1=1) ---
-OK1=$(printf '%s\n' "$OUT" | mawk '{if(match($0,/lift\(100\)=[0-9]+/)) print substr($0,RSTART+10,RLENGTH-10)}')
-if [ "$OK1" != "1" ]; then
-    echo "FAIL: lift(100) expected ok=1, got '$OK1'"
-    exit 1
-fi
-
-# --- assertion 2b: lift(100) maps to pri=100 (identity: pos 100 is in block 0, no shift) ---
-PRI1=$(printf '%s\n' "$OUT" | mawk '{if(match($0,/lift\(100\)=[0-9]+ pri=[0-9]+/)) {s=substr($0,RSTART,RLENGTH); if(match(s,/pri=[0-9]+/)) print substr(s,RSTART+4,RLENGTH-4)}}')
-if [ "$PRI1" != "100" ]; then
-    echo "FAIL: lift(100) expected pri=100, got '$PRI1'"
-    exit 1
-fi
-
-# --- assertion 3a: lift(400) succeeded (ok2=1) ---
-OK2=$(printf '%s\n' "$OUT" | mawk '{if(match($0,/lift\(400\)=[0-9]+/)) print substr($0,RSTART+10,RLENGTH-10)}')
-if [ "$OK2" != "1" ]; then
-    echo "FAIL: lift(400) expected ok=1, got '$OK2'"
-    exit 1
-fi
-
-# --- assertion 3b: lift(400) maps to pri=395 (5bp insertion shifts coordinates by 5) ---
-PRI2=$(printf '%s\n' "$OUT" | mawk '{if(match($0,/lift\(400\)=[0-9]+ pri=[0-9]+/)) {s=substr($0,RSTART,RLENGTH); if(match(s,/pri=[0-9]+/)) print substr(s,RSTART+4,RLENGTH-4)}}')
-if [ "$PRI2" != "395" ]; then
-    echo "FAIL: lift(400) expected pri=395, got '$PRI2'"
-    exit 1
+echo "[test-lift] running ex-lift-check (check mode) ..."
+# Check mode compares each lift against its expected primary position and exits
+# nonzero on any mismatch, a hole included; it also fails if chrP_alt is not
+# flagged ALT or the .alt loads no records.
+"$EX_LIFT" "$TMPD/ref.fa" chrP_alt 100 100 chrP_alt 400 395 \
+    || { echo "FAIL: lift(100) expected pri=100 and lift(400) expected pri=395 (5bp insertion)"; exit 1; }
+# Any negative expectation means "in a hole": position 302 is inside the 5bp
+# insertion, so it must pass as -1 and as -2 alike.
+"$EX_LIFT" "$TMPD/ref.fa" chrP_alt 302 -1 chrP_alt 302 -2 \
+    || { echo "FAIL: lift(302) should be a hole (the 5bp insertion), whatever negative value is expected"; exit 1; }
+# ...and a hole expectation must fail on a position that lifts.
+if "$EX_LIFT" "$TMPD/ref.fa" chrP_alt 100 -1 >/dev/null; then
+    echo "FAIL: ex-lift-check accepted a hole expectation for a liftable position"; exit 1
 fi
 
 # --- Overlapping records on one ALT contig ---

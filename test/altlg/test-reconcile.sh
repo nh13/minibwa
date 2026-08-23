@@ -25,14 +25,24 @@
 #      lifted_st (same pri_tid/strand, |Δlst| <= MB_LIFT_TOL) must NOT be merged
 #      — they are chimeric segments, not the same alignment on primary vs ALT.
 #      The ALT-contig hit for the second segment stays an INDEPENDENT group
-#      representative (parent == id), preserving the genuine competitor so MAPQ
+#      representative (grp == id), preserving the genuine competitor so MAPQ
 #      is not inflated.  Before the fix the merge ignored query overlap and the
-#      segment-2 hit was demoted to a same-group subordinate (parent != id).
-#      Asserted via the ex-group-check probe (parent/subsc per hit).
+#      segment-2 hit was demoted to a same-group subordinate (grp != id).
+#      Asserted via the ex-group-check probe (grp/subsc per hit).
+#  (e) a competing group is scored by its best query-overlapping member, not
+#      only by its non-ALT reporting representative: an ALT member that ties
+#      the best hit must still zero its MAPQ.
+#  (f) the representative's OWN group is scored the same way, so a read that
+#      fits an ALT twin best is reported on that locus's primary representative
+#      with a positive MAPQ; also pins verified projected anchors (true AS) and
+#      secondary (not supplementary) competing placements.
+#  (g) ALT twins of a kept locus do not spend the -N secondary budget, so a
+#      locus with many ALT haplotypes cannot prune a distinct near-tied locus.
 #  Baseline: chrM (no .alt) — mb_any_alt gate => pass never runs => byte-identical.
 #
 # Usage: test/altlg/test-reconcile.sh [<minibwa-dir>]
 set -eu
+. "$(dirname "$0")/lib.sh"
 
 MDIR="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
 MINIBWA="$MDIR/minibwa"
@@ -48,28 +58,12 @@ MK_CHIM="$MDIR/test/altlg/mkfixture-chimera.sh"
 TMPD=$(mktemp -d /tmp/altlg-reconcile.XXXXXX)
 trap 'rm -rf "$TMPD"' EXIT
 
-fail() { echo "FAIL: $1"; exit 1; }
-ok()   { echo "  ok: $1"; }
 
 # flag_of <sam> <qname> <rname>  -> FLAG of the first matching record
-flag_of() { mawk -v q="$2" -v c="$3" '$1==q && $3==c {print $2; exit}' "$1"; }
-mapq_of() { mawk -v q="$2" -v c="$3" '$1==q && $3==c {print $5; exit}' "$1"; }
 # has_bit <flag> <bit>  -> "1" if (flag & bit) else "0".  <bit> must be a single
 # power-of-two (FLAG bits via integer arithmetic; mawk lacks a portable &).
-has_bit() {
-    mawk -v f="$1" -v b="$2" 'BEGIN{ f=int(f); b=int(b);
-        printf "%d\n", (int(f / b) % 2 == 1) ? 1 : 0; }'
-}
 # primary_flag <sam> <qname>  -> FLAG of the record without 0x100 (secondary)
 # and without 0x800 (supplementary) — i.e. the SAM primary line.
-primary_flag() {
-    mawk -v q="$2" '$1==q { f=int($2);
-        if (int(f/256)%2==0 && int(f/2048)%2==0) { print $2; exit } }' "$1"
-}
-primary_mapq() {
-    mawk -v q="$2" '$1==q { f=int($2);
-        if (int(f/256)%2==0 && int(f/2048)%2==0) { print $5; exit } }' "$1"
-}
 
 # =========================================================================
 echo "[test-reconcile] building reconcile fixture ..."
@@ -109,8 +103,6 @@ fi
 # --- case (c): homologous-divergent twin ---
 echo "== case (c): divergent twin does not zero the MAPQ =="
 # as_of <sam> <qname> <rname> -> integer of the AS:i: tag of the first match
-as_of() { mawk -v q="$2" -v c="$3" '$1==q && $3==c {
-    for(i=12;i<=NF;i++){ if(substr($i,1,5)=="AS:i:"){ print substr($i,6); exit } } }' "$1"; }
 cc_flag=$(flag_of "$TMPD/rec.sam" r-diverge chrP)
 cc_mapq=$(mapq_of "$TMPD/rec.sam" r-diverge chrP)
 [ -n "$cc_flag" ] || fail "(c) no chrP record for r-diverge"
@@ -167,6 +159,46 @@ pb_mapq=$(primary_mapq "$PARD/par.sam" r-para)
 [ "$pb_mapq" = "0" ] || fail "(b) r-para primary MAPQ=$pb_mapq; expected 0 (paralogs must not merge)"
 ok "(b) r-para primary MAPQ=$pb_mapq (low-MAPQ multi-mapper; groups not merged)"
 
+# The MAPQ==0 check above is necessary but NOT sufficient: COPY1 and COPY2 are two
+# distinct non-ALT primary loci, so they force MAPQ 0 regardless of what
+# reconciliation does with altB — a wrongful merge of altB into COPY1's group
+# would still leave two co-scoring groups and MAPQ 0, so it passes either way.
+# Probe the grouping DIRECTLY: altB is 2*tol from COPY1 and MUST remain its own
+# group representative (grp == id); a wrongful cross-tolerance merge would set
+# its grp to COPY1's id.  (grp is the liftover group; parent is the separate SAM
+# classification, and a competing representative is secondary, parent != id.)
+# This is the assertion that actually exercises the paralog guard under test.
+[ -x "$EX_GROUP" ] || fail "(b) ex-group-check probe not built ($EX_GROUP); run 'make -C api-test'"
+echo "[test-reconcile] paralog grouping dump ..."
+"$EX_GROUP" "$PARD/ref.fa" "$PARD/reads.fq" 2>/dev/null > "$PARD/grp.txt"
+[ -s "$PARD/grp.txt" ] || fail "(b) ex-group-check emitted no grouping rows"
+cat "$PARD/grp.txt"
+grp_field() { # <file> <ctg> <key> -> value of key= on the first row for that ctg
+    mawk -v c="$2" -v k="$3" '
+        { ctg=""; want=""; for(i=1;i<=NF;i++){ n=index($i,"=");
+            if(n>0){ key=substr($i,1,n-1); val=substr($i,n+1);
+                     if(key=="ctg") ctg=val; if(key==k) want=val; } }
+          if(ctg==c){ print want; exit } }' "$1"
+}
+b_id=$(grp_field     "$PARD/grp.txt" chrP_altB id)
+b_grp=$(grp_field "$PARD/grp.txt" chrP_altB grp)
+[ -n "$b_id" ] && [ -n "$b_grp" ] || fail "(b) chrP_altB not present in grouping dump"
+[ "$b_grp" = "$b_id" ] || fail "(b) chrP_altB merged into another group (grp=$b_grp != id=$b_id); paralog twin 2*tol away must NOT merge"
+ok "(b) chrP_altB is its own group rep (grp=$b_grp == id=$b_id): paralog twin not merged across tolerance"
+
+# Group membership is not SAM classification.  COPY1, COPY2 and the unmerged
+# chrP_altB group are all full-read placements of the same 150 bases: they stay
+# separate groups for MAPQ, but SAM must report one primary and the rest as
+# secondary (0x100).  Supplementary records (0x800) and SA are for the split
+# segments of a chimeric read, never for alternative placements.
+n_supp=$(mawk '$1=="r-para"{f=int($2); if(int(f/2048)%2==1) c++} END{print c+0}' "$PARD/par.sam")
+[ "$n_supp" = "0" ] || fail "(b) $n_supp supplementary (0x800) record(s): competing full-read placements must be secondary"
+n_sa=$(mawk '$1=="r-para"{for(i=12;i<=NF;i++) if(substr($i,1,5)=="SA:Z:") c++} END{print c+0}' "$PARD/par.sam")
+[ "$n_sa" = "0" ] || fail "(b) $n_sa record(s) carry SA: competing placements must not appear in SA"
+pb_rname=$(mawk '$1=="r-para"{f=int($2); if(int(f/256)%2==0 && int(f/2048)%2==0){print $3; exit}}' "$PARD/par.sam")
+[ "$pb_rname" = "chrP" ] || fail "(b) SAM primary on '$pb_rname'; expected chrP when a primary and an ALT-only group tie"
+ok "(b) one primary on chrP, every competing placement secondary; no 0x800, no SA"
+
 # =========================================================================
 # --- case (d): chimera — disjoint query spans must NOT merge ---
 # This case LOCKS the query-overlap requirement of mb_reconcile_alt's merge
@@ -178,9 +210,9 @@ ok "(b) r-para primary MAPQ=$pb_mapq (low-MAPQ multi-mapper; groups not merged)"
 # Probed at the grouping level (SAM flags are insensitive here — chrP_altE is
 # 0x100 secondary regardless, via mb_set_sam_pri's own overlap logic):
 #   BEFORE the fix: the merge ignored query overlap -> chrP_altE demoted to a
-#                   same-group SUBORDINATE (parent == the SEG1 hit's id, != its
+#                   same-group SUBORDINATE (grp == the SEG1 hit's id, != its
 #                   own id), competitor suppressed (subsc == 0), MAPQ inflated.
-#   AFTER  the fix: chrP_altE stays its own group REPRESENTATIVE (parent == id),
+#   AFTER  the fix: chrP_altE stays its own group REPRESENTATIVE (grp == id),
 #                   its competing score is preserved (subsc > 0).
 echo "[test-reconcile] building chimera fixture ..."
 CHIM="$TMPD/chim"; mkdir -p "$CHIM"
@@ -205,18 +237,155 @@ field_of() {
           if(ctg==c){ print want; exit } }' "$1"
 }
 d_id=$(field_of     "$CHIM/grp.txt" chrP_altE id)
-d_parent=$(field_of "$CHIM/grp.txt" chrP_altE parent)
+d_grp=$(field_of "$CHIM/grp.txt" chrP_altE grp)
 d_subsc=$(field_of  "$CHIM/grp.txt" chrP_altE subsc)
 [ -n "$d_id" ]     || fail "(d) no chrP_altE hit in grouping dump"
-[ -n "$d_parent" ] || fail "(d) chrP_altE missing parent field"
+[ -n "$d_grp" ]    || fail "(d) chrP_altE missing grp field"
 [ -n "$d_subsc" ]  || fail "(d) chrP_altE missing subsc field"
 # Core assertion: the disjoint-span ALT hit is its OWN representative, not a
-# subordinate folded into the SEG1 group.  parent == id  <=>  not merged.
-[ "$d_parent" = "$d_id" ] || fail "(d) chrP_altE merged into another group (parent=$d_parent != id=$d_id); query-disjoint chimeric segments must NOT merge"
-ok "(d) chrP_altE is its own group rep (parent=$d_parent == id=$d_id): disjoint spans not merged"
+# subordinate folded into the SEG1 group.  grp == id  <=>  not merged.
+[ "$d_grp" = "$d_id" ] || fail "(d) chrP_altE merged into another group (grp=$d_grp != id=$d_id); query-disjoint chimeric segments must NOT merge"
+ok "(d) chrP_altE is its own group rep (grp=$d_grp == id=$d_id): disjoint spans not merged"
 # And the genuine competitor's score is preserved (not zeroed by a wrongful merge).
 [ "$d_subsc" -gt 0 ] || fail "(d) chrP_altE subsc=$d_subsc; competitor score should be preserved (>0) when kept separate"
 ok "(d) chrP_altE competitor score preserved (subsc=$d_subsc > 0): MAPQ not inflated"
+
+# =========================================================================
+# --- case (e): a competing group is as good as its BEST overlapping member ---
+# The read X sits exactly at chrP:301 (P1).  A second locus P2 (chrP:1451)
+# carries X with 3 mismatches, and chrP_altX -- an ALT of P2 -- carries X
+# exactly.  P2 and its ALT twin form one group whose reporting representative is
+# the non-ALT P2 hit (3 mismatches), but the read fits that locus as well as the
+# ALT twin does: a tie with P1.  Scoring the group by its representative alone
+# hides the tie and gives P1 a confident MAPQ; it must be 0.
+echo "== case (e): competing group scored by its best overlapping member =="
+. "$(dirname "$0")/fixlib.sh"
+ED="$TMPD/e"; mkdir -p "$ED"
+E_X=$(gen 41 150)
+E_XP=$(printf '%s' "$E_X" | python3 -c "
+import sys
+s = list(sys.stdin.read().strip())
+for i in (30, 75, 120): s[i] = {'A':'C','C':'G','G':'T','T':'A'}[s[i]]
+print(''.join(s))")
+printf '>chrP\n%s%s%s%s%s\n>chrP_altX\n%s\n' \
+    "$(gen 42 300)" "$E_X" "$(gen 43 1000)" "$E_XP" "$(gen 44 300)" "$E_X" > "$ED/ref.fa"
+printf 'chrP_altX\t0\tchrP\t1451\t60\t150M\t*\t0\t0\t*\t*\n' > "$ED/ref.fa.alt"
+printf '@r-e\n%s\n+\n%s\n' "$E_X" "$(printf '%150s' '' | tr ' ' 'I')" > "$ED/reads.fq"
+"$MINIBWA" index "$ED/ref.fa" 2>/dev/null
+"$MINIBWA" map --outn=5 "$ED/ref.fa" "$ED/reads.fq" 2>/dev/null > "$ED/out.sam"
+sam_body "$ED/out.sam" | cut -f1-6
+e_pos=$(mawk '$1!~/^@/{f=int($2); if(int(f/256)%2==0 && int(f/2048)%2==0){print $3":"$4; exit}}' "$ED/out.sam")
+[ "$e_pos" = "chrP:301" ] || fail "(e) SAM primary at '$e_pos', expected the exact match chrP:301"
+e_mapq=$(primary_mapq "$ED/out.sam" r-e)
+[ "$e_mapq" = "0" ] \
+    || fail "(e) chrP:301 MAPQ=$e_mapq, expected 0: the P2 group's ALT member ties it"
+ok "(e) exact hit ties the competing group's best (ALT) member: MAPQ 0"
+
+# =========================================================================
+# --- case (f): a representative's own group is also scored by its best member ---
+# Read X sits on the ALT contig chrP_altY exactly; chrP_altY is an ALT of P1
+# (chrP:301), which carries X with 3 mismatches.  A paralog P2 (chrP:1451)
+# carries X with 1 mismatch.  Group {P1, chrP_altY} fits the read at 300 and
+# {P2} at 290, so the read belongs to P1's locus, reported on its primary-
+# assembly representative P1 with a positive MAPQ.  Scoring competitors by their
+# best member but P1 by its own 270 would instead see P2 (290) beat P1, and
+# give MAPQ 0 (or report P2).  The case also pins two more things:
+#   - P1's AS is its real score, 270: a seed projected from the ALT hit onto P1
+#     must not be trusted as an exact 150bp match across the 3 mismatches
+#     (that reported AS:i:300 with ms:i:270);
+#   - every competing placement is secondary; none is 0x800 or in SA.
+echo "== case (f): own group scored by its best member; projected anchors verified =="
+FD="$TMPD/f"; mkdir -p "$FD"
+F_X=$(gen 61 150)
+f_mut() { printf '%s' "$F_X" | python3 -c "
+import sys
+s = list(sys.stdin.read().strip())
+for i in map(int, sys.argv[1:]): s[i] = {'A':'C','C':'G','G':'T','T':'A'}[s[i]]
+print(''.join(s))" "$@"; }
+printf '>chrP\n%s%s%s%s%s\n>chrP_altY\n%s\n' \
+    "$(gen 62 300)" "$(f_mut 30 75 120)" "$(gen 63 1000)" "$(f_mut 75)" "$(gen 64 300)" "$F_X" > "$FD/ref.fa"
+printf 'chrP_altY\t0\tchrP\t301\t60\t150M\t*\t0\t0\t*\t*\n' > "$FD/ref.fa.alt"
+printf '@r-f\n%s\n+\n%s\n' "$F_X" "$(printf '%150s' '' | tr ' ' 'I')" > "$FD/reads.fq"
+"$MINIBWA" index "$FD/ref.fa" 2>/dev/null
+"$MINIBWA" map --outn=5 "$FD/ref.fa" "$FD/reads.fq" 2>/dev/null > "$FD/out.sam"
+sam_body "$FD/out.sam" | cut -f1-6,12-15
+f_pos=$(mawk '$1!~/^@/{f=int($2); if(int(f/256)%2==0 && int(f/2048)%2==0){print $3":"$4; exit}}' "$FD/out.sam")
+[ "$f_pos" = "chrP:301" ] || fail "(f) SAM primary at '$f_pos', expected P1 chrP:301 (its group fits the read best)"
+f_mapq=$(primary_mapq "$FD/out.sam" r-f)
+[ "$f_mapq" -gt 0 ] || fail "(f) chrP:301 MAPQ=$f_mapq, expected >0: P1's group (300) beats P2 (290)"
+ok "(f) primary chrP:301 with MAPQ=$f_mapq: groups compared best member to best member"
+f_as301=$(mawk '$1=="r-f" && $3=="chrP" && $4==301{for(i=12;i<=NF;i++) if(substr($i,1,5)=="AS:i:") print substr($i,6)}' "$FD/out.sam")
+[ "$f_as301" = "270" ] || fail "(f) chrP:301 AS:i:$f_as301, expected 270 (150 bases, 3 mismatches): an unverified projected anchor inflated the score"
+ok "(f) chrP:301 AS:i:270: projected anchor verified, not trusted across mismatches"
+f_bad=$(mawk '$1=="r-f"{f=int($2); if(int(f/2048)%2==1) c++; for(i=12;i<=NF;i++) if(substr($i,1,5)=="SA:Z:") c++} END{print c+0}' "$FD/out.sam")
+[ "$f_bad" = "0" ] || fail "(f) supplementary record or SA tag present: competing placements must be secondary"
+ok "(f) competing placements secondary; no 0x800, no SA"
+
+# =========================================================================
+# --- case (g): ALT twins do not spend the secondary budget (-N) ---
+# Read X sits exactly at chrP:301 (P1), and exactly on six ALT haplotypes of that
+# locus.  A paralog P2 (chrP:1451) carries X with one mismatch.  The six twins
+# group with P1 and add no competing locus; P2 is the only evidence that the
+# read is ambiguous.  With -N 1 the twins used to take the single secondary
+# slot, P2 was pruned, and P1 reported MAPQ 60.  The MAPQ must not depend on -N.
+echo "== case (g): ALT twins do not crowd a distinct locus out of -N =="
+GD="$TMPD/g"; mkdir -p "$GD"
+G_X=$(gen 71 150)
+G_XP=$(printf '%s' "$G_X" | python3 -c "
+import sys
+s = list(sys.stdin.read().strip())
+s[75] = {'A':'C','C':'G','G':'T','T':'A'}[s[75]]
+print(''.join(s))")
+G_L=$(gen 72 300); G_M=$(gen 74 1000)
+{ printf '>chrP\n%s%s%s%s%s\n' "$G_L" "$G_X" "$G_M" "$G_XP" "$(gen 75 300)"
+  for k in 1 2 3 4 5 6; do
+      printf '>chrP_alt%d\n%s%s%s\n' "$k" "$(printf '%s' "$G_L" | cut -c201-300)" "$G_X" "$(printf '%s' "$G_M" | cut -c1-100)"
+  done; } > "$GD/ref.fa"
+: > "$GD/ref.fa.alt"
+for k in 1 2 3 4 5 6; do
+    printf 'chrP_alt%d\t0\tchrP\t201\t60\t350M\t*\t0\t0\t*\t*\n' "$k" >> "$GD/ref.fa.alt"
+done
+printf '@r-g\n%s\n+\n%s\n' "$G_X" "$(printf '%150s' '' | tr ' ' 'I')" > "$GD/reads.fq"
+"$MINIBWA" index "$GD/ref.fa" 2>/dev/null
+"$MINIBWA" map --outn=10 "$GD/ref.fa" "$GD/reads.fq" 2>/dev/null > "$GD/default.sam"
+"$MINIBWA" map -N 1 --outn=10 "$GD/ref.fa" "$GD/reads.fq" 2>/dev/null > "$GD/n1.sam"
+sam_body "$GD/n1.sam" | cut -f1-6
+g_def=$(primary_mapq "$GD/default.sam" r-g)
+g_n1=$(primary_mapq "$GD/n1.sam" r-g)
+[ "$g_def" -lt 60 ] || fail "(g) default -N: MAPQ=$g_def, expected < 60 (P2 is one mismatch away)"
+[ "$(has_pos "$GD/n1.sam" 1451)" = "1" ] \
+    || fail "(g) -N 1: the paralog chrP:1451 was pruned; the ALT twins spent the secondary budget"
+[ "$g_n1" = "$g_def" ] \
+    || fail "(g) -N 1: MAPQ=$g_n1, default -N: MAPQ=$g_def -- the twins crowded out the competing locus"
+ok "(g) -N 1 keeps the paralog; MAPQ $g_n1 matches the default -N"
+
+# =========================================================================
+# --- case (h): -N 0 must not erase a pruned tied locus ---
+# Read X sits exactly at two loci of chrP, P1 (chrP:1051) and P2 (chrP:2351),
+# and chrP_alt is an exact ALT copy of the region around P1.  With -N 0,
+# mb_select_sub keeps no secondary: it prunes P2 but keeps P1's ALT twin,
+# which co-locates with a kept hit.  Reconciliation then rebuilt P1's
+# competitor scores from the surviving groups alone -- only the twin's, which
+# is P1's own -- and P1 reported MAPQ 60 for a read that ties two loci.  The
+# pruned locus must still count, as it does on the reference without the twin.
+echo "== case (h): -N 0 keeps the evidence of a pruned tied locus =="
+HD="$TMPD/h"; mkdir -p "$HD"
+H_X=$(gen 64 300); H_P="$(gen 61 1000)${H_X}$(gen 62 1000)${H_X}$(gen 63 1000)"
+printf '>chrP\n%s\n' "$H_P" > "$HD/ctl.fa"
+{ cat "$HD/ctl.fa"; printf '>chrP_alt\n%s\n' "$(printf '%s' "$H_P" | cut -c901-1500)"; } > "$HD/ref.fa"
+printf 'chrP_alt\t0\tchrP\t901\t60\t600M\t*\t0\t0\t*\t*\n' > "$HD/ref.fa.alt"
+printf '@r-h\n%s\n+\n%s\n' "$(printf '%s' "$H_X" | cut -c51-200)" "$(printf '%150s' '' | tr ' ' 'I')" > "$HD/reads.fq"
+"$MINIBWA" index "$HD/ref.fa" 2>/dev/null
+"$MINIBWA" index "$HD/ctl.fa" 2>/dev/null
+"$MINIBWA" map -N 0 --outn=10 --alt "$HD/ref.fa.alt" "$HD/ref.fa" "$HD/reads.fq" 2>/dev/null > "$HD/n0.sam"
+"$MINIBWA" map -N 0 --outn=10 "$HD/ctl.fa" "$HD/reads.fq" 2>/dev/null > "$HD/ctl.sam"
+sam_body "$HD/n0.sam" | cut -f1-6
+h_n0=$(primary_mapq "$HD/n0.sam" r-h)
+h_ctl=$(primary_mapq "$HD/ctl.sam" r-h)
+[ -n "$h_ctl" ] && [ "$h_ctl" -le 1 ] || fail "(h) control: -N 0 MAPQ=$h_ctl without the twin, expected <= 1 (the fixture is not a tie)"
+[ "$h_n0" = "$h_ctl" ] \
+    || fail "(h) -N 0 with the ALT twin: MAPQ=$h_n0, without it: $h_ctl -- the pruned tied locus was forgotten"
+ok "(h) -N 0: MAPQ $h_n0 with the ALT twin, as without it"
 
 # =========================================================================
 # --- baseline: chrM (no .alt) — mb_any_alt gate => byte-identical ---

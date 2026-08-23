@@ -15,6 +15,7 @@
 #
 # Usage: test/altlg/test-segdup.sh [<minibwa-dir>]
 set -eu
+. "$(dirname "$0")/lib.sh"
 
 MDIR="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
 MINIBWA="$MDIR/minibwa"
@@ -26,13 +27,10 @@ N=20        # primary copies of CORE
 TMPD=$(mktemp -d /tmp/altlg-segdup.XXXXXX)
 trap 'rm -rf "$TMPD"' EXIT
 
-fail() { echo "FAIL: $1"; exit 1; }
-ok()   { echo "  ok: $1"; }
 
 # chrP_pos_list <sam>  -> sorted space-separated list of chrP POS values
 chrP_pos_list() { mawk '$1!~/^@/ && $3=="chrP"{print $4}' "$1" | sort -n | tr '\n' ' '; }
 # has_pos <sam> <pos>  -> "1" if any chrP record has that POS, else "0"
-has_pos() { mawk -v p="$2" 'BEGIN{f=0} $1!~/^@/ && $3=="chrP" && $4==p{f=1} END{print f}' "$1"; }
 
 echo "[test-segdup] building segdup fixture (N=$N copies) ..."
 /bin/sh "$MK_SEG" "$TMPD" "$N" 2>/dev/null
@@ -62,6 +60,25 @@ green_hit=$(has_pos "$TMPD/green.sam" "$LIFT_POS1")
 [ "$green_hit" = "1" ] || fail "GREEN: projection did not produce a chrP candidate at LIFT POS=$LIFT_POS1"
 ok "GREEN: chrP candidate recovered at LIFT POS=$LIFT_POS1 (ALT seed projected to primary)"
 
+# The projected anchor is only as good as the bases under it: the ALT tail
+# differs from the LIFT copy's TAIL1, so the projection must be verified and
+# split rather than trusted as a 150bp exact match.  An unverified anchor shows
+# up as an impossible score: AS (the alignment's DP score) above ms (its
+# best-scoring segment), e.g. 150M AS:i:300 ms:i:200 NM:i:35.
+lift_rec=$(mawk -v p="$LIFT_POS1" '$1!~/^@/ && $3=="chrP" && $4==p{as=-1; ms=-1;
+    for(i=12;i<=NF;i++){ if(substr($i,1,5)=="AS:i:") as=substr($i,6)+0; if(substr($i,1,5)=="ms:i:") ms=substr($i,6)+0 }
+    print $6, as, ms; exit}' "$TMPD/green.sam")
+echo "  LIFT record CIGAR/AS/ms: $lift_rec"
+set -- $lift_rec
+[ "$#" = "3" ] && [ "$2" -le "$3" ] \
+    || fail "GREEN: LIFT record AS ($2) exceeds ms ($3): the projected anchor was credited as an exact match across mismatching bases"
+ok "GREEN: LIFT record AS=$2 <= ms=$3 (projected anchor verified against chrP)"
+
+# One full-read placement per locus, so nothing is supplementary and no SA.
+sg_bad=$(mawk '$1!~/^@/{f=int($2); if(int(f/2048)%2==1) c++; for(i=12;i<=NF;i++) if(substr($i,1,5)=="SA:Z:") c++} END{print c+0}' "$TMPD/green.sam")
+[ "$sg_bad" = "0" ] || fail "GREEN: supplementary record or SA tag present; the segdup copies are competing placements and must be secondary"
+ok "GREEN: segdup copies secondary; no 0x800, no SA"
+
 # The ALT twin itself must still be present (sanity: the ALT seed survived).
 alt_present=$(mawk '$1!~/^@/ && $3=="chrP_altS"{print "1"; exit}' "$TMPD/green.sam")
 [ "${alt_present:-0}" = "1" ] || fail "GREEN: chrP_altS ALT hit missing (ALT seed did not survive)"
@@ -72,6 +89,30 @@ ok "GREEN: chrP_altS ALT hit present (the projected anchor's source seed)"
 [ "$(chrP_pos_list "$TMPD/green.sam")" = "$(chrP_pos_list "$TMPD/green2.sam")" ] \
     || fail "GREEN: chrP POS list not deterministic across runs"
 ok "GREEN: chrP POS list deterministic across runs"
+
+# =========================================================================
+# --- projection cap is per placement, not per locus ---
+# A 30bp motif M sits once on chrP and once on chrP_alt, which lifts onto it.
+# The read carries M at five query positions, so five ALT seeds project to the
+# SAME primary locus at five DIFFERENT query positions.  Each is a distinct
+# placement that chaining may need; a cap keyed on the primary locus alone kept
+# four and dropped the fifth.
+echo "== projection cap: distinct query positions on one locus all project =="
+. "$(dirname "$0")/fixlib.sh"
+CP="$TMPD/cap"; mkdir -p "$CP"
+CP_M=$(gen 81 30); CP_F1=$(gen 82 300); CP_F2=$(gen 83 300)
+printf '>chrP\n%s%s%s\n>chrP_alt\n%s%s%s\n' "$CP_F1" "$CP_M" "$CP_F2" \
+    "$(printf '%s' "$CP_F1" | cut -c201-300)" "$CP_M" "$(printf '%s' "$CP_F2" | cut -c1-100)" > "$CP/ref.fa"
+printf 'chrP_alt\t0\tchrP\t201\t60\t230M\t*\t0\t0\t*\t*\n' > "$CP/ref.fa.alt"
+CP_R="$CP_M"; for s in 84 85 86 87; do CP_R="$CP_R$(gen "$s" 30)$CP_M"; done
+printf '@r-cap\n%s\n+\n%s\n' "$CP_R" "$(printf '%270s' '' | tr ' ' 'I')" > "$CP/reads.fq"
+"$MINIBWA" index "$CP/ref.fa" 2>/dev/null
+"$MINIBWA" map --dbg-alt-proj "$CP/ref.fa" "$CP/reads.fq" 2>"$CP/proj.err" >/dev/null
+cp_n=$(grep -c '^MB_PROJ	chrP	' "$CP/proj.err" || true)
+! grep -q 'dropped_locuscap=[1-9]' "$CP/proj.err" \
+    || fail "projection cap dropped a distinct query placement: $(grep MB_PROJ_CAP "$CP/proj.err")"
+[ "$cp_n" = "5" ] || fail "expected 5 projected anchors on chrP (one per query copy of M), got $cp_n"
+ok "projection cap: all 5 query placements of M project onto chrP"
 
 # =========================================================================
 # --- baseline: chrM (no .alt) -- projection is a strict no-op; SE + PE ---

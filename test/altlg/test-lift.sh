@@ -62,5 +62,20 @@ if [ "$PRI2" != "395" ]; then
     exit 1
 fi
 
-echo "[test-lift] PASS: chrP_alt flagged ALT, lift(100) ok=1 pri=100, lift(400) ok=1 pri=395"
+# --- Overlapping records on one ALT contig ---
+# 200M and 50H50M100H both describe the same 200bp ALT, giving blocks [0,200)
+# and [50,100) after the alt_st sort -- alt_en is no longer monotonic.  Position
+# 150 lies only in the enclosing [0,200) block; a search that assumes monotonic
+# alt_en skips past it and reports a hole.  Position 60 lies in both: the
+# lower-index [0,200) block wins.
+echo "[test-lift] overlapping records ..."
+. "$(dirname "$0")/fixlib.sh"
+OV="$TMPD/ov"; mkdir -p "$OV"
+printf '>chrP\n%s\n>chrP_alt\n%s\n' "$(gen 21 600)" "$(gen 22 200)" > "$OV/ref.fa"
+printf 'chrP_alt\t0\tchrP\t101\t60\t200M\t*\t0\t0\t*\t*\nchrP_alt\t0\tchrP\t401\t60\t50H50M100H\t*\t0\t0\t*\t*\n' > "$OV/ref.fa.alt"
+"$MINIBWA" index "$OV/ref.fa" 2>/dev/null
+"$EX_LIFT" "$OV/ref.fa" chrP_alt 150 250 chrP_alt 60 160 chrP_alt 199 299 \
+    || { echo "FAIL: lift through overlapping .alt blocks"; exit 1; }
+
+echo "[test-lift] PASS: chrP_alt flagged ALT, lift(100) ok=1 pri=100, lift(400) ok=1 pri=395, overlapping blocks resolved"
 exit 0

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <zlib.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <assert.h>
 #include "kommon.h"
 #include "l2bit.h"
@@ -146,6 +147,13 @@ static void l2b_add_seq(l2b_t *l2b, uint64_t len, const char *seq, const char *n
 	ctg->comm = comm? kom_strdup(comm) : 0;
 	ctg->len = len;
 	ctg->off = l2b->tot_len;
+	/* kom_grow() uses realloc(), which does NOT zero new slots, so the ALT fields
+	 * must be initialized explicitly here.  Without this, l2b_destroy() frees an
+	 * uninitialized ctg->lift on the plain `minibwa index` path (l2b_set_alt is
+	 * never called there), which crashes on any multi-contig reference. */
+	ctg->is_alt = 0;
+	ctg->n_lift = 0;
+	ctg->lift = 0;
 	l2b->tot_len += len;
 
 	m_pac_old = l2b->m_pac;
@@ -251,6 +259,55 @@ void l2b_destroy(l2b_t *l2b)
  * ALT liftover index       *
  ****************************/
 
+/* Order lift blocks by ALT-forward start (then end) so l2b_lift()'s binary
+ * search over [alt_st, alt_en) is valid.  Blocks are appended in file order,
+ * which is non-monotonic for reverse records (emitted descending after the
+ * RC->forward remap) and for ALT contigs carrying multiple .alt records. */
+static int l2b_lift_cmp(const void *a, const void *b)
+{
+	const l2b_lift_t *x = (const l2b_lift_t*)a, *y = (const l2b_lift_t*)b;
+	if (x->alt_st != y->alt_st) return x->alt_st < y->alt_st? -1 : 1;
+	if (x->alt_en != y->alt_en) return x->alt_en < y->alt_en? -1 : 1;
+	/* qsort is not stable, so equal keys would reorder arbitrarily between libc
+	 * implementations and make the lift -- and therefore the SAM -- differ across
+	 * platforms. Two records CAN tie on the ALT span and differ in target, which
+	 * multi-record ALT contigs make reachable. Break every tie. */
+	if (x->pri_tid != y->pri_tid) return x->pri_tid < y->pri_tid? -1 : 1;
+	if (x->pri_st != y->pri_st) return x->pri_st < y->pri_st? -1 : 1;
+	if (x->rev != y->rev) return x->rev < y->rev? -1 : 1;
+	return 0;
+}
+
+/* Free every lift block and clear every ALT flag: the state of "no .alt". */
+static void l2b_clear_alt(l2b_t *l2b)
+{
+	uint64_t i;
+	for (i = 0; i < l2b->n_ctg; ++i) {
+		free(l2b->ctg[i].lift);
+		l2b->ctg[i].lift = 0;
+		l2b->ctg[i].n_lift = 0;
+		l2b->ctg[i].is_alt = 0;
+	}
+	l2b->n_alt_ctg = 0;
+}
+
+/* Parse a SAM integer field that must be a plain unsigned decimal: one or more
+ * digits and nothing else -- no sign, no whitespace, no suffix -- with a value
+ * of at most max.  strtol() would accept " 0", "-0" and "+101".  Returns 0 and
+ * sets *v on success, -1 otherwise; overflow is checked before it can happen. */
+static int l2b_parse_udec(const char *s, uint64_t max, uint64_t *v)
+{
+	uint64_t x = 0;
+	if (*s == '\0') return -1;
+	for (; *s; ++s) {
+		if (*s < '0' || *s > '9') return -1;
+		if (x > (max - (uint64_t)(*s - '0')) / 10) return -1;
+		x = x * 10 + (uint64_t)(*s - '0');
+	}
+	*v = x;
+	return 0;
+}
+
 int l2b_set_alt(l2b_t *l2b, const char *fn)
 {
 	FILE *fp;
@@ -260,15 +317,7 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 	int n_alt = 0;
 	uint64_t i;
 
-	/* Reset: free any existing lift blocks and clear flags. */
-	l2b->n_alt = 0;
-	for (i = 0; i < l2b->n_ctg; ++i) {
-		free(l2b->ctg[i].lift);
-		l2b->ctg[i].lift = 0;
-		l2b->ctg[i].n_lift = 0;
-		l2b->ctg[i].is_alt = 0;
-	}
-	l2b->n_alt_ctg = 0;
+	l2b_clear_alt(l2b); /* re-entrant: drop any previously loaded table */
 
 	fp = fopen(fn, "r");
 	if (fp == 0) return -1;
@@ -278,10 +327,12 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 		char *fields[12];
 		int nf;
 		int64_t alt_tid, pri_tid;
+		uint64_t pos1, num;
 		uint64_t pri_pos, alt_cursor, pri_cursor;
 		uint32_t flag;
 		uint8_t rev;
-		uint32_t m_lift;
+		uint32_t m_lift, n_lift0;
+		int bad;
 		l2b_ctg_t *ctg;
 
 		/* Skip SAM header lines. */
@@ -310,11 +361,20 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 			continue;
 		}
 
+		/* FLAG must be a plain decimal number in the SAM range: atol() would read
+		 * "abc" as 0 (a forward, mapped record) and "16x" as 16. */
+		if (l2b_parse_udec(fields[1], 0xffff, &num) != 0) {
+			if (kom_verbose >= 2)
+				fprintf(stderr, "[W::%s] QNAME '%s' has invalid FLAG '%s', skipping\n", __func__, fields[0], fields[1]);
+			continue;
+		}
+		flag = (uint32_t)num;
+
 		/* Unmapped ALT/decoy entries (FLAG 0x4 or RNAME '*') carry no primary
 		 * span; a standard hs38DH .alt ships ~2400 such decoy lines. They were
 		 * never loadable, so skip them silently — warning on each is just noise
 		 * and would flood stderr on every real run. */
-		if ((atol(fields[1]) & 0x4) || strcmp(fields[2], "*") == 0)
+		if ((flag & 0x4) || strcmp(fields[2], "*") == 0)
 			continue;
 
 		/* Locate primary contig by RNAME (col 2). */
@@ -327,30 +387,59 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 			continue;
 		}
 
-		flag = (uint32_t)atol(fields[1]);
 		rev  = (flag & 0x10) ? 1 : 0;
 
-		/* POS is 1-based; convert to 0-based. */
-		pri_pos = (uint64_t)(atol(fields[3]) - 1);
+		/* POS is 1-based; a valid mapped record has POS >= 1.  A malformed POS=0
+		 * would underflow to a garbage primary coordinate, and "101junk", "+101"
+		 * or " 101" is not a plain position, so skip them all. */
+		if (l2b_parse_udec(fields[3], INT64_MAX, &pos1) != 0 || pos1 < 1) {
+			if (kom_verbose >= 2)
+				fprintf(stderr, "[W::%s] QNAME '%s' has invalid POS '%s', skipping\n", __func__, fields[0], fields[3]);
+			continue;
+		}
+		pri_pos = (uint64_t)(pos1 - 1);
 
 		ctg = &l2b->ctg[alt_tid];
-		/* n_alt counts records (a contig may carry several); n_alt_ctg counts contigs,
-		 * so only the first record for a contig advances it. */
-		if (!ctg->is_alt) ++l2b->n_alt_ctg;
-		ctg->is_alt = 1;
-		++n_alt;
+		/* A POS past the end of the primary contig cannot start a block. */
+		if (pri_pos >= l2b->ctg[pri_tid].len) {
+			if (kom_verbose >= 2)
+				fprintf(stderr, "[W::%s] QNAME '%s' has POS '%s' beyond '%s', skipping\n", __func__, fields[0], fields[3], fields[2]);
+			continue;
+		}
 
-		/* Walk CIGAR to build lift blocks. */
+		/* Walk CIGAR to build lift blocks.  alt_cursor tracks the position along
+		 * the CIGAR's query axis: for a forward record this IS the ALT-forward
+		 * coordinate; for a reverse record it is the reverse-complement coordinate,
+		 * so each M block is remapped to ALT-forward below.  A final sort over all
+		 * of the contig's blocks restores the alt_st ordering l2b_lift() needs. */
 		alt_cursor = 0;
 		pri_cursor = pri_pos;
 		m_lift = ctg->n_lift;
+		n_lift0 = ctg->n_lift; /* rollback point if the CIGAR is malformed */
+		bad = 0;
 
 		p = fields[5];
 		while (*p) {
 			uint64_t len = 0;
 			int op;
-			while (*p >= '0' && *p <= '9') len = len * 10 + (*p++ - '0');
+			if (*p < '0' || *p > '9') { bad = 1; break; } /* expected an op length */
+			/* Cap each length while parsing: no valid op exceeds the two contig
+			 * lengths combined, and the cap keeps len (and every cursor sum below)
+			 * far from overflow, so the bounds tests cannot wrap. */
+			while (*p >= '0' && *p <= '9') {
+				len = len * 10 + (*p++ - '0');
+				if (len > ctg->len + l2b->ctg[pri_tid].len) { bad = 1; break; }
+			}
+			if (bad) break;
+			if (*p == '\0') { bad = 1; break; } /* length with no operator (ran off the field) */
+			if (len == 0) { bad = 1; break; }   /* a zero-length op ("0M") describes nothing */
 			op = *p++;
+			/* Every op must stay inside the contig(s) whose axis it advances: a
+			 * block past either end would lift to coordinates that do not exist. */
+			if ((op == 'M' || op == '=' || op == 'X' || op == 'I' || op == 'S' || op == 'H')
+			    && alt_cursor + len > ctg->len) { bad = 1; break; }
+			if ((op == 'M' || op == '=' || op == 'X' || op == 'D' || op == 'N')
+			    && pri_cursor + len > l2b->ctg[pri_tid].len) { bad = 1; break; }
 			if (op == 'M' || op == '=' || op == 'X') {
 				/* Emit one lift block. */
 				l2b_lift_t blk;
@@ -360,34 +449,106 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 				blk.pri_st  = pri_cursor;
 				blk.pri_en  = pri_cursor + len;
 				blk.rev     = rev;
+				blk.max_en  = 0; /* set once every record is loaded and sorted */
 
-				if (ctg->n_lift >= m_lift) {
-					m_lift = ctg->n_lift + 1;
-					m_lift += m_lift >> 1;
-					ctg->lift = (l2b_lift_t*)realloc(ctg->lift, m_lift * sizeof(l2b_lift_t));
+				/* Reverse record: the CIGAR walks the reverse-complement of the ALT
+				 * contig, so [alt_st, alt_en) is in RC coordinates.  Remap to
+				 * ALT-forward ([len_alt-alt_en, len_alt-alt_st)) while leaving
+				 * pri_st/pri_en unchanged; l2b_lift()'s reverse branch then maps the
+				 * forward query position back with its decreasing correspondence. */
+				if (rev) {
+					/* The per-op bounds test above guarantees alt_en <= ctg->len, so
+					 * the subtraction cannot wrap. */
+					uint64_t fst = ctg->len - blk.alt_en;
+					uint64_t fen = ctg->len - blk.alt_st;
+					blk.alt_st = fst;
+					blk.alt_en = fen;
 				}
+
+				kom_grow(l2b_lift_t, ctg->lift, ctg->n_lift, m_lift);
 				ctg->lift[ctg->n_lift++] = blk;
 
 				alt_cursor += len;
 				pri_cursor += len;
-			} else if (op == 'I' || op == 'S') {
-				/* ALT-only insertion: advance only alt_cursor (hole in primary map). */
+			} else if (op == 'I' || op == 'S' || op == 'H') {
+				/* Query/ALT-consuming ops with no primary footprint.  A hard clip
+				 * removes bases from SEQ but they still occupy the ALT contig, so
+				 * (like S and I) it advances the ALT axis -- essential for a
+				 * supplementary .alt record whose leading H is its offset into the
+				 * ALT contig. */
 				alt_cursor += len;
 			} else if (op == 'D' || op == 'N') {
 				/* Deletion from ALT: advance only pri_cursor. */
 				pri_cursor += len;
+			} else if (op == 'P') {
+				/* Padding: consumes neither coordinate. */
+			} else {
+				bad = 1; break; /* unknown CIGAR operator */
 			}
-			/* H (hard clip) and P (padding) consume nothing in either coordinate. */
+		}
+		/* A record must contribute at least one aligned block: an empty CIGAR or
+		 * an all-clip one ("150S") describes no correspondence to lift through,
+		 * and must not mark the contig ALT or count as a loaded record. */
+		if (!bad && ctg->n_lift == n_lift0) {
+			if (kom_verbose >= 2)
+				fprintf(stderr, "[W::%s] QNAME '%s' has a CIGAR '%s' with no aligned (M/=/X) block, skipping record\n", __func__, fields[0], fields[5]);
+			continue;
+		}
+		if (bad) {
+			/* Roll back this record's partial blocks. The buffer keeps whatever
+			 * capacity the partial append grew it to; shrink so the next record's
+			 * `m_lift = ctg->n_lift` still describes the real allocation, as it does
+			 * on every non-rollback path. */
+			ctg->n_lift = n_lift0;
+			if (ctg->n_lift > 0 && ctg->n_lift < m_lift)
+				ctg->lift = kom_realloc(l2b_lift_t, ctg->lift, ctg->n_lift);
+			if (kom_verbose >= 2)
+				fprintf(stderr, "[W::%s] QNAME '%s' has a CIGAR '%s' that is unparsable or runs past the end of '%s' or '%s', skipping record\n", __func__, fields[0], fields[5], fields[0], fields[2]);
+			continue;
 		}
 
 		/* Shrink the lift array to exact size. */
 		if (ctg->n_lift > 0 && ctg->n_lift < m_lift)
-			ctg->lift = (l2b_lift_t*)realloc(ctg->lift, ctg->n_lift * sizeof(l2b_lift_t));
+			ctg->lift = kom_realloc(l2b_lift_t, ctg->lift, ctg->n_lift);
+
+		/* Classify only now that the record parsed: a rejected record must not mark
+		 * the contig ALT or count toward the load.  n_alt_ctg counts contigs (a
+		 * contig may carry several records via supplementary lines), so only the
+		 * first accepted record for a contig advances it. */
+		if (!ctg->is_alt) ++l2b->n_alt_ctg;
+		ctg->is_alt = 1;
+		++n_alt;
 	}
 
 	free(line);
+	/* getline() returns -1 on EOF and on a read error alike.  A read error means
+	 * only a prefix of the table loaded, so discard everything and report the
+	 * failure rather than run on a partial lift table. */
+	if (ferror(fp)) {
+		fclose(fp);
+		l2b_clear_alt(l2b);
+		return -1;
+	}
 	fclose(fp);
-	l2b->n_alt = n_alt;
+
+	/* Blocks were appended in file order.  Reverse records and multi-record ALT
+	 * contigs make lift[] non-monotonic in alt_st, but l2b_lift()'s binary search
+	 * requires it sorted.  Sort each ALT contig's blocks now that every record is
+	 * loaded. */
+	for (i = 0; i < l2b->n_ctg; ++i) {
+		l2b_ctg_t *c = &l2b->ctg[i];
+		uint32_t b;
+		if (c->n_lift > 1)
+			qsort(c->lift, c->n_lift, sizeof(l2b_lift_t), l2b_lift_cmp);
+		/* Overlapping records (e.g. 200M plus 50H50M100H on one ALT) leave alt_en
+		 * non-monotonic after the alt_st sort; the running maximum lets
+		 * l2b_lift() find an enclosing block with one binary search. */
+		for (b = 0; b < c->n_lift; ++b) {
+			uint64_t prev = b > 0? c->lift[b-1].max_en : 0;
+			c->lift[b].max_en = c->lift[b].alt_en > prev? c->lift[b].alt_en : prev;
+		}
+	}
+
 	return n_alt;
 }
 
@@ -395,23 +556,30 @@ int l2b_lift(const l2b_t *l2b, int64_t alt_tid, uint64_t alt_pos,
              int64_t *pri_tid, uint64_t *pri_pos, uint8_t *rev)
 {
 	const l2b_ctg_t *ctg;
-	int64_t lo, hi, mid;
+	int64_t lo, hi, mid, hit;
 
 	if (alt_tid < 0 || alt_tid >= (int64_t)l2b->n_ctg) return 0;
 	ctg = &l2b->ctg[alt_tid];
 	if (!ctg->is_alt || ctg->n_lift == 0) return 0;
 
-	/* Binary search for the block whose [alt_st, alt_en) contains alt_pos. */
+	/* max_en is the running maximum of alt_en, so it is non-decreasing: binary
+	 * search for the first block whose max_en exceeds alt_pos.  That block's
+	 * own alt_en is what lifted the maximum past alt_pos, and every earlier
+	 * block ends at or before alt_pos.  It covers alt_pos iff it starts at or
+	 * before it; otherwise every later block starts after alt_pos too (lift[]
+	 * is sorted by alt_st) and alt_pos is in a hole.  When several blocks
+	 * enclose alt_pos this finds the lowest index (smallest alt_st), and it
+	 * stays O(log n) when one long block encloses many short ones. */
 	lo = 0; hi = ctg->n_lift;
 	while (lo < hi) {
 		mid = (lo + hi) / 2;
-		if (ctg->lift[mid].alt_en <= alt_pos) lo = mid + 1;
+		if (ctg->lift[mid].max_en <= alt_pos) lo = mid + 1;
 		else hi = mid;
 	}
-	if (lo >= (int64_t)ctg->n_lift) return 0;
+	hit = lo < (int64_t)ctg->n_lift && ctg->lift[lo].alt_st <= alt_pos? lo : -1;
+	if (hit < 0) return 0; /* in a hole */
 	{
-		const l2b_lift_t *blk = &ctg->lift[lo];
-		if (alt_pos < blk->alt_st) return 0; /* in a hole */
+		const l2b_lift_t *blk = &ctg->lift[hit];
 		*pri_tid = blk->pri_tid;
 		*rev      = blk->rev;
 		if (!blk->rev) {

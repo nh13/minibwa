@@ -6,7 +6,8 @@
 #include "ksort.h"
 
 #define key_sai0(a) ((a).x[0])
-KRADIX_SORT_INIT(mb_sai0, mb_sai_t, key_sai0, 8)
+// key_sai0 is an SA/BWT coordinate, < 2^40 by mb_idx_len_ok(); 5 bytes suffice.
+KRADIX_SORT_INIT(mb_sai0, mb_sai_t, key_sai0, 5)
 
 #define key_sais(a) ((a).size)
 KRADIX_SORT_INIT(mb_sais, mb_sai_t, key_sais, 8)
@@ -15,7 +16,8 @@ KRADIX_SORT_INIT(mb_sais, mb_sai_t, key_sais, 8)
 KRADIX_SORT_INIT(mb_saii, mb_sai_t, key_saii, 8)
 
 #define key_anchor(a) ((a).tpos)
-KRADIX_SORT_INIT(mb_anchor, mb_anchor_t, key_anchor, 8)
+// key_anchor is a doubled-strand reference coordinate (< 2*tot_len), < 2^40 by mb_idx_len_ok(); 5 bytes suffice.
+KRADIX_SORT_INIT(mb_anchor, mb_anchor_t, key_anchor, 5)
 
 /***********
  * Seeding *

@@ -1,0 +1,5 @@
+# Fork only by choice: faster per sort, but close to nothing end to end.
+output = "identical"
+summary = "right-size klib radix key widths -- 5-byte genome-coordinate and 4-byte int32 chain-score sorts; byte-identical, 1.5-4.9x per-sort but <~1% of map CPU"
+upstreamable = false
+upstream = { status = "unsubmitted" }

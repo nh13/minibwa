@@ -81,6 +81,20 @@ mb_hit_t *mb_map_sai(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, con
 
 void radix_sort_mb64(uint64_t *st, uint64_t *en);
 void radix_sort_mb128x(mb128_t *st, mb128_t *en);
+void radix_sort_mb128x_b5(mb128_t *st, mb128_t *en); // 5-byte key: reference coordinate
+void radix_sort_mb128x_b4(mb128_t *st, mb128_t *en); // 4-byte key: int32 chain score
+
+// The 5-byte sort keys hold concatenated-reference coordinates: SA/BWT positions
+// (up to the index length) and doubled-strand target positions (up to 2*tot_len,
+// even in a forward-only `-1` build). The BWT is 2*tot_len long, or 4*tot_len with
+// --meth, so every such coordinate stays below 2^MB_COORD_BITS when this returns
+// true. The index builders (index, genbwt) reject references that fail it, and the
+// index loaders refuse an index built elsewhere that fails it.
+#define MB_COORD_BITS 40
+static inline int mb_idx_len_ok(uint64_t tot_len, int is_meth)
+{
+	return tot_len < (1ULL << MB_COORD_BITS) / (is_meth? 4 : 2);
+}
 
 // in cs.c
 void mb_write_cs_ds(void *km, kstring_t *s, const uint8_t *tseq, const uint8_t *qseq, const mb_hit_t *r, int is_ds);

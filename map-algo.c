@@ -8,6 +8,14 @@
 
 #define key_128x(a) ((a).x)
 KRADIX_SORT_INIT(mb128x, mb128_t, key_128x, 8)
+// Narrowed key-width variants for radix_sort. The klib radix does one 8-bit pass
+// per key byte, so declaring the true key width skips passes over always-zero high
+// bytes. Both bounds below are structural, not workload-dependent:
+//   _b5: keys that are concatenated-reference coordinates, < 2^MB_COORD_BITS (2^40)
+//        because the index builders and loaders enforce mb_idx_len_ok().
+//   _b4: keys that are a non-negative int32 chain score stored in a uint64 (< 2^32).
+KRADIX_SORT_INIT(mb128x_b5, mb128_t, key_128x, 5)
+KRADIX_SORT_INIT(mb128x_b4, mb128_t, key_128x, 4)
 
 #define key_64(a) (a)
 KRADIX_SORT_INIT(mb64, uint64_t, key_64, 8)
@@ -15,6 +23,19 @@ KRADIX_SORT_INIT(mb64, uint64_t, key_64, 8)
 /*****************
  * Index loading *
  *****************/
+
+// The coordinate sorts use 5-byte keys (see mb_idx_len_ok() in mbpriv.h). The
+// index builders reject longer references, but an index built elsewhere (e.g. by
+// a stock minibwa) has not been through that check, so the loaders apply it too.
+static int mb_idx_len_check(const char *prefix, const l2b_t *l2b, int32_t is_meth)
+{
+	if (mb_idx_len_ok(l2b->tot_len, is_meth)) return 1;
+	if (kom_verbose >= 1)
+		fprintf(stderr, "[ERROR] the reference in index '%s' is %llu bp long; minibwa maps at most %llu bp%s\n",
+				prefix, (unsigned long long)l2b->tot_len, (unsigned long long)((1ULL << MB_COORD_BITS) / (is_meth? 4 : 2) - 1),
+				is_meth? " with --meth" : "");
+	return 0;
+}
 
 mb_idx_t *mb_idx_load(const char *prefix, int32_t is_meth)
 {
@@ -26,6 +47,10 @@ mb_idx_t *mb_idx_load(const char *prefix, int32_t is_meth)
 	strcat(strcpy(buf, prefix), ".l2b");
 	l2b = l2b_load(buf);
 	if (l2b == 0) goto end_idx_load;
+	if (!mb_idx_len_check(prefix, l2b, is_meth)) {
+		l2b_destroy(l2b);
+		goto end_idx_load;
+	}
 	if (is_meth) strcat(strcpy(buf, prefix), ".meth.mbw");
 	else strcat(strcpy(buf, prefix), ".mbw");
 	bwt = mb_bwt_load(buf);
@@ -51,6 +76,10 @@ mb_idx_t *mb_idx_load_mmap(const char *prefix, int32_t is_meth, int preload)
 	strcat(strcpy(buf, prefix), ".l2b");
 	l2b = l2b_load_mmap(buf, preload);
 	if (l2b == 0) goto end_idx_load_mmap;
+	if (!mb_idx_len_check(prefix, l2b, is_meth)) {
+		l2b_destroy(l2b);
+		goto end_idx_load_mmap;
+	}
 	if (is_meth) strcat(strcpy(buf, prefix), ".meth.mbw");
 	else strcat(strcpy(buf, prefix), ".mbw");
 	bwt = mb_bwt_load_mmap(buf, preload);

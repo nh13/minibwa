@@ -49,6 +49,16 @@ int64_t l2b_intv2cid_meth(const l2b_t *l2b, uint64_t st, uint64_t en, l2b_meth_t
 	return s < 0? -2 : l2b_pos2cid(l2b, s, len, cst);
 }
 
+#define L2B_D1(x) { (x)&3, (x)>>2&3, (x)>>4&3, (x)>>6&3 }
+#define L2B_D4(x) L2B_D1(x), L2B_D1((x)+1), L2B_D1((x)+2), L2B_D1((x)+3)
+#define L2B_D16(x) L2B_D4(x), L2B_D4((x)+4), L2B_D4((x)+8), L2B_D4((x)+12)
+#define L2B_D64(x) L2B_D16(x), L2B_D16((x)+16), L2B_D16((x)+32), L2B_D16((x)+48)
+static const uint8_t l2b_dec4[256][4] = { L2B_D64(0), L2B_D64(64), L2B_D64(128), L2B_D64(192) }; // the 4 bases in a pac byte
+#undef L2B_D1
+#undef L2B_D4
+#undef L2B_D16
+#undef L2B_D64
+
 int64_t l2b_getseq(const l2b_t *l2b, int64_t tid, int64_t st, int64_t en, uint8_t *seq)
 {
 	const l2b_ctg_t *ctg;
@@ -60,7 +70,11 @@ int64_t l2b_getseq(const l2b_t *l2b, int64_t tid, int64_t st, int64_t en, uint8_
 	if (en > ctg->len) en = ctg->len;
 	st += ctg->off;
 	en += ctg->off;
-	for (i = st; i < en; ++i)
+	for (i = st; i < en && (i&3); ++i)
+		seq[i - st] = l2b_get0(l2b, i);
+	for (; en - i >= 4; i += 4) // 4 bases at a time; same layout as l2b_get0() in l2bit.h
+		memcpy(&seq[i - st], l2b_dec4[l2b->pac[i>>5] >> ((i&31)<<1) & 0xff], 4);
+	for (; i < en; ++i)
 		seq[i - st] = l2b_get0(l2b, i);
 	// retrieve ambiguous bases
 	aid = l2b_getambi(l2b, tid, st - ctg->off, en - ctg->off, &n_ambi);

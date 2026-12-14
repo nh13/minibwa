@@ -246,6 +246,17 @@ on push there and is the only check that sees a workflow change before `dist` do
 workflow change is risky, ship it on its own rather than bundled with feature changes, so a
 manual recovery has a small diff to reason about.
 
+`distro-ship` is the exception. It triggers on `pull_request` (labeled), so GitHub runs the copy
+from the sync PR's merge ref (`dist-next` merged into `dist`), not the copy on `dist`. A change to
+it takes effect as soon as a sync carries it onto `dist-next`, and a broken ship can be repaired
+by the next sync. GitHub fires no `pull_request` event on a PR with a merge conflict. The sync avoids
+producing one by re-parenting `dist-next` onto a copy of `dist` fetched just before publishing, so
+keep that step. A ship that lands in the seconds between that fetch and the push still leaves a
+conflicted PR; the sync run then fails with "dist moved … dispatch distro-sync again", and a fresh
+sync re-parents it. It used
+`pull_request_target` until GitHub began blocking that trigger by default
+on public repositories (enforced 2026-12-02), which left every ship run in `startup_failure`.
+
 `dist` is advanced in exactly one place — `distro-ship`, on a labelled PR, after the gates passed.
 Nothing else writes it.
 

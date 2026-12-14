@@ -6,9 +6,26 @@
 #include "kseq.h"
 KSEQ_INIT(gzFile, gzread)
 
+#define L2B_BKT_SHIFT 20
+
+static void l2b_build_bkt(l2b_t *l2b) // index ctg[] and ambi[], both sorted and non-overlapping, by 1Mb buckets
+{
+	uint64_t b, i, j, n = (l2b->tot_len >> L2B_BKT_SHIFT) + 2;
+	l2b->bkt_ctg = kom_malloc(uint64_t, n);
+	l2b->bkt_ambi = kom_malloc(uint64_t, n);
+	for (b = i = j = 0; b < n; ++b) {
+		uint64_t p = b << L2B_BKT_SHIFT;
+		while (i + 1 < l2b->n_ctg && l2b->ctg[i].off + l2b->ctg[i].len <= p) ++i;
+		while (j < l2b->n_ambi && l2b->ambi[j].en <= p) ++j;
+		l2b->bkt_ctg[b] = i, l2b->bkt_ambi[b] = j;
+	}
+}
+
 static int64_t l2b_pos2cid(const l2b_t *l2b, int64_t s, int64_t len, int64_t *cst)
 {
-	int64_t lo = 0, hi = l2b->n_ctg, mid;
+	int64_t lo, hi, mid;
+	if (s < 0 || (uint64_t)s >= l2b->tot_len) return -1; // s is in no contig
+	lo = l2b->bkt_ctg[s >> L2B_BKT_SHIFT], hi = l2b->bkt_ctg[(s >> L2B_BKT_SHIFT) + 1] + 1;
 	while (lo < hi) {
 		const l2b_ctg_t *ctg;
 		mid = (lo + hi) / 2;
@@ -99,21 +116,14 @@ int64_t l2b_getambi(const l2b_t *l2b, int64_t tid, int64_t st, int64_t en, int32
 	g_beg = l2b->ctg[tid].off + st;
 	g_end = l2b->ctg[tid].off + en;
 
-	lo = 0, hi = l2b->n_ambi;
+	lo = l2b->bkt_ambi[g_beg >> L2B_BKT_SHIFT], hi = l2b->bkt_ambi[(g_beg >> L2B_BKT_SHIFT) + 1];
 	while (lo < hi) {
 		mid = (lo + hi) / 2;
 		if (l2b->ambi[mid].en > g_beg) hi = mid;
 		else lo = mid + 1;
 	}
 	i_st = lo;
-
-	lo = i_st, hi = l2b->n_ambi;
-	while (lo < hi) {
-		mid = (lo + hi) / 2;
-		if (l2b->ambi[mid].st >= g_end) hi = mid;
-		else lo = mid + 1;
-	}
-	i_en = lo;
+	for (i_en = i_st; i_en < l2b->n_ambi && l2b->ambi[i_en].st < g_end; ++i_en) {} // linear: the caller walks these intervals anyway
 
 	*n_ambi = i_en - i_st;
 	if (*n_ambi == 0) return -1;
@@ -225,11 +235,13 @@ l2b_t *l2b_import(const char *fn, uint64_t seed)
 	kseq_destroy(ks);
 	gzclose(fp);
 	l2b_collate_str(l2b);
+	l2b_build_bkt(l2b);
 	return l2b;
 }
 
 void l2b_destroy(l2b_t *l2b)
 {
+	free(l2b->bkt_ctg); free(l2b->bkt_ambi);
 	if (l2b->mmap) { // ambi/mask/pac/cat_name/cat_comm point into the mapped file
 		free(l2b->ctg); // ctg[] is always heap-allocated
 		kom_munmap(l2b->mmap, l2b->mmap_len);
@@ -301,7 +313,7 @@ l2b_t *l2b_load(const char *fn)
 		l2b->ctg[i].off = off;
 		off += l2b->ctg[i].len;
 	}
-	if (off != l2b->tot_len) goto load_failure;
+	if (off != l2b->tot_len || l2b->n_pac != l2b->tot_len / 32 + (l2b->tot_len % 32 != 0)) goto load_failure;
 	l2b->ambi = kom_malloc(l2b_intv_t, l2b->n_ambi);
 	l2b->mask = kom_malloc(l2b_intv_t, l2b->n_mask);
 	l2b->pac = kom_malloc(uint64_t, l2b->n_pac);
@@ -322,6 +334,7 @@ l2b_t *l2b_load(const char *fn)
 	}
 	if (p_name - l2b->cat_name != len_name || p_comm - l2b->cat_comm != len_comm) goto load_failure;
 	if (fp != stdin) fclose(fp);
+	l2b_build_bkt(l2b);
 	return l2b;
 load_failure:
 	if (fp != stdin) fclose(fp);
@@ -361,7 +374,7 @@ l2b_t *l2b_load_mmap(const char *fn, int preload)
 		l2b->ctg[i].off = off;
 		off += lens[i];
 	}
-	if (off != l2b->tot_len) goto mmap_failure;
+	if (off != l2b->tot_len || l2b->n_pac != l2b->tot_len / 32 + (l2b->tot_len % 32 != 0)) goto mmap_failure;
 
 	foff = 64 + l2b->n_ctg * 8; // point large arrays into the mapped file
 	l2b->ambi = (l2b_intv_t*)(base + foff); foff += l2b->n_ambi * 16;
@@ -380,6 +393,7 @@ l2b_t *l2b_load_mmap(const char *fn, int preload)
 		p_comm += *p_comm? strlen(p_comm) + 1 : 1;
 	}
 	if (p_name - l2b->cat_name != len_name || p_comm - l2b->cat_comm != len_comm) goto mmap_failure;
+	l2b_build_bkt(l2b);
 	return l2b;
 mmap_failure:
 	l2b_destroy(l2b);

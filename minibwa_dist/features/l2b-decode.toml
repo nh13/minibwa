@@ -1,0 +1,5 @@
+# Split out of lh3/minibwa#79. Fork PR #68.
+output = "identical"
+summary = "decode four packed reference bases per lookup through a 256-entry table, preserving scalar handling of unaligned ends and ambiguity masking"
+tests = ["test/l2b-decode/test-*.sh"]
+upstream = { status = "unsubmitted" }

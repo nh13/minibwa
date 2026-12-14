@@ -219,10 +219,12 @@ static void mm_update_cigar_eqx(mb_hit_t *r, const uint8_t *qseq, const uint8_t 
 void mb_update_extra(void *km, mb_hit_t *r, const uint8_t *qseq, const uint8_t *tseq, const int8_t *mat, int8_t q, int8_t e, uint64_t opt_flag, int log_gap)
 {
 	uint32_t k, l;
-	int32_t qshift, tshift, toff = 0, qoff = 0, len4;
+	int32_t qshift, tshift, toff = 0, qoff = 0, len4, run;
 	double s = 0.0, max = 0.0;
 	mb_extra_t *p = r->p;
 	if (p == 0) return;
+	// without log_gap, s is an integer; with a uniform diagonal >= 0 it never clamps inside a run of exact matches, which is scored at once
+	run = !log_gap && mat[0] >= 0 && mat[6] == mat[0] && mat[12] == mat[0] && mat[18] == mat[0];
 	mb_fix_cigar(r, qseq, tseq, &qshift, &tshift);
 	qseq += qshift, tseq += tshift; // qseq and tseq may be shifted due to the removal of leading I/D
 	r->blen = r->mlen = 0;
@@ -232,6 +234,12 @@ void mb_update_extra(void *km, mb_hit_t *r, const uint8_t *qseq, const uint8_t *
 			int n_ambi = 0, n_diff = 0;
 			for (l = 0; l < len; ++l) {
 				int cq = qseq[qoff + l], ct = tseq[toff + l];
+				if (run && cq == ct && cq < 4) {
+					uint32_t l0 = l;
+					while (l + 1 < len && qseq[qoff + l + 1] == tseq[toff + l + 1] && tseq[toff + l + 1] < 4) ++l;
+					s += (double)(l + 1 - l0) * mat[0], max = max > s? max : s;
+					continue;
+				}
 				if (ct > 3 || cq > 3) ++n_ambi;
 				else if (ct != cq) n_diff += (mat[ct * 5 + cq] < 0);
 				s += mat[ct * 5 + cq];

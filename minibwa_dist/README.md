@@ -260,6 +260,15 @@ on public repositories (enforced 2026-12-02), which left every ship run in `star
 `dist` is advanced in exactly one place — `distro-ship`, on a labelled PR, after the gates passed.
 Nothing else writes it.
 
+## CodeRabbit
+
+CodeRabbit auto-reviews only PRs based on the default branch (`dist`), which no human PR targets.
+`.coderabbit.yaml` (shipped by `ops-distro`) adds `master` (feature PRs) and `ops/distro` (tooling
+PRs) as review bases. Feature branches cannot carry that file, because they come from upstream
+`master` and are offered to lh3, so CodeRabbit's **Configuration source** for this repository must
+be **Custom → `dist`**. Without that setting, feature PRs show "Review skipped" and `crq` parks them
+as `disabled`.
+
 ## Recovering `dist`
 
 `dist` is disposable by construction. If it is wrong, fix the input and re-assemble; there is

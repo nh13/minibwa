@@ -1,0 +1,4 @@
+# Split out of lh3/minibwa#79. Fork PR #67.
+output = "identical"
+summary = "klib radix sort skips levels where every key shares the digit"
+upstream = { status = "unsubmitted" }

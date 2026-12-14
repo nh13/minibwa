@@ -893,7 +893,7 @@ void mb_update_dp_max(int qlen, int n_regs, mb_hit_t *regs, double frac, int a, 
 
 mb_hit_t *mb_align_skeleton(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qlen, const uint8_t *qseq, l2b_meth_t mt, int *n_regs_, mb_hit_t *regs, mb_anchor_t *a)
 {
-	int32_t i, n_regs = *n_regs_, n_a;
+	int32_t i, n_regs = *n_regs_, n_a, is_sr = mb_is_sr_mode(opt, qlen);
 	uint8_t *qseq0[2];
 	ksw_extz_t ez;
 
@@ -908,6 +908,7 @@ mb_hit_t *mb_align_skeleton(void *km, const mb_opt_t *opt, const mb_idx_t *mi, i
 	memset(&ez, 0, sizeof(ksw_extz_t));
 	for (i = 0; i < n_regs; ++i) {
 		mb_hit_t r2; // only used for inversion
+		if (is_sr && i + 1 < n_regs) mb_hit_prefetch(opt, mi->l2b, &regs[i + 1], a);
 		mb_align1(km, opt, mi, qlen, qseq0, mt, &regs[i], &r2, n_a, a, &ez);
 		if (r2.cnt > 0) regs = mb_insert_reg(&r2, i, &n_regs, regs);
 		if (i > 0 && regs[i].split_inv) {

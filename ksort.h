@@ -127,8 +127,12 @@
 	{ \
 		rstype_t *i; \
 		int size = 1<<n_bits, m = size - 1; \
+		unsigned long long rs_x0 = rskey(*beg), rs_x = 0; /* keys of at most 64 bits; end - beg > RS_MIN_SIZE */ \
 		rsbucket_##name##_t *k, b[1<<RS_MAX_BITS], *be = b + size; \
 		assert(n_bits <= RS_MAX_BITS); \
+		for (i = beg + 1; i != end; ++i) rs_x |= rskey(*i) ^ rs_x0; /* bits where some key differs from the first */ \
+		if (rs_x == 0) return; /* all keys equal */ \
+		while (s && (rs_x >> s & m) == 0) s = s > n_bits? s - n_bits : 0; /* a digit shared by all keys gives one bucket and moves nothing */ \
 		for (k = b; k != be; ++k) k->b = k->e = beg; \
 		for (i = beg; i != end; ++i) ++b[rskey(*i)>>s&m].e; \
 		for (k = b + 1; k != be; ++k) \

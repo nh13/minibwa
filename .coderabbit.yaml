@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# CodeRabbit auto-reviews only PRs whose base is the default branch, and on this
+# fork that is `dist`, a rebuilt artifact that no human PR targets. Feature PRs
+# target `master` and distribution-tooling PRs target `ops/distro`, so both
+# would otherwise get a "Review skipped" notice and no review.
+#
+# Feature branches are cut from upstream `master` and also offered to
+# lh3/minibwa, so they cannot carry this file. CodeRabbit's configuration source
+# is therefore set to Custom -> `dist`, which this file reaches as part of the
+# `ops-distro` feature.
+reviews:
+  auto_review:
+    base_branches:
+      - "^master$"
+      - "^ops/distro$"

@@ -1,0 +1,4 @@
+# Split out of lh3/minibwa#79. Fork PR #65.
+output = "identical"
+summary = "prefetch the reference window of short-read hits before mb_align1() extracts it"
+upstream = { status = "unsubmitted" }

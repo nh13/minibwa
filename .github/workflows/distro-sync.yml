@@ -184,7 +184,21 @@ jobs:
         # reproducible artifact) but give it dist as its parent, so the PR diff
         # is exactly "what changed since the last shipped dist" and shipping is
         # a fast-forward rather than a rewind.
+        #
+        # Re-fetch dist here, not only at the start of the job: a ship during the
+        # build and gates moves dist, and a dist-next parented on the stale copy
+        # is a sibling of the new dist. Such a PR conflicts, and GitHub fires no
+        # `pull_request` event on a conflicted PR, so `ship` would do nothing.
         run: |
+          if git ls-remote --exit-code --heads origin dist >/dev/null; then
+            git fetch --force origin '+refs/heads/dist:refs/remotes/origin/dist'
+          else
+            rc=$?
+            if [ "$rc" -ne 2 ]; then
+              echo "ls-remote for dist failed (exit $rc)" >&2
+              exit "$rc"
+            fi
+          fi
           if ! git rev-parse --verify -q refs/remotes/origin/dist >/dev/null; then
             echo "no dist yet -- first run, nothing to re-parent"
             exit 0
@@ -220,6 +234,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           git push --force origin dist-next
+          # The re-parent step re-fetched dist seconds ago; if a ship still
+          # landed in between, this PR conflicts and cannot be shipped. Say so
+          # loudly rather than leave a silently unshippable PR.
+          if git rev-parse --verify -q refs/remotes/origin/dist >/dev/null; then
+            LIVE_DIST=$(git ls-remote --exit-code --heads origin dist | cut -f1)
+            if [ "$LIVE_DIST" != "$(git rev-parse dist-next^)" ]; then
+              echo "dist moved to ${LIVE_DIST:0:7} during this run; dispatch distro-sync again to re-parent" >&2
+              exit 1
+            fi
+          fi
           UPSTREAM_SHA=$(git rev-parse --short master)
           UPSTREAM_FULL=$(git rev-parse master)
           MERGED=$(jq -r '.merged | join(", ")' /tmp/assembly.json)

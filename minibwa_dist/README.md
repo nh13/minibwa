@@ -211,7 +211,7 @@ any feature dropped from that build (read back from `dist-manifest.json`, which 
 commit carries).
 
 `MB_VERSION` carries the downstream identity into the SAM `@PG VN:` tag, so any output file is
-traceable to the build that produced it. Sync stamps `<upstream>-nh13.dev+<sha>`; release
+traceable to the build that produced it. Sync stamps `<upstream>-nh13.dev+<sha>` (e.g. `0.7-r427-nh13.dev+2d3e83b`); release
 re-stamps the final version.
 
 ## The workflows
@@ -246,8 +246,28 @@ on push there and is the only check that sees a workflow change before `dist` do
 workflow change is risky, ship it on its own rather than bundled with feature changes, so a
 manual recovery has a small diff to reason about.
 
+`distro-ship` is the exception. It triggers on `pull_request` (labeled), so GitHub runs the copy
+from the sync PR's merge ref (`dist-next` merged into `dist`), not the copy on `dist`. A change to
+it takes effect as soon as a sync carries it onto `dist-next`, and a broken ship can be repaired
+by the next sync. GitHub fires no `pull_request` event on a PR with a merge conflict. The sync avoids
+producing one by re-parenting `dist-next` onto a copy of `dist` fetched just before publishing, so
+keep that step. A ship that lands in the seconds between that fetch and the push still leaves a
+conflicted PR; the sync run then fails with "dist moved … dispatch distro-sync again", and a fresh
+sync re-parents it. It used
+`pull_request_target` until GitHub began blocking that trigger by default
+on public repositories (enforced 2026-12-02), which left every ship run in `startup_failure`.
+
 `dist` is advanced in exactly one place — `distro-ship`, on a labelled PR, after the gates passed.
 Nothing else writes it.
+
+## CodeRabbit
+
+CodeRabbit auto-reviews only PRs based on the default branch (`dist`), which no human PR targets.
+`.coderabbit.yaml` (shipped by `ops-distro`) adds `master` (feature PRs) and `ops/distro` (tooling
+PRs) as review bases. Feature branches cannot carry that file, because they come from upstream
+`master` and are offered to lh3, so CodeRabbit's **Configuration source** for this repository must
+be **Custom → `dist`**. Without that setting, feature PRs show "Review skipped" and `crq` parks them
+as `disabled`.
 
 ## Recovering `dist`
 
@@ -285,7 +305,7 @@ minibwa_dist/
   render.py         generate README.md's block, GRAVEYARD.md, release notes
   cli.py            thin entry points; every real decision lives in a module
   gitutil.py        git subprocess wrapper
-  tests/            106 tests, no network, synthetic git repos in tmp dirs
+  tests/            170+ tests, no network, synthetic git repos in tmp dirs
 ```
 
 Python is **stdlib-only** — no runtime dependencies. Run it with

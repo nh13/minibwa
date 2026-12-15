@@ -172,6 +172,18 @@ static inline void rank_half(const mb_bwt_t *bwt, uint64_t k, uint64_t cnt[4])
 	cnt[1] += n1, cnt[2] += n2, cnt[3] += n3;
 }
 
+// cntl[] for l1 < k1 or l1 >= seq_len, where rank_half(l1) gives a different answer: counts up to
+// the start of k1's 64-base half, plus one per base from there through e = (max(k1,l1)&~15) | (l1&15).
+// Only forward-only BWTs (genbwt -1) and "minibwa bench -b 2a" give such intervals; this keeps
+// their output byte-identical to earlier versions.
+static __attribute__((noinline, cold))
+void rank_l_from_k_half(const mb_bwt_t *bwt, uint64_t k1, uint64_t l1, uint64_t cntl[4])
+{
+	uint64_t i, e = (k1 > l1? k1 : l1) >> 4 << 4 | (l1&0xf);
+	seek_block(bwt, k1, cntl);
+	for (i = k1>>6<<6; i <= e; ++i) ++cntl[bwt_B0(bwt, i)];
+}
+
 void mb_bwt_rank1a(const mb_bwt_t *bwt, uint64_t k, uint64_t cnt[4])
 {
 	if (k == 0) {
@@ -200,7 +212,9 @@ void mb_bwt_rank2a(const mb_bwt_t *bwt, uint64_t k, uint64_t l, uint64_t cntk[4]
 		++cntl[bwt_B0(bwt, z)];
 	} else {
 		rank_half(bwt, k1, cntk);
-		rank_half(bwt, l1, cntl);
+		if (l1 < k1 || l1 >= bwt->seq_len)
+			rank_l_from_k_half(bwt, k1, l1, cntl);
+		else rank_half(bwt, l1, cntl);
 	}
 }
 

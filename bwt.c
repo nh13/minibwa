@@ -11,23 +11,11 @@
  * Basic operations *
  ********************/
 
-static void bwt_gen_cnt_table(uint32_t cnt[256])
-{
-	int i, j;
-	for (i = 0; i != 256; ++i) {
-		uint32_t x = 0;
-		for (j = 0; j != 4; ++j)
-			x |= (((i&3) == j) + ((i>>2&3) == j) + ((i>>4&3) == j) + (i>>6 == j)) << (j<<3);
-		cnt[i] = x;
-	}
-}
-
 mb_bwt_t *mb_bwt_init(void)
 {
 	mb_bwt_t *bwt;
 	bwt = kom_calloc(mb_bwt_t, 1);
 	bwt->sa_bit = (uint32_t)-1;
-	bwt_gen_cnt_table(bwt->cnt_table);
 	return bwt;
 }
 
@@ -157,7 +145,7 @@ uint64_t mb_bwt_rank11(const mb_bwt_t *bwt, uint64_t k, uint8_t c)
 	return n;
 }
 
-static inline const uint32_t *seek_block(const mb_bwt_t *bwt, uint64_t k, uint64_t cnt[4])
+static inline const uint64_t *seek_block(const mb_bwt_t *bwt, uint64_t k, uint64_t cnt[4])
 {
 	const uint64_t *p = bwt_block(bwt, k);
 	uint64_t mask = (k&0x7f) >= 64? (1ULL << (64 - BWT_CNT_SHIFT)) - 1 : 0;
@@ -165,31 +153,34 @@ static inline const uint32_t *seek_block(const mb_bwt_t *bwt, uint64_t k, uint64
 	cnt[1] = (p[1] & BWT_CNT_MASK) + ((p[1] >> BWT_CNT_SHIFT) & mask);
 	cnt[2] = (p[2] & BWT_CNT_MASK) + ((p[2] >> BWT_CNT_SHIFT) & mask);
 	cnt[3] = (p[3] & BWT_CNT_MASK) + ((p[3] >> BWT_CNT_SHIFT) & mask);
-	return (const uint32_t*)(p + 4);
+	return p + 4;
 }
 
-static inline uint32_t rank_aux4(const mb_bwt_t *bwt, uint32_t x)
+// cnt[c] = occurrences of c in the $-removed BWT string up to and including position k; valid only when k < seq_len
+static inline void rank_half(const mb_bwt_t *bwt, uint64_t k, uint64_t cnt[4])
 {
-	return bwt->cnt_table[x&0xff] + bwt->cnt_table[x>>8&0xff] + bwt->cnt_table[x>>16&0xff] + bwt->cnt_table[x>>24];
+	const uint64_t *q = seek_block(bwt, k, cnt) + (k>>5&2);
+	uint64_t m = 0x5555555555555555ull, sh = (~k&0x1f) << 1, x, y, lo, hi;
+	int n1, n2, n3;
+	x = k&0x20? q[0] : q[0] << sh; // positions after k shifted out; A (=0) shifted in
+	y = k&0x20? q[1] << sh : 0;
+	lo = (x & m) | (y << 1 & ~m); // low bit of each base (C or T): x on even bits, y on odd
+	hi = (x >> 1 & m) | (y & ~m); // high bit (G or T)
+	n3 = __builtin_popcountll(lo & hi);
+	n1 = __builtin_popcountll(lo) - n3, n2 = __builtin_popcountll(hi) - n3;
+	cnt[0] += (k&0x3f) + 1 - n1 - n2 - n3;
+	cnt[1] += n1, cnt[2] += n2, cnt[3] += n3;
 }
 
 void mb_bwt_rank1a(const mb_bwt_t *bwt, uint64_t k, uint64_t cnt[4])
 {
-	const uint32_t *q, *end;
-	uint32_t x, tmp;
 	if (k == 0) {
 		memset(cnt, 0, 4 * sizeof(uint64_t));
 		return;
 	}
 	--k;
 	k -= (k >= bwt->primary); // because $ is not in bwt
-	q = seek_block(bwt, k, cnt);
-	end = q + ((k&0x7f) >> 4);
-	q += (k&0x7f) >= 64? 4 : 0;
-	for (x = 0; q < end; ++q) x += rank_aux4(bwt, *q); // NB: this assumes little endian
-	tmp = *q << ((~k&0xf) << 1);
-	x += rank_aux4(bwt, tmp) - (~k&0xf);
-	cnt[0] += x&0xff, cnt[1] += x>>8&0xff, cnt[2] += x>>16&0xff, cnt[3] += x>>24;
+	rank_half(bwt, k, cnt);
 }
 
 void mb_bwt_rank2a(const mb_bwt_t *bwt, uint64_t k, uint64_t l, uint64_t cntk[4], uint64_t cntl[4])
@@ -208,25 +199,8 @@ void mb_bwt_rank2a(const mb_bwt_t *bwt, uint64_t k, uint64_t l, uint64_t cntk[4]
 		memcpy(cntl, cntk, 4 * sizeof(uint64_t));
 		++cntl[bwt_B0(bwt, z)];
 	} else {
-		const uint32_t *q, *endk, *endl;
-		uint32_t x, y, tmp;
-		k = k1, l = l1;
-		q = seek_block(bwt, k, cntk);
-		// prepare cntk[]
-		endk = q + ((k&0x7f) >> 4);
-		endl = q + ((l&0x7f) >> 4);
-		q += (k&0x7f) >= 64? 4 : 0;
-		for (x = 0; q < endk; ++q) x += rank_aux4(bwt, *q);
-		y = x;
-		tmp = *q << ((~k&0xf) << 1);
-		x += rank_aux4(bwt, tmp) - (~k&0xf);
-		// calculate cntl[] and finalize cntk[]
-		for (; q < endl; ++q) y += rank_aux4(bwt, *q);
-		tmp = *q << ((~l&0xf) << 1);
-		y += rank_aux4(bwt, tmp) - (~l&0xf);
-		memcpy(cntl, cntk, 4 * sizeof(uint64_t));
-		cntk[0] += x&0xff; cntk[1] += x>>8&0xff; cntk[2] += x>>16&0xff; cntk[3] += x>>24;
-		cntl[0] += y&0xff; cntl[1] += y>>8&0xff; cntl[2] += y>>16&0xff; cntl[3] += y>>24;
+		rank_half(bwt, k1, cntk);
+		rank_half(bwt, l1, cntl);
 	}
 }
 

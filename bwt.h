@@ -43,6 +43,11 @@ typedef struct {
 	mb_sai_t p;
 } mb_smem_entry_t;
 
+// fill slot s with the next job and return 1, or return 0 if there is none. fin=1 if s holds a job that
+// has just finished, which may be read before s is overwritten; fin=0 if s holds no job that has not
+// been reported. A slot left empty is offered again, with fin=0, whenever another job finishes.
+typedef int (*mb_smem_feed_f)(void *data, mb_smem_entry_t *s, int fin);
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -66,6 +71,7 @@ void mb_bwt_extend(const mb_bwt_t *bwt, const mb_sai_t *ik, mb_sai_t ok[4], int 
 void mb_bwt_count_kmer(const mb_bwt_t *bwt, int32_t depth, mb_sai_t *a);
 int64_t mb_bwt_smem(const mb_bwt_t *f, uint32_t len, const uint8_t *q, int64_t x, int64_t min_len, int64_t min_occ, mb_sai_t *p);
 void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t *a);
+void mb_bwt_smem_feed(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t *a, mb_smem_feed_f feed, void *data);
 
 void mb_bwt_gen_sa(mb_bwt_t *bwt, uint32_t sa_bit);
 uint64_t mb_bwt_sa(const mb_bwt_t *bwt, uint64_t k);

@@ -350,22 +350,30 @@ static inline void se_one_step_back(const mb_bwt_t *bwt, mb_smem_entry_t *s)
 	}
 }
 
-void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t *a)
+static void se_start(void *km, tiny_queue_t *tq, mb_smem_entry_t *a, int32_t i)
 {
-	int32_t i;
+	mb_smem_entry_t *s = &a[i];
+	tq_push(tq, i);
+	s->stage = 1;
+	s->x = s->st;
+	if (s->v->m < 64) { // preallocate to avoid frequent krealloc(), which can be slow
+		s->v->m = 64;
+		s->v->a = Krealloc(km, mb_sai_t, s->v->a, s->v->m);
+	}
+}
+
+// with feed, slots start empty and feed() refills a slot when its entry finishes; see mb_smem_feed_f
+void mb_bwt_smem_feed(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t *a, mb_smem_feed_f feed, void *data)
+{
+	int32_t i, n_idle = 0, *idle = 0;
 	tiny_queue_t tq;
 
 	// initialize
 	tq_init(km, &tq, n);
+	if (feed) idle = Kmalloc(km, int32_t, n);
 	for (i = 0; i < n; ++i) {
-		mb_smem_entry_t *s = &a[i];
-		tq_push(&tq, i);
-		s->stage = 1;
-		s->x = s->st;
-		if (s->v->m < 64) { // preallocate to avoid frequent krealloc(), which can be slow
-			s->v->m = 64;
-			s->v->a = Krealloc(km, mb_sai_t, s->v->a, s->v->m);
-		}
+		if (!feed || feed(data, &a[i], 0)) se_start(km, &tq, a, i);
+		else idle[n_idle++] = i;
 	}
 
 	// core loop
@@ -378,7 +386,7 @@ void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t
 		if (s->stage == 1) { // set interval for the first backward pass in smem; require ->x
 			int32_t i, xn;
 			if (s->en - s->x < s->min_len)
-				continue; // IMPORTANT: this skips the tq_push() at the end of this long while loop
+				goto end_entry; // IMPORTANT: this skips the tq_push() at the end of this long while loop
 			for (i = s->x, xn = -1; i < s->x + s->min_len; ++i) // find the position of the last N
 				if (s->q[i] > 3) xn = i;
 			if (xn >= 0) { // skip N and stay in stage 1
@@ -416,7 +424,7 @@ void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t
 				s->p.info = (uint64_t)s->x << 32 | s->i;
 				Kgrow(km, mb_sai_t, s->v->a, s->v->n, s->v->m);
 				s->v->a[s->v->n++] = s->p; // save the interval
-				continue; // trigger termination as tq_push() at the end of the loop is skipped
+				goto end_entry; // trigger termination as tq_push() at the end of the loop is skipped
 			} else {
 				int32_t i, c = 3 - (int32_t)s->q[s->i];
 				if (c >= 0 && se_extend1(bwt, &s->p, c, 0, s->min_occ)) { // stay in stage 4
@@ -448,8 +456,22 @@ void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t
 			} else se_one_step_back(bwt, s);
 		}
 		tq_push(&tq, idx);
+		continue;
+end_entry: // refill the finished slot, then idle slots, while there are jobs
+		if (feed) {
+			int fin;
+			idle[n_idle++] = idx;
+			for (fin = 1; n_idle > 0 && feed(data, &a[idle[n_idle-1]], fin); fin = 0)
+				se_start(km, &tq, a, idle[--n_idle]);
+		}
 	}
+	kfree(km, idle);
 	kfree(km, tq.a);
+}
+
+void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t *a)
+{
+	mb_bwt_smem_feed(km, bwt, n, a, 0, 0);
 }
 
 /***************************

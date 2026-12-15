@@ -1,0 +1,4 @@
+# Split out of lh3/minibwa#79. Fork PR #59.
+output = "identical"
+summary = "count BWT occurrences with popcount instead of the byte-count table"
+upstream = { status = "unsubmitted" }

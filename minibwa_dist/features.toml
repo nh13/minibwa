@@ -207,6 +207,21 @@ output = "identical"
 summary = "raise the SA-lookup batch depth in mb_anchor 20 -> 128 so more SA walks overlap; +1.9% WGS / +3.9% HiFi on arm64, +0.5% on x86 AVX2"
 upstream = { status = "unsubmitted" }
 
+# --- lh3/minibwa#79 slices (shared files) ---
+# lh3/minibwa#79 split into independent, byte-identical changes, installed one at
+# a time. Each branch is also an upstream PR branch, based on upstream master
+# unless stacked. Appended after the SA features and before the hub so every
+# feature above keeps its merge order and its rerere pre-images.
+#
+# fork PR nh13/minibwa#59
+[[feature]]
+name = "popcount-rank"
+branch = "perf/p79-popcount-rank"
+required = false
+output = "identical"
+summary = "count BWT occurrences with popcount instead of the byte-count table"
+upstream = { status = "unsubmitted" }
+
 # --- the hub: touches 9 shared files, merges last, never blocks the build ---
 [[feature]]
 name = "alt-liftgroup"

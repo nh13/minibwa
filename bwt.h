@@ -17,7 +17,6 @@ typedef struct {
 	uint64_t seq_len; // sequence length
 	uint64_t data_len;
 	uint64_t *data; // BWT
-	uint32_t cnt_table[256];
 	uint32_t pre_len;
 	mb_sai_t *pre;
 	// suffix array

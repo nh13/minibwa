@@ -237,6 +237,18 @@ void mb_bwt_extend(const mb_bwt_t *bwt, const mb_sai_t *ik, mb_sai_t ok[4], int 
 	ok[0].x[is_back] = ok[1].x[is_back] + tl[1];
 }
 
+// mb_bwt_extend() for symbol c only; p is unchanged if the result occurs fewer than min_occ times
+static inline int se_extend1(const mb_bwt_t *bwt, mb_sai_t *p, int c, int is_back, uint64_t min_occ)
+{
+	uint64_t tk[4], tl[4], k = p->x[!is_back], l = k + p->size;
+	mb_bwt_rank2a(bwt, k, l, tk, tl);
+	if (tl[c] - tk[c] < min_occ) return 0;
+	p->x[!is_back] = bwt->L2[c] + 1 + tk[c]; // +1 for the missing sentinel
+	p->x[is_back] += (k <= bwt->primary && l > bwt->primary) + (c < 3? tl[3] - tk[3] : 0) + (c < 2? tl[2] - tk[2] : 0) + (c < 1? tl[1] - tk[1] : 0); // no loop: c is unpredictable
+	p->size = tl[c] - tk[c];
+	return 1;
+}
+
 // backward search from pos
 static int64_t mb_bwt_back(const mb_bwt_t *f, const uint8_t *q, int64_t st, int64_t pos, int64_t min_occ, mb_sai_t *p)
 {
@@ -326,15 +338,12 @@ static inline int32_t tq_shift(tiny_queue_t *q)
 
 static inline void se_one_step_back(const mb_bwt_t *bwt, mb_smem_entry_t *s)
 {
-	mb_sai_t ok[4];
 	int32_t c = s->q[s->i];
 	assert(c < 4); // shouldn't happen
-	mb_bwt_extend(bwt, &s->p, ok, 1);
-	if (ok[c].size < s->min_occ) { // move back to stage1
+	if (!se_extend1(bwt, &s->p, c, 1, s->min_occ)) { // move back to stage1
 		s->x = s->i + 1;
 		s->stage = 1;
 	} else { // stay in the two backward stages
-		s->p = ok[c];
 		s->i--;
 		mb_bwt_block_prefetch(bwt, s->p.x[0]); // prefetch for the next backward iteration
 		mb_bwt_block_prefetch(bwt, s->p.x[0] + s->p.size);
@@ -410,10 +419,7 @@ void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t
 				continue; // trigger termination as tq_push() at the end of the loop is skipped
 			} else {
 				int32_t i, c = 3 - (int32_t)s->q[s->i];
-				mb_sai_t ok[4];
-				if (c >= 0) mb_bwt_extend(bwt, &s->p, ok, 0);
-				if (c >= 0 && ok[c].size >= s->min_occ) { // stay in stage 4
-					s->p = ok[c];
+				if (c >= 0 && se_extend1(bwt, &s->p, c, 0, s->min_occ)) { // stay in stage 4
 					s->i++;
 					mb_bwt_block_prefetch(bwt, s->p.x[1]);
 					mb_bwt_block_prefetch(bwt, s->p.x[1] + s->p.size);

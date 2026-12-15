@@ -1,0 +1,6 @@
+# Split out of lh3/minibwa#79. Fork PR #61. Builds on popcount-rank.
+# The suite compares the intervals themselves; SAM only shows a lost one if it mattered.
+output = "identical"
+summary = "extend SMEMs by the next base only, and refill the batch SMEM queue as soon as a read finishes"
+tests = ["test/seeding/test-queue.sh"]
+upstream = { status = "unsubmitted" }

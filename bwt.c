@@ -354,6 +354,48 @@ void mb_bwt_extend(const mb_bwt_t *bwt, const mb_sai_t *ik, mb_sai_t ok[4], int 
 	ok[0].x[is_back] = ok[1].x[is_back] + tl[1];
 }
 
+// the count of c (*n) and of the symbols above c (*u) up to k in the BWT; branch-free, as both c and k are unpredictable
+static inline __attribute__((always_inline)) void se_rank1(const mb_bwt_t *bwt, uint64_t k, int c, uint64_t *n, uint64_t *u)
+{
+	const uint64_t *p = bwt_block(bwt, k), *q = p + 4 + (k>>5&2), m = 0x5555555555555555ull;
+	uint64_t mask = -(k>>6&1) & ((1ULL << (64 - BWT_CNT_SHIFT)) - 1), w = -(k>>5&1); // w: all ones if k is in the second word of its half
+	uint64_t sh = (~k&0x1f) << 1, x, y, lo, hi, n1, n2, n3, c0, c1, c2, c3;
+	uint64_t e0 = -(uint64_t)(c == 0), e1 = -(uint64_t)(c == 1), e2 = -(uint64_t)(c == 2), e3 = -(uint64_t)(c == 3);
+	x = q[0] << (sh & ~w), y = q[1] << sh & w; // as in rank_half()
+	lo = (x & m) | (y << 1 & ~m);
+	hi = (x >> 1 & m) | (y & ~m);
+	n3 = __builtin_popcountll(lo & hi);
+	n1 = __builtin_popcountll(lo) - n3, n2 = __builtin_popcountll(hi) - n3;
+	c0 = (p[0] & BWT_CNT_MASK) + (p[0] >> BWT_CNT_SHIFT & mask) + ((k&0x3f) + 1 - n1 - n2 - n3);
+	c1 = (p[1] & BWT_CNT_MASK) + (p[1] >> BWT_CNT_SHIFT & mask) + n1;
+	c2 = (p[2] & BWT_CNT_MASK) + (p[2] >> BWT_CNT_SHIFT & mask) + n2;
+	c3 = (p[3] & BWT_CNT_MASK) + (p[3] >> BWT_CNT_SHIFT & mask) + n3;
+	*n = (c0 & e0) | (c1 & e1) | (c2 & e2) | (c3 & e3);
+	*u = (c3 & ~e3) + (c2 & (e0 | e1)) + (c1 & e0);
+}
+
+// mb_bwt_extend() for symbol c only; p is unchanged if the result occurs fewer than min_occ times
+static inline __attribute__((always_inline)) int se_extend1(const mb_bwt_t *bwt, mb_sai_t *p, int c, int is_back, uint64_t min_occ)
+{
+	uint64_t k = p->x[!is_back], l = k + p->size, k1 = k - 1, l1 = l - 1, ck = 0, uk = 0, cl = 0, ul = 0;
+	k1 -= (k1 >= bwt->primary);
+	l1 -= (l1 >= bwt->primary);
+	if (k > 0) se_rank1(bwt, k1, c, &ck, &uk);
+	if (k1>>7 == l1>>7 && k > 0 && l - k == 1) { // the same three cases as in mb_bwt_rank2a()
+		int b = bwt_B0(bwt, k - (k > bwt->primary));
+		cl = ck + (b == c), ul = uk + (b > c);
+	} else if (k1>>7 == l1>>7 && k > 0 && l > 0 && (l1 < k1 || l1 >= bwt->seq_len)) {
+		uint64_t t[4];
+		rank_l_from_k_half(bwt, k1, l1, t);
+		cl = t[c], ul = (c < 3? t[3] : 0) + (c < 2? t[2] : 0) + (c < 1? t[1] : 0);
+	} else if (l > 0) se_rank1(bwt, l1, c, &cl, &ul);
+	if (cl - ck < min_occ) return 0;
+	p->x[!is_back] = bwt->L2[c] + 1 + ck; // +1 for the missing sentinel
+	p->x[is_back] += (k <= bwt->primary && l > bwt->primary) + (ul - uk);
+	p->size = cl - ck;
+	return 1;
+}
+
 // backward search from pos
 static int64_t mb_bwt_back(const mb_bwt_t *f, const uint8_t *q, int64_t st, int64_t pos, int64_t min_occ, mb_sai_t *p)
 {
@@ -443,37 +485,42 @@ static inline int32_t tq_shift(tiny_queue_t *q)
 
 static inline void se_one_step_back(const mb_bwt_t *bwt, mb_smem_entry_t *s)
 {
-	mb_sai_t ok[4];
 	int32_t c = s->q[s->i];
 	assert(c < 4); // shouldn't happen
-	mb_bwt_extend(bwt, &s->p, ok, 1);
-	if (ok[c].size < s->min_occ) { // move back to stage1
+	if (!se_extend1(bwt, &s->p, c, 1, s->min_occ)) { // move back to stage1
 		s->x = s->i + 1;
 		s->stage = 1;
 	} else { // stay in the two backward stages
-		s->p = ok[c];
 		s->i--;
 		mb_bwt_block_prefetch(bwt, s->p.x[0]); // prefetch for the next backward iteration
 		mb_bwt_block_prefetch(bwt, s->p.x[0] + s->p.size);
 	}
 }
 
-void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t *a)
+static void se_start(void *km, tiny_queue_t *tq, mb_smem_entry_t *a, int32_t i)
 {
-	int32_t i;
+	mb_smem_entry_t *s = &a[i];
+	tq_push(tq, i);
+	s->stage = 1;
+	s->x = s->st;
+	if (s->v->m < 64) { // preallocate to avoid frequent krealloc(), which can be slow
+		s->v->m = 64;
+		s->v->a = Krealloc(km, mb_sai_t, s->v->a, s->v->m);
+	}
+}
+
+// with feed, slots start empty and feed() refills a slot when its entry finishes; see mb_smem_feed_f
+void mb_bwt_smem_feed(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t *a, mb_smem_feed_f feed, void *data)
+{
+	int32_t i, n_idle = 0, *idle = 0;
 	tiny_queue_t tq;
 
 	// initialize
 	tq_init(km, &tq, n);
+	if (feed) idle = Kmalloc(km, int32_t, n);
 	for (i = 0; i < n; ++i) {
-		mb_smem_entry_t *s = &a[i];
-		tq_push(&tq, i);
-		s->stage = 1;
-		s->x = s->st;
-		if (s->v->m < 64) { // preallocate to avoid frequent krealloc(), which can be slow
-			s->v->m = 64;
-			s->v->a = Krealloc(km, mb_sai_t, s->v->a, s->v->m);
-		}
+		if (!feed || feed(data, &a[i], 0)) se_start(km, &tq, a, i);
+		else idle[n_idle++] = i;
 	}
 
 	// core loop
@@ -486,7 +533,7 @@ void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t
 		if (s->stage == 1) { // set interval for the first backward pass in smem; require ->x
 			int32_t i, xn;
 			if (s->en - s->x < s->min_len)
-				continue; // IMPORTANT: this skips the tq_push() at the end of this long while loop
+				goto end_entry; // IMPORTANT: this skips the tq_push() at the end of this long while loop
 			for (i = s->x, xn = -1; i < s->x + s->min_len; ++i) // find the position of the last N
 				if (s->q[i] > 3) xn = i;
 			if (xn >= 0) { // skip N and stay in stage 1
@@ -524,13 +571,10 @@ void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t
 				s->p.info = (uint64_t)s->x << 32 | s->i;
 				Kgrow(km, mb_sai_t, s->v->a, s->v->n, s->v->m);
 				s->v->a[s->v->n++] = s->p; // save the interval
-				continue; // trigger termination as tq_push() at the end of the loop is skipped
+				goto end_entry; // trigger termination as tq_push() at the end of the loop is skipped
 			} else {
 				int32_t i, c = 3 - (int32_t)s->q[s->i];
-				mb_sai_t ok[4];
-				if (c >= 0) mb_bwt_extend(bwt, &s->p, ok, 0);
-				if (c >= 0 && ok[c].size >= s->min_occ) { // stay in stage 4
-					s->p = ok[c];
+				if (c >= 0 && se_extend1(bwt, &s->p, c, 0, s->min_occ)) { // stay in stage 4
 					s->i++;
 					mb_bwt_block_prefetch(bwt, s->p.x[1]);
 					mb_bwt_block_prefetch(bwt, s->p.x[1] + s->p.size);
@@ -559,8 +603,22 @@ void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t
 			} else se_one_step_back(bwt, s);
 		}
 		tq_push(&tq, idx);
+		continue;
+end_entry: // refill the finished slot, then idle slots, while there are jobs
+		if (feed) {
+			int fin;
+			idle[n_idle++] = idx;
+			for (fin = 1; n_idle > 0 && feed(data, &a[idle[n_idle-1]], fin); fin = 0)
+				se_start(km, &tq, a, idle[--n_idle]);
+		}
 	}
+	kfree(km, idle);
 	kfree(km, tq.a);
+}
+
+void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t *a)
+{
+	mb_bwt_smem_feed(km, bwt, n, a, 0, 0);
 }
 
 /***************************

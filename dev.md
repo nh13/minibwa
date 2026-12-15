@@ -55,7 +55,7 @@ Similarity to minimap2:
      this pattern.
 
    - Minibwa batches multiple sequences for SMEM finding to hide latency with
-     prefetch (`mb_bwt_smem_batch`), speeding up SMEM finding by 2.5 folds.
+     prefetch (`mb_bwt_smem_feed`), speeding up SMEM finding by 2.5 folds.
      Coding agents offerred great help in debugging the complex logic involved.
      It is possible to accelerate the old SMEM algorithm with latency hiding
      but this will be much more complex.

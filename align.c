@@ -807,7 +807,7 @@ static int mb_align1_inv(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int 
 	}
 	r_inv->ts = r1->te + t_off;
 	r_inv->te = r_inv->ts + ez->max_t + 1;
-	mb_update_extra(km, r_inv, &qseq[q_off], &tseq[t_off], mat, opt->q, opt->e, opt->flag, mb_is_sr_mode(opt, qlen));
+	mb_update_extra(km, r_inv, &qseq[q_off], &tseq[t_off], mat, opt->q, opt->e, opt->flag, !mb_is_sr_mode(opt, qlen));
 	ret = 1;
 end_align1_inv:
 	kfree(km, tseq);
@@ -891,6 +891,26 @@ void mb_update_dp_max(int qlen, int n_regs, mb_hit_t *regs, double frac, int a, 
 	}
 }
 
+static void mb_filter_dup_inv(float mask_level, int n_regs, mb_hit_t *regs)
+{ // drop an inv hit covered by a no-worse regular hit; overlap threshold from -D
+	int i, j;
+	for (i = 0; i < n_regs; ++i) {
+		mb_hit_t *r = &regs[i];
+		if (!r->inv) continue;
+		for (j = 0; j < n_regs; ++j) {
+			const mb_hit_t *s = &regs[j];
+			int64_t qo, to;
+			if (s->inv || s->p == 0 || s->tid != r->tid || s->rev != r->rev || s->p->dp_max < r->p->dp_max) continue;
+			qo = (s->qe < r->qe? s->qe : r->qe) - (s->qs > r->qs? s->qs : r->qs);
+			to = (s->te < r->te? s->te : r->te) - (s->ts > r->ts? s->ts : r->ts);
+			if (qo > (r->qe - r->qs) * mask_level && to > (r->te - r->ts) * mask_level) {
+				r->flt = 1;
+				break;
+			}
+		}
+	}
+}
+
 mb_hit_t *mb_align_skeleton(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qlen, const uint8_t *qseq, l2b_meth_t mt, int *n_regs_, mb_hit_t *regs, mb_anchor_t *a)
 {
 	int32_t i, n_regs = *n_regs_, n_a;
@@ -922,6 +942,7 @@ mb_hit_t *mb_align_skeleton(void *km, const mb_opt_t *opt, const mb_idx_t *mi, i
 	mb_filter_hits(opt, qlen, &n_regs, regs);
 	if (!mb_is_sr_mode(opt, qlen)) {
 		mb_update_dp_max(qlen, n_regs, regs, 0.9, opt->a, opt->b);
+		mb_filter_dup_inv(opt->mask_level, n_regs, regs);
 		mb_filter_hits(opt, qlen, &n_regs, regs);
 	}
 	mb_hit_sort(km, &n_regs, regs);

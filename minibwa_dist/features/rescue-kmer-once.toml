@@ -1,0 +1,4 @@
+# Split out of lh3/minibwa#79. Fork PR #69.
+output = "identical"
+summary = "build the mate-rescue 7-mer tables once per mate and strand instead of once per rescue window"
+upstream = { status = "unsubmitted" }

@@ -65,6 +65,10 @@ mb_bwt_t *mb_bwt_init_from_raw(int is_byte, const void *raw_, uint64_t len, uint
 mb_bwt_t *mb_bwt_init_from_inverted_sa(const uint8_t *a, int64_t len, int64_t primary, int n_thread);
 
 void mb_bwt_cache(mb_bwt_t *bwt, int32_t len);
+#ifndef MB_PRE12_MIN_LEN // test/seeding/test-kmer.sh lowers it
+#define MB_PRE12_MIN_LEN (1ULL<<30)
+#endif
+static inline int32_t mb_bwt_pre_len(uint64_t seq_len) { return seq_len >= MB_PRE12_MIN_LEN? 12 : 10; } // k-mer length for mb_bwt_cache(); the 12-mer table takes 512MB, the 10-mer one 32MB
 uint64_t mb_bwt_rank11(const mb_bwt_t *bwt, uint64_t k, uint8_t c);
 void mb_bwt_rank1a(const mb_bwt_t *bwt, uint64_t k, uint64_t cnt[4]);
 void mb_bwt_rank2a(const mb_bwt_t *bwt, uint64_t k, uint64_t l, uint64_t cntk[4], uint64_t cntl[4]);

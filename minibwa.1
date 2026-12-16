@@ -464,8 +464,11 @@ argument further reduces hot loading time but may greatly increase cold loading
 time sometimes. With
 .BR --mmap ,
 multiple minibwa processes on the same machine can also use the same index
-without duplicating it in memory. Mapping may be slower depending on the
-system.
+without duplicating it in memory, except for a table of k-mer intervals that
+each process builds: 512 MB when the BWT has 2^30 bases or more (a genome of
+about 537 Mbp, or half that with
+.BR --meth ),
+32 MB otherwise. Mapping may be slower depending on the system.
 .TP
 .B --version
 Print version number

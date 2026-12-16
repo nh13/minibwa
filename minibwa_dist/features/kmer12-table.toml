@@ -1,0 +1,9 @@
+# Split out of lh3/minibwa#79. Fork PR #63. Builds on smem-queue and index-load-threads.
+# No genome in CI is large enough for the 12-mer table, so only the suite covers it there.
+# Loading the hg38 index (M3 Ultra, -t 16, warm cache) takes 0.78 s with a 10-mer table and one thread, 1.69 s with this
+# table and one thread, and 0.27 s with index-load-threads and the table built by all threads. The table alone, before
+# the later features: mapping CPU -1.3% on WGS, wall time unchanged, peak RSS +0.46 GB, also with --mmap.
+output = "identical"
+summary = "cache the SA intervals of all 12-mers instead of 10-mers when the BWT has 2^30 bases or more, and build the table with the mapping threads; it takes 512MB instead of 32MB"
+tests = ["test/seeding/test-kmer.sh"]
+upstream = { status = "unsubmitted" }

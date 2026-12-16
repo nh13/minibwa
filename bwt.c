@@ -401,16 +401,17 @@ static inline __attribute__((always_inline)) int se_extend1(const mb_bwt_t *bwt,
 static int64_t mb_bwt_back(const mb_bwt_t *f, const uint8_t *q, int64_t st, int64_t pos, int64_t min_occ, mb_sai_t *p)
 {
 	int64_t i = pos - 1;
+	int use_pre = f->pre && pos - st >= f->pre_len;
 	mb_sai_t ok[4];
 	assert(q[pos] < 4); // the backward pass never involves N
-	if (f->pre && pos - st >= f->pre_len) { // then use precomputed k-mer index instead of base-by-base extension
+	if (use_pre) { // then use precomputed k-mer index instead of base-by-base extension
 		uint64_t z = 0, l = 0;
 		for (i = pos; l < f->pre_len; --i, ++l) // get the k-mer
 			z = z << 2 | q[i];                  // NB: this loop doesn't check N
 		assert(z < 1<<f->pre_len*2);
 		*p = f->pre[z];
-	} else p->size = 0;
-	if (p->size < min_occ) { // then we need to use the standard procedure
+	}
+	if (!use_pre || p->size < min_occ) { // no k-mer loaded (even with min_occ==0) or its interval is too small: use the standard procedure
 		mb_bwt_set_intv(f, q[pos], p);
 		i = pos - 1;
 	}
@@ -755,42 +756,56 @@ void mb_bwt_sa_batch(void *km, const mb_bwt_t *bwt, int64_t n, uint64_t *x)
  * k-mer counting *
  ******************/
 
-typedef struct {
-	mb_sai_t p;
-	int d, c;
-} count_pair64_t;
+#define KMER_BLK  6  // mb_bwt_count_kmer() extends blocks of k-mers by up to this many bases per job
+#define KMER_DIST 16 // prefetch distance
 
-void mb_bwt_count_kmer(const mb_bwt_t *bwt, int32_t depth, mb_sai_t *s) // adapted from kount in ropebwt3
+static void kmer_extend(const mb_bwt_t *bwt, int32_t n_base, int64_t n, mb_sai_t *a) // replace n k-mers in a[] by their n<<n_base*2 extensions
 {
-	count_pair64_t *p, stack[64];
-	int32_t i, a, s_top = 0;
-	uint8_t str[16];
-	assert(depth <= 15);
-	for (a = 0; a < 4; ++a) {
-		p = &stack[s_top++];
-		mb_bwt_set_intv(bwt, a, &p->p);
-		p->d = 1, p->c = a;
-	}
-	while (s_top > 0) {
-		count_pair64_t top = stack[--s_top];
-		mb_sai_t ok[4];
-		if (top.d > 0) str[depth - top.d] = top.c;
-		mb_bwt_extend(bwt, &top.p, ok, 1);
-		for (a = 0; a < 4; ++a) {
-			str[depth - top.d - 1] = a;
-			if (top.d != depth - 1) {
-				p = &stack[s_top++];
-				p->p = ok[a];
-				p->d = top.d + 1;
-				p->c = a;
-			} else { // reaching the length; store in s[]
-				uint64_t x = 0;
-				for (i = 0; i < depth; ++i)
-					x |= (uint64_t)str[i] << i * 2;
-				s[x] = ok[a];
+	for (; n_base > 0; --n_base, n <<= 2) {
+		int64_t z;
+		for (z = n - 1; z >= 0; --z) { // backward, as a[z] is overwritten only when z is done
+			mb_sai_t ok[4];
+			if (z >= KMER_DIST) {
+				mb_bwt_block_prefetch(bwt, a[z-KMER_DIST].x[0]);
+				mb_bwt_block_prefetch(bwt, a[z-KMER_DIST].x[0] + a[z-KMER_DIST].size);
 			}
+			mb_bwt_extend(bwt, &a[z], ok, 1);
+			ok[0].info = ok[1].info = ok[2].info = ok[3].info = 0;
+			memcpy(&a[z<<2], ok, sizeof(ok));
 		}
 	}
+}
+
+typedef struct {
+	const mb_bwt_t *bwt;
+	int32_t n_base;
+	const mb_sai_t *p; // the shorter k-mers
+	mb_sai_t *a;
+} count_aux_t;
+
+static void count_worker(void *data, long i, int tid)
+{
+	const count_aux_t *t = (const count_aux_t*)data;
+	mb_sai_t *a = &t->a[(uint64_t)i << t->n_base*2];
+	a[0] = t->p[i];
+	kmer_extend(t->bwt, t->n_base, 1, a);
+}
+
+void mb_bwt_count_kmer(const mb_bwt_t *bwt, int32_t depth, mb_sai_t *s)
+{
+	int32_t a, d0 = depth > KMER_BLK? depth - KMER_BLK : 0;
+	count_aux_t t;
+	mb_sai_t *p;
+	assert(depth > 0 && depth <= 15);
+	if (d0 == 0) d0 = depth;
+	p = d0 < depth? kom_malloc(mb_sai_t, 1LL << d0*2) : s;
+	for (a = 0; a < 4; ++a)
+		mb_bwt_set_intv(bwt, a, &p[a]), p[a].info = 0;
+	kmer_extend(bwt, d0 - 1, 4, p);
+	if (d0 == depth) return;
+	t.bwt = bwt, t.n_base = depth - d0, t.p = p, t.a = s;
+	kom_for(count_worker, &t, 1L << d0*2);
+	free(p);
 }
 
 void mb_bwt_cache(mb_bwt_t *bwt, int32_t len)
@@ -798,7 +813,9 @@ void mb_bwt_cache(mb_bwt_t *bwt, int32_t len)
 	if (bwt->pre) free(bwt->pre);
 	bwt->pre_len = len;
 	bwt->pre = kom_calloc(mb_sai_t, 1 << len*2);
-	mb_bwt_count_kmer(bwt, len, bwt->pre);
+	if (bwt->pre) mb_bwt_count_kmer(bwt, len, bwt->pre);
+	else if (kom_verbose >= 2) // SMEM finding goes base by base
+		fprintf(stderr, "[W::%s] failed to allocate %ld MB for the %d-mer table; seeding will be slower\n", __func__, (long)((sizeof(mb_sai_t) << len*2) >> 20), len);
 }
 
 /*************************

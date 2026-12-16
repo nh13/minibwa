@@ -1,0 +1,7 @@
+# Fork PR #73. Short reads never reach the inversion path, so byte identity says nothing
+# about this fix, and no suite covers it.
+output = "conditional"
+condition = "long-read (non-sr) mapping that produces an inversion hit"
+negative = "align the chrM fixture (151 bp pairs, sr mode); SAM must be byte-identical to stock"
+summary = "score the inverted segment of a long read with log gaps, as mb_align1() does, and drop an INV hit covered by a regular hit on the same strand"
+upstream = { status = "unsubmitted" }

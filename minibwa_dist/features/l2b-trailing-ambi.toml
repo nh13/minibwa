@@ -1,0 +1,7 @@
+# Fork PR #71. Existing .l2b files must be rebuilt; their format is unchanged.
+output = "conditional"
+condition = "a contig ends in ambiguous or soft-masked bases and its .l2b index is rebuilt"
+negative = "align the chrM fixture (no contig-terminal ambiguity or soft masking); SAM must be byte-identical to stock"
+summary = "record ambiguous and soft-mask runs through contig ends; rebuild existing .l2b indexes to correct their intervals"
+tests = ["test/l2b-trailing-ambi/test-*.sh"]
+upstream = { pr = 85, status = "open" }

@@ -1,0 +1,6 @@
+# Split out of lh3/minibwa#79. Fork PR #74.
+# Fork only: upstream parked a similar wide kernel (lh3/minibwa#20) over maintenance cost.
+output = "identical"
+summary = "32-lane AVX2 ksw_ll_u8 for mate rescue, selected at run time on x86 CPUs with AVX2 (1.17-1.19x rescue kernel at 150-250 bp); x86-only, so arm64 is unchanged"
+upstreamable = false
+upstream = { status = "unsubmitted" }

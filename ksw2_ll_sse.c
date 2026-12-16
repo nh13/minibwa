@@ -11,6 +11,11 @@
 #error "Missing SSE2 or NEON intrinsics"
 #endif
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(KSW_LL_NO_AVX2) // -DKSW_LL_NO_AVX2 leaves it out
+#define KSW_LL_AVX2 // 32-lane ksw_ll_u8_core(), chosen at run time
+#include <immintrin.h>
+#endif
+
 #ifdef __GNUC__
 #define LIKELY(x) __builtin_expect((x),1)
 #define UNLIKELY(x) __builtin_expect((x),0)
@@ -33,6 +38,7 @@ typedef struct {
 	int qlen, slen;
 	uint8_t shift, mdiff, max, size;
 	__m128i *qp, *H0, *H1, *E, *Hmax;
+	__m128i *Y; // AVX2, 32 lanes: H0, H1, E, Hmax, mask, then profile; reset to 0 by the 16-lane fallback
 	void *km;
 } kswq_t;
 
@@ -51,16 +57,22 @@ void *ksw_ll_qinit(void *km, int size, int qlen, const uint8_t *query, int m, co
 {
 	kswq_t *q;
 	int slen, a, tmp, p;
+	size_t y = 0; // AVX2 workspace bytes; size_t as it overflows int for qlen > ~214.7M at m=5
 
 	size = size > 1? 2 : 1;
 	p = 8 * (3 - size); // # values per __m128i
 	slen = (qlen + p - 1) / p; // segmented length
-	q = (kswq_t*)kmalloc(km, sizeof(kswq_t) + 256 + 16 * slen * (m + 4)); // a single block of memory
+#ifdef KSW_LL_AVX2
+	if (size == 1 && __builtin_cpu_supports("avx2"))
+		y = 32 * (size_t)((slen + 1) >> 1) * (m + 5) + 32;
+#endif
+	q = (kswq_t*)kmalloc(km, sizeof(kswq_t) + 256 + 16 * slen * (m + 4) + y); // a single block of memory
 	q->qp = (__m128i*)(((size_t)q + sizeof(kswq_t) + 15) >> 4 << 4); // align memory
 	q->H0 = q->qp + slen * m;
 	q->H1 = q->H0 + slen;
 	q->E  = q->H1 + slen;
 	q->Hmax = q->E + slen;
+	q->Y = y? (__m128i*)(((size_t)(q->Hmax + slen) + 31) >> 5 << 5) : 0;
 	q->slen = slen; q->qlen = qlen; q->size = size;
 	q->km = km;
 	// compute shift
@@ -76,6 +88,14 @@ void *ksw_ll_qinit(void *km, int size, int qlen, const uint8_t *query, int m, co
 	//  {{0,3,6,9,12,15,18,-1},{1,4,7,10,13,16,-1,-1},{2,5,8,11,14,17,-1,-1}}
 	if (size == 1) {
 		int8_t *t = (int8_t*)q->qp;
+		if (y) { // 32 lanes instead; mask: -1 at cells that exist with 16 lanes, 0 at the extra ones
+			int i, k, n16 = slen * 16;
+			slen = (slen + 1) >> 1, p = 32; // # values per __m256i
+			t = (int8_t*)(q->Y + 8 * slen);
+			for (i = 0; i < slen; ++i)
+				for (k = i; k < slen * 32; k += slen)
+					*t++ = k < n16? -1 : 0;
+		}
 		for (a = 0; a < m; ++a) {
 			int i, k, nlen = slen * p;
 			const int8_t *ma = mat + a * m;
@@ -118,6 +138,104 @@ static inline int ksw_max_u8(__m128i x)
 #endif
 }
 
+#ifdef KSW_LL_AVX2
+/* ksw_ll_u8_core() with 32 lanes; only used if (uint8_t)(gapo+gape) > (uint8_t)gape, else the lazy-F exit is inexact.
+ * E may differ from 16 lanes as lazy-F doesn't update E, but each insertion-deletion has a same-cost deletion-insertion.
+ * So H and the output are the same. M zeroes the extra padded cells in the row maxima and in Hmax. */
+static __attribute__((target("avx2"))) ksw_llrst_t ksw_ll_u8_avx2(kswq_t *q, int tlen, const uint8_t *target, int _gapo, int _gape, int xtra)
+{
+	int slen = (q->slen + 1) >> 1, i, m_b, n_b, te = -1, gmax = 0, minsc, endsc;
+	uint64_t *b;
+	__m256i gapoe, gape, shift, *H0, *H1, *E, *Hmax, *M;
+	ksw_llrst_t r = { 0, -1, -1, -1, -1 };
+
+	minsc = (xtra&KSW_LL_SUBO)? xtra&0xffff : 0x10000;
+	endsc = (xtra&KSW_LL_STOP)? xtra&0xffff : 0x10000;
+	m_b = n_b = 0; b = 0;
+	gapoe = _mm256_set1_epi8(_gapo + _gape);
+	gape = _mm256_set1_epi8(_gape);
+	shift = _mm256_set1_epi8(q->shift);
+	H0 = (__m256i*)q->Y; H1 = H0 + slen; E = H1 + slen; Hmax = E + slen; M = Hmax + slen;
+	memset(E,    0, slen * sizeof(__m256i));
+	memset(H0,   0, slen * sizeof(__m256i));
+	memset(Hmax, 0, slen * sizeof(__m256i));
+	for (i = 0; i < tlen; ++i) {
+		int j, k, imax;
+		__m256i e, h, t, f, max, *S = M + slen * (target[i] + 1);
+		__m128i y;
+		f = max = _mm256_setzero_si256();
+		h = _mm256_load_si256(H0 + slen - 1);
+		h = _mm256_alignr_epi8(h, _mm256_permute2x128_si256(h, h, 0x08), 15); // shift left by one byte
+		for (j = 0; LIKELY(j < slen); ++j) {
+			h = _mm256_adds_epu8(h, _mm256_load_si256(S + j));
+			h = _mm256_subs_epu8(h, shift);
+			e = _mm256_load_si256(E + j);
+			h = _mm256_max_epu8(h, e);
+			h = _mm256_max_epu8(h, f);
+			max = _mm256_max_epu8(max, _mm256_and_si256(h, _mm256_load_si256(M + j)));
+			_mm256_store_si256(H1 + j, h);
+			e = _mm256_subs_epu8(e, gape);
+			t = _mm256_subs_epu8(h, gapoe);
+			e = _mm256_max_epu8(e, t);
+			_mm256_store_si256(E + j, e);
+			f = _mm256_subs_epu8(f, gape);
+			f = _mm256_max_epu8(f, t);
+			h = _mm256_load_si256(H0 + j);
+		}
+		for (k = 0; LIKELY(k < 32); ++k) {
+			f = _mm256_alignr_epi8(f, _mm256_permute2x128_si256(f, f, 0x08), 15);
+			for (j = 0; LIKELY(j < slen); ++j) {
+				h = _mm256_load_si256(H1 + j);
+				h = _mm256_max_epu8(h, f);
+				_mm256_store_si256(H1 + j, h);
+				h = _mm256_subs_epu8(h, gapoe);
+				f = _mm256_subs_epu8(f, gape);
+				t = _mm256_subs_epu8(f, h);
+				if (UNLIKELY(_mm256_testz_si256(t, t))) goto end_loop_avx2;
+			}
+		}
+end_loop_avx2:
+		y = _mm_max_epu8(_mm256_castsi256_si128(max), _mm256_extracti128_si256(max, 1));
+		y = _mm_xor_si128(y, _mm_set1_epi8(-1)); // 255 - y, so that the maximum is the minimum
+		y = _mm_min_epu8(y, _mm_srli_epi16(y, 8));
+		imax = 255 - (_mm_cvtsi128_si32(_mm_minpos_epu16(y)) & 0xffff);
+		if (imax >= minsc) {
+			if (n_b == 0 || (int32_t)b[n_b-1] + 1 != i) {
+				if (n_b == m_b) Kgrow(q->km, uint64_t, b, n_b, m_b);
+				b[n_b++] = (uint64_t)imax<<32 | i;
+			} else if ((int)(b[n_b-1]>>32) < imax) b[n_b-1] = (uint64_t)imax<<32 | i;
+		}
+		if (imax > gmax) {
+			gmax = imax; te = i;
+			for (j = 0; LIKELY(j < slen); ++j) // keep H1 without the extra padded cells
+				_mm256_store_si256(Hmax + j, _mm256_and_si256(_mm256_load_si256(H1 + j), _mm256_load_si256(M + j)));
+			if (gmax + q->shift >= 255 || gmax >= endsc) break;
+		}
+		S = H1; H1 = H0; H0 = S;
+	}
+	r.score = gmax + q->shift < 255? gmax : 255;
+	r.te = te;
+	if (r.score != 255) {
+		int max = -1, tmp, low, high, qlen = slen * 32;
+		uint8_t *t = (uint8_t*)Hmax;
+		for (i = 0; i < qlen; ++i, ++t)
+			if ((int)*t > max) max = *t, r.qe = i / 32 + i % 32 * slen;
+			else if ((int)*t == max && (tmp = i / 32 + i % 32 * slen) < r.qe) r.qe = tmp;
+		if (b) {
+			i = (r.score + q->max - 1) / q->max;
+			low = te - i; high = te + i;
+			for (i = 0; i < n_b; ++i) {
+				int e = (int32_t)b[i];
+				if ((e < low || e > high) && (int)(b[i]>>32) > r.score2)
+					r.score2 = b[i]>>32, r.te2 = e;
+			}
+		}
+	}
+	kfree(q->km, b);
+	return r;
+}
+#endif
+
 ksw_llrst_t ksw_ll_u8_core(void *q_, int tlen, const uint8_t *target, int _gapo, int _gape, int xtra)
 {
 	kswq_t *q = (kswq_t*)q_;
@@ -126,6 +244,19 @@ ksw_llrst_t ksw_ll_u8_core(void *q_, int tlen, const uint8_t *target, int _gapo,
 	__m128i gapoe, gape, shift, *H0, *H1, *E, *Hmax;
 	ksw_llrst_t r = { 0, -1, -1, -1, -1 };
 
+#ifdef KSW_LL_AVX2
+	if (q->Y) {
+		int k, s = (q->slen + 1) >> 1;
+		int8_t *t = (int8_t*)q->qp, *u = (int8_t*)(q->Y + 10 * s);
+		if ((uint8_t)(_gapo + _gape) > (uint8_t)_gape)
+			return ksw_ll_u8_avx2(q, tlen, target, _gapo, _gape, xtra);
+		for (; t < (int8_t*)q->H0; u += s * 32) // otherwise make the 16-lane profile from the 32-lane one
+			for (i = 0; i < q->slen; ++i)
+				for (k = i; k < q->slen * 16; k += q->slen)
+					*t++ = u[k % s * 32 + k / s];
+		q->Y = 0; // q is 16-lane from now on
+	}
+#endif
 	// initialization
 	minsc = (xtra&KSW_LL_SUBO)? xtra&0xffff : 0x10000;
 	endsc = (xtra&KSW_LL_STOP)? xtra&0xffff : 0x10000;

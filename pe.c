@@ -223,13 +223,14 @@ static int32_t mb_ungap(void *km, int32_t qlen, const uint8_t *qseq, int32_t tle
 	if (qlen >= UINT16_MAX) return 0;
 	a = Kcalloc(km, int32_t, tlen);
 	if (*qh == 0) {
-		h = *qh = Kcalloc(km, uint16_t, cap);
+		h = *qh = Kcalloc(km, uint16_t, cap + qlen); // h[cap+i]: the previous end of the k-mer ending at i
 		for (i = l = 0, x = 0, *n_kmer = 0; i < qlen; ++i) {
 			if (qseq[i] < 4) {
 				uint8_t c = mt == L2B_METH_C2T? c2t[qseq[i]] : mt == L2B_METH_G2A? g2a[qseq[i]] : qseq[i];
 				x = (x << 2 | c) & mask;
 				if (++l >= kmer) {
 					if (h[x] == 0) ++*n_kmer; // n_kmer is the number of distinct k-mers on the query sequence
+					h[cap + i] = h[x];
 					h[x] = i;
 				}
 			} else x = 0, l = 0;
@@ -255,22 +256,24 @@ static int32_t mb_ungap(void *km, int32_t qlen, const uint8_t *qseq, int32_t tle
 	return max;
 }
 
+static void mb_matesw_sc(const mb_opt_t *opt, l2b_meth_t mt, int8_t mat[25], int32_t *gapo, int32_t *gape)
+{ // mate rescue scoring for ksw_ll, with the match score scaled to 1
+	ksw_gen_nt4_mat(mat, 1, (opt->b + opt->a - 1) / opt->a, (opt->b_ts + opt->a - 1) / opt->a, (opt->b_ambi + opt->a - 1) / opt->a, (int)mt);
+	*gapo = (opt->q + opt->a - 1) / opt->a, *gape = (opt->e + opt->a - 1) / opt->a;
+}
+
 static void mb_matesw_align(void *km, const mb_opt_t *opt, int32_t qlen, uint8_t *qseq, int32_t tlen, uint8_t *tseq, mb_hit_t *h, int32_t min_sc, l2b_meth_t mt, ksw_extz_t *ez)
 {
 	int8_t mat[25];
 	int32_t max_sc = qlen < tlen? qlen : tlen;
 	int32_t b_mm = (opt->b + opt->a - 1) / opt->a;
-	int32_t b_ts = (opt->b_ts + opt->a - 1) / opt->a;
-	int32_t b_ambi = (opt->b_ambi + opt->a - 1) / opt->a;
-	int32_t gapo = (opt->q + opt->a - 1) / opt->a;
-	int32_t gape = (opt->e + opt->a - 1) / opt->a;
-	int32_t sz, xtra;
+	int32_t sz, xtra, gapo, gape;
 	void *qp;
 	ksw_llrst_t rst;
 
 	memset(h, 0, sizeof(*h));
 	if (max_sc >= 32767) return;
-	ksw_gen_nt4_mat(mat, 1, b_mm, b_ts, b_ambi, (int)mt);
+	mb_matesw_sc(opt, mt, mat, &gapo, &gape);
 	sz = max_sc < 255 - b_mm? 1 : 2;
 	qp = ksw_ll_qinit(km, sz, qlen, qseq, 5, mat);
 	xtra = KSW_LL_SUBO | opt->min_len;
@@ -287,7 +290,7 @@ static void mb_matesw_align(void *km, const mb_opt_t *opt, int32_t qlen, uint8_t
 		fputc('\n', stderr);
 	}
 	kfree(km, qp);
-	if (rst.score >= opt->min_dp_max && rst.score >= min_sc) { // min_sc is already divided by opt->a
+	if (rst.score >= min_sc) { // min_sc is already divided by opt->a and at least opt->min_dp_max
 		int32_t te = rst.te + 1, qe = rst.qe + 1, ksw_flag = KSW_EZ_EXTZ_ONLY|KSW_EZ_RIGHT|KSW_EZ_REV_CIGAR;
 		mb_seq_rev(qe, qseq);
 		mb_seq_rev(te, tseq);
@@ -320,6 +323,49 @@ static void mb_matesw_align(void *km, const mb_opt_t *opt, int32_t qlen, uint8_t
 	}
 }
 
+/* Fewest k-mer hits in an alignment scoring T or more under mb_matesw_sc(), or <= 0 for no bound. A full match has qlen-k+1 hits.
+ * Per point of the d = qlen-T drop, a clip removes <= 1 hit, a mismatch k/(1+pen), a deletion <= (k-1)/(gapo+gape) and an insertion
+ * <= max(k/(gapo+gape+1), 1/(1+gape)), the latter <= 1 as for a clip. Gaps total <= (d-gapo)/gape bp, the diagonal *span. */
+static int32_t mb_rescue_min_hit(const mb_opt_t *opt, int32_t qlen, const uint8_t *qseq, int32_t T, int32_t k, int32_t *span)
+{
+	int8_t mat[25];
+	int32_t i, pen, w, gapo, gape, d = qlen - T;
+	for (i = 0; i < qlen; ++i)
+		if (qseq[i] > 3) return 0;
+	mb_matesw_sc(opt, L2B_METH_NONE, mat, &gapo, &gape);
+	if (d < 0 || qlen >= UINT16_MAX || gapo < 0 || gape < 1 || gapo + gape > 255) return 0; // ksw_ll_u8_core() truncates gapo+gape to 8 bits
+	pen = -mat[1] < -mat[2]? -mat[1] : -mat[2]; // A:C and A:G
+	if (pen < 0) return 0;
+	w = d;
+	if (d * k / (1 + pen) > w) w = d * k / (1 + pen);
+	if (d * (k - 1) / (gapo + gape) > w) w = d * (k - 1) / (gapo + gape);
+	if (d * k / (gapo + gape + 1) > w) w = d * k / (gapo + gape + 1);
+	*span = d > gapo? (d - gapo) / gape : 0;
+	return qlen - (k - 1) - w;
+}
+
+static int32_t mb_rescue_hit_ok(void *km, int32_t qlen, const uint16_t *h, int32_t tlen, const uint8_t *tseq, int32_t k, int32_t min_hit, int32_t span)
+{ // whether span+1 adjacent diagonals may hold min_hit k-mer hits; 1 if unsure: an ambiguous base or a low-complexity query
+	int32_t i, l, p, s, n = 0, cap = 1 << k*2, mask = cap - 1, ret = 1;
+	uint16_t x, *dc = Kcalloc(km, uint16_t, tlen + qlen); // hits of all query occurrences, by diagonal
+	for (i = l = 0, x = 0; i < tlen; ++i) {
+		if (tseq[i] > 3) goto end_hit_ok;
+		x = (x << 2 | tseq[i]) & mask;
+		if (++l >= k)
+			for (p = h[x]; p > 0 && n <= tlen; p = h[cap + p], ++n)
+				++dc[i - p + qlen];
+		if (n > tlen) goto end_hit_ok; // too many hits; counting them may cost more than ksw_ll
+	}
+	for (i = s = 0; i < tlen + qlen && s < min_hit; ++i) {
+		s += dc[i];
+		if (i > span) s -= dc[i - span - 1];
+	}
+	ret = s >= min_hit;
+end_hit_ok:
+	kfree(km, dc);
+	return ret;
+}
+
 typedef struct {
 	int32_t n, m;
 	mb_hit_t *a;
@@ -328,12 +374,15 @@ typedef struct {
 static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t *l2b, const mb_pestat_t pes[4], const mb_hit_t *h0, int32_t r0,
 	int32_t len, uint8_t *seq[2], l2b_meth_t mt0, mb_hit_v *h1, int32_t min_sc, ksw_extz_t *ez, uint16_t *qh[2], int32_t n_kmer[2])
 {
-	int32_t dir, skip[4];
+	int32_t dir, skip[4], min_hit = 0, span = 0;
 	int64_t pos5;
 	const mb_hit_t *ret = 0;
 	// find permitted orientation
 	for (dir = 0; dir < 4; ++dir) skip[dir] = !!pes[dir].failed;
 	if (skip[0] + skip[1] + skip[2] + skip[3] == 4) return 0; // no need to perform SW
+	if (opt->min_dp_max > min_sc) min_sc = opt->min_dp_max; // the score threshold in mb_matesw_align()
+	if (mt0 == L2B_METH_NONE && !(kom_dbg_flag & MB_DBG_ALN_PE)) // skip windows that can't reach the score; not with --dbg-aln-pe, which prints every alignment
+		min_hit = mb_rescue_min_hit(opt, len, seq[0], min_sc, MB_RESCUE_K, &span);
 	// perform SW
 	pos5 = h0->rev? h0->te : h0->ts;
 	for (dir = 0; dir < 4; ++dir) {
@@ -364,7 +413,7 @@ static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t
 				if (ts2 < ts) ts2 = ts;
 				if (te2 > te) te2 = te;
 			}
-			if (max_ug >= 10 || max_ug >= n_kmer[is_rev] * 0.33)
+			if ((max_ug >= 10 || max_ug >= n_kmer[is_rev] * 0.33) && (min_hit <= 0 || mb_rescue_hit_ok(km, len, qh[is_rev], te - ts, ref, MB_RESCUE_K, min_hit, span)))
 				mb_matesw_align(km, opt, len, seq[is_rev], te2 - ts2, &ref[ts2 - ts], &ht, min_sc, mt, ez);
 			if (ht.p) { // a good hit found
 				ht.tid = h0->tid;

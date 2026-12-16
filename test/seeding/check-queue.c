@@ -17,7 +17,7 @@ int main(int argc, char *argv[])
 	for (j = 0; j < n_opt; ++j) {
 		mb_sai_v *v = calloc(r.n, sizeof(mb_sai_v)), u = { 0, 0, 0 };
 		void *km = km_init();
-		mb_seed_intv_batch(km, idx.bwt, r.n, r.len, r.seq, opt[j][0], opt[j][1], opt[j][2], v);
+		mb_seed_intv_batch(km, &idx, r.n, r.len, r.seq, opt[j][0], opt[j][1], opt[j][2], v);
 		for (i = 0; i < r.n; ++i) {
 			size_t k;
 			mb_seed_intv(0, idx.bwt, r.len[i], r.seq[i], opt[j][0], opt[j][1], opt[j][2], &u);

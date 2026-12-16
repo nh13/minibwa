@@ -91,7 +91,7 @@ QSufSort.o: QSufSort.h
 align.o: mbpriv.h minibwa.h l2bit.h bwt.h kommon.h bseq.h kalloc.h ksw2.h
 bseq.o: bseq.h fr_fastq.h kommon.h
 fr_fastq.o: fr_fastq.h
-bwt.o: kommon.h kalloc.h bwt.h
+bwt.o: kommon.h kalloc.h bwt.h l2bit.h
 bwtgen.o: QSufSort.h
 cs.o: mbpriv.h minibwa.h l2bit.h bwt.h kommon.h bseq.h kalloc.h
 fastmap.o: mbpriv.h minibwa.h l2bit.h bwt.h kommon.h bseq.h ketopt.h kseq.h

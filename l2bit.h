@@ -49,9 +49,14 @@ int l2b_save(const char *fn, const l2b_t *l2b);
 int l2b_save_pac(const char *fn, const l2b_t *l2b, int both_strand);
 int l2b_save_pac_meth(const char *fn, const l2b_t *l2b, int both_strand);
 
+static inline int l2b_pac_get0(const uint64_t *pac, uint64_t i)
+{
+	return pac[i>>5] >> ((i&31)<<1) & 3;
+}
+
 static inline int l2b_get0(const l2b_t *l2b, uint64_t i)
 {
-	return l2b->pac[i>>5] >> ((i&31)<<1) & 3;
+	return l2b_pac_get0(l2b->pac, i);
 }
 
 static inline void l2b_seq_prefetch(const l2b_t *l2b, int64_t tid, int64_t st)

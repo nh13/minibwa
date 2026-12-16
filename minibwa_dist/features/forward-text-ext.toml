@@ -1,0 +1,6 @@
+# Split out of lh3/minibwa#79. Fork PR #72. Builds on smem-queue and sa-cross-read.
+# The branch for text ends can go when upstream takes the lh3/minibwa#77 fix (lh3/minibwa#86).
+output = "identical"
+summary = "extend single-occurrence SMEMs along the reference text instead of the BWT; with popcount-rank, smem-queue and sa-cross-read, -15.6% wall on WGS, -9.8% HiFi and -10.7% ONT on arm64"
+tests = ["test/seeding/test-text.sh"]
+upstream = { status = "unsubmitted" }

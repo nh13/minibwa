@@ -37,8 +37,8 @@ int main(int argc, char *argv[])
 		mb_sai_v *v = kcalloc(km, r.n, sizeof(mb_sai_v)), *w = kcalloc(km, r.n, sizeof(mb_sai_v));
 		int64_t n_sa, n_exp = 0;
 		uint64_t *sa, *p;
-		mb_seed_intv_batch(km, idx.bwt, r.n, r.len, r.seq, 19, 10, 1, v);
-		mb_seed_intv_batch(km, idx.bwt, r.n, r.len, r.seq, 19, 10, 1, w);
+		mb_seed_intv_batch(km, &idx, r.n, r.len, r.seq, 19, 10, 1, v);
+		mb_seed_intv_batch(km, &idx, r.n, r.len, r.seq, 19, 10, 1, w);
 		sa = p = mb_seed_sa(km, idx.bwt, r.n, v, max_occ[j], &n_sa);
 		if (n_sa > 4096) ++n_split; // the rows took more than one mb_bwt_sa_batch() call
 		for (i = 0; i < r.n; ++i) {

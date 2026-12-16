@@ -54,7 +54,7 @@ void mb_bwtgen(const char *fn_pac, const char *fn_bwt, int block_size);
 
 // defined in seed.c
 void mb_seed_intv(void *km, const mb_bwt_t *bwt, int32_t len, const uint8_t *seq, int32_t min_len, int32_t max_sub_occ, int32_t min_sub_occ, mb_sai_v *v);
-void mb_seed_intv_batch(void *km, const mb_bwt_t *bwt, int32_t n_seq, const int32_t *len, uint8_t *const* seq, int32_t min_len, int32_t max_sub_occ, int32_t min_sub_occ, mb_sai_v *v);
+void mb_seed_intv_batch(void *km, const mb_idx_t *idx, int32_t n_seq, const int32_t *len, uint8_t *const* seq, int32_t min_len, int32_t max_sub_occ, int32_t min_sub_occ, mb_sai_v *v);
 // One sub-batch: mb_seed_intv_batch() finds v[], mb_seed_sa() sorts it and returns the SA of all reads in one array (NULL
 // with --dbg-seed), then mb_anchor() or mb_map_sai() takes v[0], v[1], ... in this order with the same max_occ, each
 // moving *sa past the read's part. They cannot detect another order or max_occ.

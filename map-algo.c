@@ -638,6 +638,7 @@ mb_hit_t *mb_map_sai(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, con
 
 	// chain ordering
 	hit = mb_gen_hit(b->km, hash, qlen, idx->l2b, n_hit, w, a);
+	if (is_sr && n_hit > 0 && !(opt->flag & MB_F_NO_ALN)) mb_hit_prefetch(opt, idx->l2b, hit, a); // start loading the best hit's reference before mb_align_skeleton()
 	kfree(b->km, w);
 	mb_set_parent(b->km, opt->mask_level, opt->mask_len, n_hit, hit, sub_diff, 0);
 	mb_select_sub(b->km, opt->pri_ratio, opt->min_len * 2, opt->best_n, &n_hit, hit);

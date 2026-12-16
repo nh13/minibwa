@@ -141,6 +141,14 @@ static inline int32_t mb_is_sr_mode(const mb_opt_t *opt, int32_t qlen)
 	return (opt->flag & MB_F_LONG) || ((opt->flag & MB_F_ADAP) && qlen > opt->max_sr_len)? 0 : 1;
 }
 
+static inline void mb_hit_prefetch(const mb_opt_t *opt, const l2b_t *l2b, const mb_hit_t *r, const mb_anchor_t *a)
+{ // short reads only: prefetch roughly the reference mb_align1() extracts, from the max left extension of the chain start to te
+	int64_t x, st, l = a[r->as].qpos + 1 - a[r->as].len; // query start on the strand of the hit
+	l += l * opt->a + opt->end_bonus > opt->q? (l * opt->a + opt->end_bonus - opt->q) / opt->e : 0;
+	for (x = st = r->ts - l; x < r->te + 256 && x < st + 2048; x += 256) // 256 bases per 64-byte line; at most 8 lines
+		l2b_seq_prefetch(l2b, r->tid, x);
+}
+
 #ifdef __cplusplus
 }
 #endif

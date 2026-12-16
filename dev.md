@@ -50,9 +50,9 @@ Similarity to minimap2:
    the original algorithm, the new method is simpler and enables further
    optimization:
 
-   - Minibwa caches the SA intervals of all 10-mers (`mb_bwt_cache`) which
-     reduces random memory access. The old SMEM algorithm is incompatible with
-     this pattern.
+   - Minibwa caches the SA intervals of all 10-mers (12-mers when the BWT has
+     2^30 bases or more; `mb_bwt_cache`) which reduces random memory access.
+     The old SMEM algorithm is incompatible with this pattern.
 
    - Minibwa batches multiple sequences for SMEM finding to hide latency with
      prefetch (`mb_bwt_smem_batch`), speeding up SMEM finding by 2.5 folds.

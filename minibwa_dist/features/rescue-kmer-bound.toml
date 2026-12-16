@@ -1,0 +1,4 @@
+# Split out of lh3/minibwa#79. Fork PR #70. Builds on rescue-kmer-once.
+output = "identical"
+summary = "skip mate-rescue windows whose 7-mer hits rule out a rescue score, before ksw_ll runs"
+upstream = { status = "unsubmitted" }

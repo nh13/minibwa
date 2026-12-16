@@ -807,7 +807,7 @@ static int mb_align1_inv(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int 
 	}
 	r_inv->ts = r1->te + t_off;
 	r_inv->te = r_inv->ts + ez->max_t + 1;
-	mb_update_extra(km, r_inv, &qseq[q_off], &tseq[t_off], mat, opt->q, opt->e, opt->flag, mb_is_sr_mode(opt, qlen));
+	mb_update_extra(km, r_inv, &qseq[q_off], &tseq[t_off], mat, opt->q, opt->e, opt->flag, !mb_is_sr_mode(opt, qlen));
 	ret = 1;
 end_align1_inv:
 	kfree(km, tseq);

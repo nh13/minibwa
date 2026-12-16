@@ -178,17 +178,58 @@ static void mb_anchor_dedup(mb_anchor_v *v) // NB: assuming sorted by tpos
  * Get contig positions *
  ************************/
 
-typedef struct { int64_t st, en; } anchor_aux_t;
-typedef struct { int64_t a, i; } sa_aux_t;
+// sort and dedup the intervals of n_seq reads, and get the SA of min(size,max_occ) rows per interval
+static uint64_t *seed_sa(void *km, const mb_bwt_t *bwt, int32_t n_seq, mb_sai_v *v, int32_t max_occ, int64_t *n_sa)
+{
+	const int64_t batch_size = 4096;
+	int64_t i, i0, j, n = 0, m = 0;
+	int32_t k;
+	uint64_t *a = 0;
+	for (k = 0; k < n_seq; ++k) {
+		mb_sai_v *u = &v[k];
+		mb_seed_sort_dedup(u);
+		for (i = 1, i0 = 0; i <= u->n; ++i) {
+			if (i == u->n || u->a[i].x[0] != u->a[i0].x[0] || u->a[i].size != u->a[i0].size) {
+				const mb_sai_t *q = &u->a[i0];
+				Kgrow(km, uint64_t, a, n + (q->size < max_occ? q->size : max_occ) - 1, m);
+				if (q->size <= max_occ) { // get SA for all of them
+					for (j = 0; j < q->size; ++j)
+						a[n++] = q->x[0] + j;
+				} else { // sample exactly max_occ, as mb_anchor() expects
+					int32_t l = 0;
+					for (j = 0; j < q->size && l < max_occ; ++l) {
+						int32_t step = (q->size - j) / (max_occ - l);
+						if (step < 1) step = 1;
+						a[n++] = q->x[0] + j;
+						j += step;
+					}
+				}
+				i0 = i;
+			}
+		}
+	}
+	for (i = 0; i < n; i += batch_size)
+		mb_bwt_sa_batch(km, bwt, n - i < batch_size? n - i : batch_size, &a[i]);
+	*n_sa = n;
+	return a;
+}
 
-static void process_batch(void *km, const mb_idx_t *idx, const anchor_aux_t *aux, int32_t m, const sa_aux_t *b, uint64_t *a, int32_t qlen, l2b_meth_t mt, const mb_sai_v *u, mb_anchor_v *v)
+/* Get the SA used by mb_anchor() for all reads in a sub-batch, so that
+ * mb_bwt_sa_batch() has many rows to prefetch. Return NULL with --dbg-seed,
+ * which prints unsorted intervals; mb_anchor() then works per read. */
+uint64_t *mb_seed_sa(void *km, const mb_bwt_t *bwt, int32_t n_seq, mb_sai_v *v, int32_t max_occ, int64_t *n_sa)
+{
+	*n_sa = 0;
+	if (kom_dbg_flag & MB_DBG_SEED) return 0;
+	return seed_sa(km, bwt, n_seq, v, max_occ, n_sa);
+}
+
+// add the anchors of intervals u->a[st..en), which share the m SA values in a[]
+static void add_anchors(void *km, const mb_idx_t *idx, int64_t st, int64_t en, int64_t m, const uint64_t *a, int32_t qlen, l2b_meth_t mt, const mb_sai_v *u, mb_anchor_v *v)
 {
 	int64_t j, k;
-	for (k = 0; k < m; ++k) a[k] = b[k].a;
-	mb_bwt_sa_batch(km, idx->bwt, m, a);
 	for (k = 0; k < m; ++k) {
-		const anchor_aux_t *p = &aux[b[k].i];
-		for (j = p->st; j < p->en; ++j) {
+		for (j = st; j < en; ++j) {
 			int32_t qs = u->a[j].info>>32, qe = (int32_t)u->a[j].info;
 			int32_t rev, len = qe - qs;
 			int64_t tid, cst;
@@ -270,63 +311,32 @@ static void mb_anchor_split_meth(void *km, const l2b_t *l2b, int32_t min_len, in
 	kfree(km, a);
 }
 
-/* Converting seed intervals to anchors. This function batches small SA
- * intervals and calls mb_bwt_sa_batch() in process_batch(). With prefetch, the
- * strategy noticeably improves the performance. */
-double mb_anchor(void *km, const mb_idx_t *idx, mb_sai_v *u, int32_t min_len, int32_t qlen, const uint8_t *qseq, l2b_meth_t mt, int32_t max_occ, mb_anchor_v *v)
+/* Converting seed intervals to anchors. If sa is NULL, this function sorts and
+ * dedups u in place and gets its SA. Otherwise, u and *sa must come from one
+ * mb_seed_sa() call with the same max_occ, and *sa is moved past u's SA. */
+double mb_anchor(void *km, const mb_idx_t *idx, mb_sai_v *u, uint64_t **sa, int32_t min_len, int32_t qlen, const uint8_t *qseq, l2b_meth_t mt, int32_t max_occ, mb_anchor_v *v)
 {
-	const int batch_size = 20;
-	int32_t n_aux, m, m_a;
-	int64_t i, i0, j, k;
-	uint64_t *a;
+	int64_t i, i0, k, n_a = 0;
+	uint64_t *a = 0, *p = 0;
 	double seed_ratio = 1.0;
-	sa_aux_t *b;
-	anchor_aux_t *aux;
 
 	v->n = 0;
-	if (u->n == 0) return seed_ratio; // no anchors
-	mb_seed_sort_dedup(u);
+	if (u->n == 0 || max_occ == 0) return seed_ratio; // no anchors; a negative max_occ takes every row, here and in seed_sa()
+	if (sa == 0) a = p = seed_sa(km, idx->bwt, 1, u, max_occ, &n_a), sa = &p;
 
 	for (i = 0, k = 0; i < u->n; ++i) // pre-calculate the size of v->a
 		k += u->a[i].size < max_occ? u->a[i].size : max_occ;
 	Kgrow(km, mb_anchor_t, v->a, k - 1, v->m); // preallocate
 
-	for (i = 1, i0 = 0, n_aux = 0; i <= u->n; ++i) // pre-compute n_aux
-		if (i == u->n || u->a[i].x[0] != u->a[i0].x[0] || u->a[i].size != u->a[i0].size)
-			++n_aux, i0 = i;
-	aux = Kmalloc(km, anchor_aux_t, n_aux);
-	for (i = 1, i0 = 0, n_aux = 0; i <= u->n; ++i) // populate aux[]
-		if (i == u->n || u->a[i].x[0] != u->a[i0].x[0] || u->a[i].size != u->a[i0].size)
-			aux[n_aux].st = i0, aux[n_aux++].en = i, i0 = i;
-
-	m_a = max_occ > batch_size? max_occ : batch_size; // max size of a[] and b[]
-	a = Kmalloc(km, uint64_t, m_a);
-	b = Kmalloc(km, sa_aux_t, m_a);
-	for (i = 0, m = 0; i < n_aux; ++i) {
-		const anchor_aux_t *p = &aux[i];
-		const mb_sai_t *q = &u->a[p->st];
-		if (q->size + m > batch_size) {
-			process_batch(km, idx, aux, m, b, a, qlen, mt, u, v);
-			m = 0;
+	for (i = 1, i0 = 0; i <= u->n; ++i) {
+		if (i == u->n || u->a[i].x[0] != u->a[i0].x[0] || u->a[i].size != u->a[i0].size) {
+			k = u->a[i0].size < max_occ? u->a[i0].size : max_occ; // number of SA from mb_seed_sa()
+			add_anchors(km, idx, i0, i, k, *sa, qlen, mt, u, v);
+			*sa += k, i0 = i;
 		}
-		if (q->size <= max_occ) { // get SA for all of them
-			for (j = 0; j < q->size; ++j)
-				b[m].a = q->x[0] + j, b[m++].i = i;
-		} else { // sample up to max_occ
-			int32_t n = 0;
-			for (j = 0; j < q->size && n < max_occ; ++n) {
-				int32_t step = (q->size - j) / (max_occ - n);
-				if (step < 1) step = 1;
-				b[m].a = q->x[0] + j, b[m++].i = i;
-				j += step;
-			}
-		}
-		assert(m <= m_a); // shouldn't happen!
 	}
-	process_batch(km, idx, aux, m, b, a, qlen, mt, u, v);
-	kfree(km, b);
+	assert(a == 0 || p == a + n_a);
 	kfree(km, a);
-	kfree(km, aux);
 
 	if (mt != L2B_METH_NONE && v->n > 0) {
 		int64_t t0, t1;

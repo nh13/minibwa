@@ -350,6 +350,39 @@ static inline void se_one_step_back(const mb_bwt_t *bwt, mb_smem_entry_t *s)
 	}
 }
 
+static inline uint64_t bwt_invPsi(const mb_bwt_t *bwt, uint64_t k);
+
+static inline void bwt_prefetch_sa(const mb_bwt_t *bwt, uint64_t k)
+{
+	if ((k & ((1ULL<<bwt->sa_bit) - 1)) == 0) __builtin_prefetch(&bwt->sa[k >> bwt->sa_bit]);
+	else mb_bwt_block_prefetch(bwt, k);
+}
+
+// go to the forward pass (stage 4); with pac, first walk a size-1 interval of the first pass to its text position (stages 7-8)
+static inline void se_forward(const mb_bwt_t *bwt, const uint64_t *pac, mb_smem_entry_t *s)
+{
+	if (pac && s->p.size == 1 && s->min_occ == 1) {
+		s->p.info = s->p.x[0], s->kmer = 0; // SA row and number of steps
+		bwt_prefetch_sa(bwt, s->p.info);
+		s->stage = 7;
+	} else {
+		mb_bwt_block_prefetch(bwt, s->p.x[1]);
+		mb_bwt_block_prefetch(bwt, s->p.x[1] + s->p.size);
+		s->stage = 4;
+	}
+}
+
+// compare q[i..en) with the text from t; the text is pac followed by its reverse complement
+static inline int32_t se_text_match(const uint64_t *pac, uint64_t len, const uint8_t *q, int32_t i, int32_t en, uint64_t t)
+{
+	for (; i < en && t < len; ++i, ++t) {
+		uint64_t u = t < len>>1? t : len - 1 - t;
+		int c = pac[u>>5] >> (u&31)*2 & 3;
+		if (q[i] != (t < len>>1? c : 3 - c)) break;
+	}
+	return i;
+}
+
 static void se_start(void *km, tiny_queue_t *tq, mb_smem_entry_t *a, int32_t i)
 {
 	mb_smem_entry_t *s = &a[i];
@@ -362,8 +395,8 @@ static void se_start(void *km, tiny_queue_t *tq, mb_smem_entry_t *a, int32_t i)
 	}
 }
 
-// with feed, slots start empty and feed() refills a slot when its entry finishes; see mb_smem_feed_f
-void mb_bwt_smem_feed(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t *a, mb_smem_feed_f feed, void *data)
+// with feed, slots start empty and feed() refills a slot when its entry finishes; see mb_smem_feed_f. pac: NULL or the forward strand of the text
+void mb_bwt_smem_feed(void *km, const mb_bwt_t *bwt, const uint64_t *pac, int32_t n, mb_smem_entry_t *a, mb_smem_feed_f feed, void *data)
 {
 	int32_t i, n_idle = 0, *idle = 0;
 	tiny_queue_t tq;
@@ -414,10 +447,8 @@ void mb_bwt_smem_feed(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t 
 			s->stage++;
 		} else if (s->stage == 3) { // first backward pass; require ->{i,p}
 			if (s->i < s->x) { // move to the next stage
-				mb_bwt_block_prefetch(bwt, s->p.x[1]); // prefetch for the forward pass
-				mb_bwt_block_prefetch(bwt, s->p.x[1] + s->p.size);
 				s->i = s->x + s->min_len;
-				s->stage = 4;
+				se_forward(bwt, pac, s);
 			} else se_one_step_back(bwt, s);
 		} else if (s->stage == 4) { // forward pass; require ->{i,p}
 			if (s->i == s->en) {
@@ -427,10 +458,10 @@ void mb_bwt_smem_feed(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t 
 				goto end_entry; // trigger termination as tq_push() at the end of the loop is skipped
 			} else {
 				int32_t i, c = 3 - (int32_t)s->q[s->i];
-				if (c >= 0 && se_extend1(bwt, &s->p, c, 0, s->min_occ)) { // stay in stage 4
+				uint64_t size = s->p.size;
+				if (c >= 0 && !(s->p.x[1] & MB_SA_KNOWN) && se_extend1(bwt, &s->p, c, 0, s->min_occ)) { // stay in stage 4
 					s->i++;
-					mb_bwt_block_prefetch(bwt, s->p.x[1]);
-					mb_bwt_block_prefetch(bwt, s->p.x[1] + s->p.size);
+					se_forward(bwt, size > 1? pac : 0, s); // walk to the text only when the size drops to 1
 				} else {
 					s->p.info = (uint64_t)s->x << 32 | s->i;
 					Kgrow(km, mb_sai_t, s->v->a, s->v->n, s->v->m);
@@ -454,6 +485,26 @@ void mb_bwt_smem_feed(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t 
 				s->x = s->i + 1;
 				s->stage = 1;
 			} else se_one_step_back(bwt, s);
+		} else if (s->stage == 7) { // walk to a sampled SA row
+			if (s->p.info & ((1ULL<<bwt->sa_bit) - 1)) {
+				s->p.info = bwt_invPsi(bwt, s->p.info), ++s->kmer;
+				bwt_prefetch_sa(bwt, s->p.info);
+			} else {
+				uint64_t t = s->kmer + bwt->sa[s->p.info >> bwt->sa_bit];
+				__builtin_prefetch(&pac[(t < bwt->seq_len>>1? t : bwt->seq_len - 1 - t) >> 5]);
+				s->p.info = t;
+				s->stage = 8;
+			}
+		} else if (s->stage == 8) { // forward pass on the text from position s->p.info of q[s->x]
+			uint64_t t = s->p.info;
+			int32_t i = se_text_match(pac, bwt->seq_len, s->q, s->x, s->en, t);
+			if (i >= s->i) { // else x[0] is a false hit from mb_bwt_rank2a() at the primary (lh3#77); stay on the BWT
+				s->i = i;
+				if (i < s->en && s->q[i] < 4 && t + i - s->x == bwt->seq_len)
+					s->p.x[1] = bwt->primary; // the text ends: back to the BWT, reproducing the lh3#77 false hit so the output is unchanged; drop with lh3/minibwa#86
+				else s->p.x[1] = t | MB_SA_KNOWN;
+			}
+			s->stage = 4;
 		}
 		tq_push(&tq, idx);
 		continue;
@@ -471,7 +522,7 @@ end_entry: // refill the finished slot, then idle slots, while there are jobs
 
 void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t *a)
 {
-	mb_bwt_smem_feed(km, bwt, n, a, 0, 0);
+	mb_bwt_smem_feed(km, bwt, 0, n, a, 0, 0);
 }
 
 /***************************
@@ -523,16 +574,17 @@ uint64_t mb_bwt_sa(const mb_bwt_t *bwt, uint64_t k)
 void mb_bwt_sa_batch(void *km, const mb_bwt_t *bwt, int64_t n, uint64_t *x)
 {
 	uint64_t mask = (1ULL<<bwt->sa_bit) - 1;
-	int64_t i, step = 0, r = n;
+	int64_t i, step = 0, r;
 	kom128_t *z;
 	if (n <= 0) return;
 	z = Kmalloc(km, kom128_t, n);
-	for (i = 0; i < n; ++i) {
-		z[i].x = x[i], z[i].y = i;
-		if ((z[i].x & mask) == 0)
-			__builtin_prefetch(&bwt->sa[z[i].x >> bwt->sa_bit]);
-		else
-			mb_bwt_block_prefetch(bwt, z[i].x);
+	for (i = 0, r = 0; i < n; ++i) {
+		if (x[i] & MB_SA_KNOWN) { // already a text position
+			x[i] &= ~MB_SA_KNOWN;
+			continue;
+		}
+		z[r].x = x[i], z[r++].y = i;
+		bwt_prefetch_sa(bwt, x[i]);
 	}
 	for (step = 0; r > 0; ++step) {
 		int64_t r0 = r;

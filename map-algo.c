@@ -732,7 +732,7 @@ mb_hit_t **mb_map_batch(const mb_opt_t *opt, const mb_idx_t *idx, int32_t n_seq,
 
 			// batch SMEM for sub-batch
 			memset(sai, 0, sb_n * sizeof(mb_sai_v));
-			mb_seed_intv_batch(km, idx->bwt, sb_n, &qlen[sb_st], seq4, opt->min_len, opt->max_sub_occ, sai);
+			mb_seed_intv_batch(km, idx, sb_n, &qlen[sb_st], seq4, opt->min_len, opt->max_sub_occ, sai);
 			sa = sa_p = mb_seed_sa(km, idx->bwt, sb_n, sai, opt->max_occ, &n_sa);
 			for (k = 0; k < sb_n; ++k) kfree(km, seq4[k]);
 

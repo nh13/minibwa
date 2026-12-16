@@ -5,6 +5,7 @@
 #include <stddef.h>
 
 #define MB_MAGIC "MBW\2"
+#define MB_SA_KNOWN (1ULL<<63) // x[1]^MB_SA_KNOWN is the text position of row x[0] of a size-1 SMEM; mb_bwt_sa_batch() strips it and skips the walk
 
 typedef struct {
 	uint64_t x[2];
@@ -39,8 +40,8 @@ typedef struct {
 	// internal state
 	int32_t stage;
 	int32_t x, i;
-	uint32_t kmer; // for k-mer cache
-	mb_sai_t p;
+	uint32_t kmer; // for k-mer cache, or the number of SA-walk steps in stage 7
+	mb_sai_t p; // x[1]: a text position | MB_SA_KNOWN if that bit is set, otherwise a BWT row; info: an SA row, then a text position, in stages 7-8
 } mb_smem_entry_t;
 
 // fill slot s with the next job and return 1, or return 0 if there is none. fin=1 if s holds a job that
@@ -71,7 +72,7 @@ void mb_bwt_extend(const mb_bwt_t *bwt, const mb_sai_t *ik, mb_sai_t ok[4], int 
 void mb_bwt_count_kmer(const mb_bwt_t *bwt, int32_t depth, mb_sai_t *a);
 int64_t mb_bwt_smem(const mb_bwt_t *f, uint32_t len, const uint8_t *q, int64_t x, int64_t min_len, int64_t min_occ, mb_sai_t *p);
 void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t *a);
-void mb_bwt_smem_feed(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t *a, mb_smem_feed_f feed, void *data);
+void mb_bwt_smem_feed(void *km, const mb_bwt_t *bwt, const uint64_t *pac, int32_t n, mb_smem_entry_t *a, mb_smem_feed_f feed, void *data);
 
 void mb_bwt_gen_sa(mb_bwt_t *bwt, uint32_t sa_bit);
 uint64_t mb_bwt_sa(const mb_bwt_t *bwt, uint64_t k);

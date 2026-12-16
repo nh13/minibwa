@@ -280,7 +280,11 @@ int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, int32_t n, const c
 	if (n < 1) return -1;
 	memset(&pl, 0, sizeof(pipeline_t));
 	pl.fp_out = fn_out == 0 || strcmp(fn_out, "-") == 0? stdout : fopen(fn_out, "wb");
-	if (pl.fp_out == 0) return -1;
+	if (pl.fp_out == 0) {
+		if (kom_verbose >= 1)
+			fprintf(stderr, "ERROR: failed to open output file '%s': %s\n", fn_out, strerror(errno));
+		return -1;
+	}
 	if (hdr) fputs(hdr, pl.fp_out);
 	pl.n_fp = n;
 	pl.fp = mb_open_bseqs(pl.n_fp, fn);
@@ -435,7 +439,7 @@ static void set_ins_size(mb_opt_t *opt, const char *arg)
 int main_map(int argc, char *argv[])
 {
 	const char *opt_str = "x:o:k:c:m:p:A:B:U:b:O:E:t:K:N:PyYR:H:aul:w:W:g:5s:fI:";
-	int32_t c, use_mmap = 0, mmap_preload = 1, is_meth = 0;
+	int32_t c, use_mmap = 0, mmap_preload = 1, is_meth = 0, ret;
 	mb_idx_t *idx;
 	mb_opt_t mo;
 	char *fn_out = 0, *rg_line = 0, *s;
@@ -562,17 +566,16 @@ int main_map(int argc, char *argv[])
 		fprintf(stderr, "[M::%s::%.3f*%.2f] index loaded\n", __func__, kom_realtime(), kom_percent_cpu());
 
 	if (!(mo.flag & MB_F_PAF)) {
-		int ret;
 		ret = mb_fmt_sam_hdr(&hdr, idx->l2b, rg_line, MB_VERSION, argc, argv);
 		if (ret < 0) return 1; // TODO: free idx and out.s
 		if (hdr_ins.l > 0) kom_sprintf_lite(&hdr, "%s", hdr_ins.s);
 	}
 	if (hdr_ins.s) free(hdr_ins.s);
 
-	mb_map_file(&mo, idx, argc - (o.ind + 1), (const char**)&argv[o.ind+1], hdr.s, fn_out);
+	ret = mb_map_file(&mo, idx, argc - (o.ind + 1), (const char**)&argv[o.ind+1], hdr.s, fn_out);
 	free(hdr.s);
 	mb_idx_destroy(idx);
-	return 0;
+	return ret < 0? 1 : 0;
 }
 
 static int usage_mem(FILE *fp, const mb_opt_t *opt)
@@ -679,8 +682,8 @@ int main_mem(int argc, char *argv[])
 	if (ret < 0) return 1; // TODO: free idx and out.s
 	if (hdr_ins.l > 0) kom_sprintf_lite(&hdr, "%s", hdr_ins.s);
 	if (hdr_ins.s) free(hdr_ins.s);
-	mb_map_file(&mo, idx, argc - (o.ind + 1), (const char**)&argv[o.ind+1], hdr.s, fn_out);
+	ret = mb_map_file(&mo, idx, argc - (o.ind + 1), (const char**)&argv[o.ind+1], hdr.s, fn_out);
 	free(hdr.s);
 	mb_idx_destroy(idx);
-	return 0;
+	return ret < 0? 1 : 0;
 }

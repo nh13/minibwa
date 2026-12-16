@@ -280,16 +280,19 @@ int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, int32_t n, const c
 	pipeline_t pl;
 	if (n < 1) return -1;
 	memset(&pl, 0, sizeof(pipeline_t));
+	pl.n_fp = n;
+	pl.fp = mb_open_bseqs(pl.n_fp, fn);
+	if (pl.fp == 0) return -1;
 	pl.fp_out = fn_out == 0 || strcmp(fn_out, "-") == 0? stdout : fopen(fn_out, "wb");
 	if (pl.fp_out == 0) {
 		if (kom_verbose >= 1)
 			fprintf(stderr, "ERROR: failed to open output file '%s': %s\n", fn_out, strerror(errno));
+		for (i = 0; i < n; ++i)
+			mb_bseq_close(pl.fp[i]);
+		free(pl.fp);
 		return -1;
 	}
 	if (hdr) fputs(hdr, pl.fp_out);
-	pl.n_fp = n;
-	pl.fp = mb_open_bseqs(pl.n_fp, fn);
-	if (pl.fp == 0) return -1;
 	pl.opt = opt, pl.idx = idx;
 	pl.mb_size = opt->mb_size;
 	pl_thread = opt->n_thread <= 2? opt->n_thread : 3;

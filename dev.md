@@ -73,7 +73,8 @@ Similarity to minimap2:
 
  * During mate rescue, minibwa uses a small 7-mer hash table to filter out poor
    alignment without full Smith-Waterman (`mb_ungap`). The algorithm is
-   inspired by the Hough transform for line finding.
+   inspired by the Hough transform for line finding. The table is built once
+   per mate and reused across rescue windows.
 
  * Minibwa reduces alignments in highly repetitive regions because short reads
    in these regions cannot be aligned well anyway. On simulated data, the

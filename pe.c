@@ -211,26 +211,31 @@ static void mb_pair_hits(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 	kfree(km, pa);
 }
 
-static int32_t mb_ungap(void *km, int32_t qlen, const uint8_t *qseq, int32_t tlen, const uint8_t *tseq, int32_t kmer, l2b_meth_t mt, int32_t *max_i, int32_t *n_good, int32_t *n_kmer)
-{ // a linear algorithm to find ungapped alignment
+#define MB_RESCUE_K 7 // k-mer size in mate rescue; the cached query tables are only valid for this k
+
+static int32_t mb_ungap(void *km, int32_t qlen, const uint8_t *qseq, int32_t tlen, const uint8_t *tseq, int32_t kmer, l2b_meth_t mt, int32_t *max_i, int32_t *n_good, int32_t *n_kmer, uint16_t **qh)
+{ // a linear algorithm to find ungapped alignment; if *qh==0, build the query k-mer table to *qh and set *n_kmer; otherwise reuse both
 	static uint8_t c2t[4] = { 0, 3, 2, 3 };
 	static uint8_t g2a[4] = { 0, 1, 0, 3 };
 	int32_t i, l, cap = 1 << kmer*2, mask = cap - 1, max, *a;
 	uint16_t *h, x;
-	*max_i = -1, *n_good = *n_kmer = 0;
+	*max_i = -1, *n_good = 0;
 	if (qlen >= UINT16_MAX) return 0;
 	a = Kcalloc(km, int32_t, tlen);
-	h = Kcalloc(km, uint16_t, cap);
-	for (i = l = 0, x = 0; i < qlen; ++i) {
-		if (qseq[i] < 4) {
-			uint8_t c = mt == L2B_METH_C2T? c2t[qseq[i]] : mt == L2B_METH_G2A? g2a[qseq[i]] : qseq[i];
-			x = (x << 2 | c) & mask;
-			if (++l >= kmer) {
-				if (h[x] == 0) ++*n_kmer; // n_kmer is the number of distinct k-mers on the query sequence
-				h[x] = i;
-			}
-		} else x = 0, l = 0;
+	if (*qh == 0) {
+		h = *qh = Kcalloc(km, uint16_t, cap);
+		for (i = l = 0, x = 0, *n_kmer = 0; i < qlen; ++i) {
+			if (qseq[i] < 4) {
+				uint8_t c = mt == L2B_METH_C2T? c2t[qseq[i]] : mt == L2B_METH_G2A? g2a[qseq[i]] : qseq[i];
+				x = (x << 2 | c) & mask;
+				if (++l >= kmer) {
+					if (h[x] == 0) ++*n_kmer; // n_kmer is the number of distinct k-mers on the query sequence
+					h[x] = i;
+				}
+			} else x = 0, l = 0;
+		}
 	}
+	h = *qh;
 	for (i = l = 0, x = 0; i < tlen; ++i) {
 		if (tseq[i] < 4) {
 			uint8_t c = mt == L2B_METH_C2T? c2t[tseq[i]] : mt == L2B_METH_G2A? g2a[tseq[i]] : tseq[i];
@@ -246,7 +251,6 @@ static int32_t mb_ungap(void *km, int32_t qlen, const uint8_t *qseq, int32_t tle
 			max = a[i], *max_i = i;
 	for (i = 0, *n_good = 0; i < tlen; ++i)
 		if (a[i] > max>>1) ++*n_good;
-	kfree(km, h);
 	kfree(km, a);
 	return max;
 }
@@ -322,7 +326,7 @@ typedef struct {
 } mb_hit_v;
 
 static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t *l2b, const mb_pestat_t pes[4], const mb_hit_t *h0, int32_t r0,
-	int32_t len, uint8_t *seq[2], l2b_meth_t mt0, mb_hit_v *h1, int32_t min_sc, ksw_extz_t *ez)
+	int32_t len, uint8_t *seq[2], l2b_meth_t mt0, mb_hit_v *h1, int32_t min_sc, ksw_extz_t *ez, uint16_t *qh[2], int32_t n_kmer[2])
 {
 	int32_t dir, skip[4];
 	int64_t pos5;
@@ -345,7 +349,7 @@ static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t
 		if (te > l2b->ctg[h0->tid].len) te = l2b->ctg[h0->tid].len;
 		if (te - ts > len) {
 			int64_t ts2 = ts, te2 = te;
-			int32_t max_ug, max_i, n_good, n_kmer;
+			int32_t max_ug, max_i, n_good;
 			uint8_t *ref;
 			l2b_meth_t mt = mt0;
 			mb_hit_t ht;
@@ -353,14 +357,14 @@ static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t
 			ref = Kmalloc(km, uint8_t, te - ts);
 			if (is_rev) mt = l2b_meth_rev(mt0);
 			l2b_getseq(l2b, h0->tid, ts, te, ref);
-			max_ug = mb_ungap(km, len, seq[is_rev], te - ts, ref, 7, mt, &max_i, &n_good, &n_kmer);
+			max_ug = mb_ungap(km, len, seq[is_rev], te - ts, ref, MB_RESCUE_K, mt, &max_i, &n_good, &n_kmer[is_rev], &qh[is_rev]);
 			if (max_ug >= 10 && max_ug >= len>>1 && n_good == 1) {
 				ts2 = ts + max_i - len / 2;
 				te2 = ts2 + len * 2;
 				if (ts2 < ts) ts2 = ts;
 				if (te2 > te) te2 = te;
 			}
-			if (max_ug >= 10 || max_ug >= n_kmer * 0.33)
+			if (max_ug >= 10 || max_ug >= n_kmer[is_rev] * 0.33)
 				mb_matesw_align(km, opt, len, seq[is_rev], te2 - ts2, &ref[ts2 - ts], &ht, min_sc, mt, ez);
 			if (ht.p) { // a good hit found
 				ht.tid = h0->tid;
@@ -385,11 +389,12 @@ static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t
 static int32_t mb_matesw(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], mb_hit_t *hit[2], const mb_pestat_t pes[4], const mb_pairaux_t *paux0,
 	int32_t qlen[2], char *const qseq[2], int32_t is_meth)
 {
-	int32_t i, r, n_add, n_res, max[2], max2[2], skip[2], min_sc[2];
+	int32_t i, r, n_add, n_res, max[2], max2[2], skip[2], min_sc[2], n_kmer[2][2];
 	mb_hit_v ha[2];
 	ksw_extz_t ez;
 	mb128_t *a;
 	uint8_t *qs[2][2];
+	uint16_t *qh[2][2]; // k-mer tables of qs[][], built on demand; reusable as mt depends only on the mate and strand
 	if (opt->max_rescue == 0) return 0;
 	// precalculate the number of rescue candidates
 	for (r = 0, n_res = 0; r < 2; ++r) {
@@ -440,12 +445,14 @@ static int32_t mb_matesw(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 	memset(&ez, 0, sizeof(ez));
 	ez.m_cigar = 16;
 	ez.cigar = Kmalloc(km, uint32_t, ez.m_cigar);
+	memset(qh, 0, sizeof(qh));
+	memset(n_kmer, 0, sizeof(n_kmer));
 	for (i = n_res - 1; i >= 0; --i) {
 		int32_t sc, r = a[i].y&1, j = a[i].y>>1;
 		const mb_hit_t *h0 = &ha[r].a[j], *h1;
 		l2b_meth_t mt = !is_meth? L2B_METH_NONE : r == 0? L2B_METH_G2A : L2B_METH_C2T; // rescuing mate: r=0 rescues R2(G2A), r=1 rescues R1(C2T)
 		if (skip[r]) continue;
-		h1 = mb_matesw_core(km, opt, l2b, pes, h0, r, qlen[!r], qs[!r], mt, &ha[!r], min_sc[!r], &ez);
+		h1 = mb_matesw_core(km, opt, l2b, pes, h0, r, qlen[!r], qs[!r], mt, &ha[!r], min_sc[!r], &ez, qh[!r], n_kmer[!r]);
 		if (h1) { // rescue successful
 			sc = mb_pair_score(h0, h1, pes, opt->a);
 			if (sc > max[r]) max2[r] = max[r], max[r] = sc;
@@ -454,6 +461,7 @@ static int32_t mb_matesw(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 		}
 	}
 
+	for (r = 0; r < 4; ++r) kfree(km, qh[r>>1][r&1]);
 	kfree(km, ez.cigar);
 	kfree(km, qs[0][0]);
 	kfree(km, a);

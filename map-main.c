@@ -120,6 +120,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
 		int with_comment = !!(opt->flag & MB_F_COPY_COMMENT);
 		int frag_mode = (p->n_fp > 1 || !!(opt->flag & MB_F_PE));
         step_t *s;
+		if (ferror(p->fp_out)) return 0; // stop reading if the output has failed
         s = kom_calloc(step_t, 1);
 		if (p->n_fp > 1) s->seq = mb_bseq_read_frag(p->n_fp, p->fp, p->mb_size, with_qual, with_comment, &s->n_seq);
 		else s->seq = mb_bseq_read(p->fp[0], p->mb_size, with_qual, with_comment, frag_mode, min_read_cnt, opt->max_mb_size, &s->n_seq);
@@ -275,7 +276,7 @@ static mb_bseq_file_t **mb_open_bseqs(int n, const char **fn)
 
 int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, int32_t n, const char **fn, const char *hdr, const char *fn_out)
 {
-	int32_t i, pl_thread;
+	int32_t i, pl_thread, err;
 	pipeline_t pl;
 	if (n < 1) return -1;
 	memset(&pl, 0, sizeof(pipeline_t));
@@ -295,11 +296,15 @@ int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, int32_t n, const c
 
 	kt_pipeline(pl_thread, worker_pipeline, &pl, 3);
 
-	if (pl.fp_out != stdout) fclose(pl.fp_out);
+	errno = 0; // drop any stale errno; report only what fflush() or fclose() sets
+	err = fflush(pl.fp_out) != 0 || ferror(pl.fp_out);
+	if (pl.fp_out != stdout && fclose(pl.fp_out) != 0) err = 1;
+	if (err && kom_verbose >= 1)
+		fprintf(stderr, "ERROR: failed to write output file '%s': %s\n", fn_out && strcmp(fn_out, "-")? fn_out : "stdout", errno? strerror(errno) : "write error");
 	for (i = 0; i < n; ++i)
 		mb_bseq_close(pl.fp[i]);
 	free(pl.fp);
-	return 0;
+	return err? -1 : 0;
 }
 
 /********************

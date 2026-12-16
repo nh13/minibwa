@@ -1,0 +1,6 @@
+# Split out of lh3/minibwa#79. Fork PR #62. Replaces sa-batch-128 (#48), which only made the
+# batches of one read larger. Builds on smem-queue.
+output = "identical"
+summary = "resolve the suffix-array rows of all reads in a sub-batch together, so that more lookups overlap; with popcount-rank and smem-queue, -13.8% wall on WGS, -7.0% HiFi and -8.7% ONT on arm64"
+tests = ["test/seeding/test-sa.sh"]
+upstream = { status = "unsubmitted" }

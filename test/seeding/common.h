@@ -70,6 +70,29 @@ static reads_t make_reads(const l2b_t *l2b, int32_t n)
 	return r;
 }
 
+// read pairs of 150 bp, mostly from the repeat and the text ends, as FASTA for the aligner
+static inline int write_pairs(const l2b_t *l2b, const char *fn1, const char *fn2, int32_t n)
+{
+	int64_t tot = l2b->tot_len * 2, st;
+	int32_t i, j, k, len = 150, ins = 400;
+	FILE *fp[2] = { fopen(fn1, "w"), fopen(fn2, "w") };
+	if (fp[0] == 0 || fp[1] == 0) return 1;
+	for (i = 0; i < n; ++i) {
+		st = i % 9 == 0? 0 : i % 9 == 1? tot - len : (int64_t)rnd(tot - ins);
+		for (k = 0; k < 2; ++k) {
+			int32_t skip = i % 9 == 0? -(int32_t)rnd(31) : i % 9 == 1? (int32_t)rnd(31) : 0; // run off an end of the text
+			fprintf(fp[k], ">r%d\n", i);
+			for (j = 0; j < len; ++j) {
+				int64_t t = (k == 0? st : tot - st - ins) + j + skip;
+				fputc("ACGT"[rnd(70) == 0? rnd(4) : text_base(l2b, t)], fp[k]);
+			}
+			fputc('\n', fp[k]);
+		}
+	}
+	i = fclose(fp[0]), j = fclose(fp[1]);
+	return i != 0 || j != 0;
+}
+
 static mb_idx_t load_index(const char *prefix)
 {
 	char fn[4096];

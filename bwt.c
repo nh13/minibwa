@@ -583,7 +583,7 @@ void mb_bwt_cache(mb_bwt_t *bwt, int32_t len)
 	if (bwt->pre) free(bwt->pre);
 	bwt->pre_len = len;
 	bwt->pre = kom_calloc(mb_sai_t, 1 << len*2);
-	mb_bwt_count_kmer(bwt, len, bwt->pre);
+	if (bwt->pre) mb_bwt_count_kmer(bwt, len, bwt->pre); // if calloc() fails, SMEM finding goes base by base
 }
 
 /*************************

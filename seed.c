@@ -53,52 +53,60 @@ void mb_seed_intv(void *km, const mb_bwt_t *bwt, int32_t len, const uint8_t *seq
 	}
 }
 
+typedef struct { // pending jobs of mb_seed_intv_batch()
+	void *km;
+	int32_t min_len, max_sub_occ;
+	size_t i, n, m;
+	mb_smem_entry_t *a;
+} seed_jobs_t;
+
+static int seed_feed(void *data, mb_smem_entry_t *s, int fin)
+{
+	seed_jobs_t *f = (seed_jobs_t*)data;
+	size_t j;
+	if (fin && s->min_occ == 1) { // the first pass of a read has finished; queue its sub-SMEMs
+		for (j = 0; j < s->v->n; ++j) {
+			mb_smem_entry_t *t;
+			uint32_t st = s->v->a[j].info>>32, en = (uint32_t)s->v->a[j].info;
+			if (en - st < f->min_len * 2 || s->v->a[j].size > f->max_sub_occ)
+				continue;
+			Kgrow(f->km, mb_smem_entry_t, f->a, f->n, f->m);
+			t = &f->a[f->n++];
+			t->min_len = (en - st) / 2 > f->min_len? (en - st) / 2 : f->min_len;
+			t->min_occ = s->v->a[j].size + 1;
+			assert(t->min_occ > 1); // min_occ == 1 marks a first pass
+			t->st = st, t->en = en;
+			t->q = s->q, t->v = s->v;
+		}
+	}
+	if (f->i == f->n) { f->i = f->n = 0; return 0; }
+	*s = f->a[f->i++];
+	return 1;
+}
+
 void mb_seed_intv_batch(void *km, const mb_bwt_t *bwt, int32_t n_seq, const int32_t *len, uint8_t *const* seq, int32_t min_len, int32_t max_sub_occ, mb_sai_v *v)
 { // identical to mb_seed_intv() though the order of intervals is often different
 	const int max_batch_size = 50;
 	mb_smem_entry_t *s;
-	int32_t i, j, n_s, *nv;
+	seed_jobs_t f;
+	int32_t i;
 
-	// first pass: standard SMEMs
+	// queue first passes; seed_feed() queues the sub-SMEMs of a read when its first pass finishes
+	f.km = km, f.min_len = min_len, f.max_sub_occ = max_sub_occ;
+	f.i = 0, f.n = f.m = n_seq;
+	f.a = Kcalloc(km, mb_smem_entry_t, n_seq);
+	for (i = 0; i < n_seq; ++i) {
+		mb_smem_entry_t *t = &f.a[i];
+		v[i].n = 0;
+		t->min_len = min_len;
+		t->min_occ = 1;
+		t->st = 0, t->en = len[i];
+		t->q = seq[i];
+		t->v = &v[i];
+	}
 	s = Kcalloc(km, mb_smem_entry_t, max_batch_size);
-	nv = Kcalloc(km, int32_t, n_seq);
-	for (i = 0; i < n_seq; ++i) v[i].n = 0;
-	for (i = 0; i < n_seq; i += max_batch_size) {
-		int32_t en = i + max_batch_size < n_seq? i + max_batch_size : n_seq;
-		for (j = i; j < en; ++j) {
-			mb_smem_entry_t *t = &s[j - i];
-			t->min_len = min_len;
-			t->min_occ = 1;
-			t->st = 0, t->en = len[j];
-			t->q = seq[j];
-			t->v = &v[j];
-		}
-		mb_bwt_smem_batch(km, bwt, en - i, s);
-	}
-
-	// second pass; sub-SMEMs
-	for (i = 0; i < n_seq; ++i) nv[i] = v[i].n;
-	for (i = n_s = 0; i < n_seq; ++i) {
-		for (j = 0; j < nv[i]; ++j) {
-			mb_smem_entry_t *t;
-			uint32_t st = v[i].a[j].info>>32, en = (uint32_t)v[i].a[j].info;
-			if (en - st < min_len * 2 || v[i].a[j].size > max_sub_occ)
-				continue;
-			t = &s[n_s++];
-			t->min_len = (en - st) / 2 > min_len? (en - st) / 2 : min_len;
-			t->min_occ = v[i].a[j].size + 1;
-			t->st = st, t->en = en;
-			t->q = seq[i];
-			t->v = &v[i];
-			if (n_s == max_batch_size) {
-				mb_bwt_smem_batch(km, bwt, n_s, s);
-				n_s = 0;
-			}
-		}
-	}
-	if (n_s > 0)
-		mb_bwt_smem_batch(km, bwt, n_s, s);
-	kfree(km, nv);
+	mb_bwt_smem_feed(km, bwt, max_batch_size, s, seed_feed, &f);
+	kfree(km, f.a);
 	kfree(km, s);
 }
 

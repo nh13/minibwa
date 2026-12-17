@@ -252,6 +252,17 @@ output = "identical"
 summary = "count BWT occurrences with popcount instead of the byte-count table"
 upstream = { status = "unsubmitted" }
 
+# Touches align.c, which meth-cleanups, soft-clip-penalty and the hub also edit;
+# it merges clean with each of them.
+# fork PR nh13/minibwa#66
+[[feature]]
+name = "exact-run-score"
+branch = "perf/p79-exact-run-score"
+required = false
+output = "identical"
+summary = "score runs of exact matches in one step in mb_update_extra() when there is no log_gap and the diagonal is uniform and non-negative"
+upstream = { status = "unsubmitted" }
+
 # --- the hub: touches 9 shared files, merges last, never blocks the build ---
 [[feature]]
 name = "alt-liftgroup"

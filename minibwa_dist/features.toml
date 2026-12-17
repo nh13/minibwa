@@ -285,6 +285,17 @@ output = "identical"
 summary = "build the mate-rescue 7-mer tables once per mate and strand instead of once per rescue window"
 upstream = { status = "unsubmitted" }
 
+# Stacked on rescue-kmer-once (its branch carries that commit), so it must merge
+# right after it. Touches pe.c and dev.md, like rescue-kmer-once.
+# fork PR nh13/minibwa#70
+[[feature]]
+name = "rescue-kmer-bound"
+branch = "perf/p79-rescue-kmer-bound"
+required = false
+output = "identical"
+summary = "skip mate-rescue windows whose 7-mer hits rule out a rescue score, before ksw_ll runs"
+upstream = { status = "unsubmitted" }
+
 # --- the hub: touches 9 shared files, merges last, never blocks the build ---
 [[feature]]
 name = "alt-liftgroup"

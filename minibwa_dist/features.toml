@@ -296,6 +296,23 @@ output = "identical"
 summary = "skip mate-rescue windows whose 7-mer hits rule out a rescue score, before ksw_ll runs"
 upstream = { status = "unsubmitted" }
 
+# Bug fix, not a #79 slice: a fork copy of an upstream fix not yet sent to
+# lh3/minibwa. Touches only align.c, so it sits after the align.c slices
+# (exact-run-score, hit-prefetch), before the hub.
+# fork PR nh13/minibwa#73
+[[feature]]
+name = "log-gap-polarity"
+branch = "fix/log-gap-polarity"
+required = false
+output = "conditional"
+condition = "long-read (non-sr) mapping that produces an inversion hit"
+negative = "align the chrM fixture (151 bp pairs, sr mode); SAM must be byte-identical to stock"
+# The negative case is all byte-identity can prove: short reads never reach the
+# inversion path. No suite covers the positive path; the branch's own review
+# (#73) is the only check that long-read inversions score as intended.
+summary = "score the inverted segment of a long read with log gaps, as mb_align1() does, and drop an INV hit covered by a regular hit on the same strand"
+upstream = { status = "unsubmitted" }
+
 # --- the hub: touches 9 shared files, merges last, never blocks the build ---
 [[feature]]
 name = "alt-liftgroup"

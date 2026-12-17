@@ -7,10 +7,11 @@
  * the two indexes share the same 2N (forward + reverse-complement) SA
  * coordinate space (validated: resolved positions matched 99.25% incl. rbeg).
  *
- * The four entry points mirror the minibwa FM-index seeding API (bwt.h) that
+ * The entry points mirror the minibwa FM-index seeding API (bwt.h) that
  * seed.c calls, so the swap is a branch on idx->b2:
  *   mb_bwt_cache      <-> (built inside mb_b2_load)
  *   mb_bwt_smem_batch <-> mb_b2_smem_batch   (per-entry min_len/min_occ/st/en)
+ *   mb_bwt_smem_feed  <-> mb_b2_smem_feed    (the same, refilling slots via feed)
  *   mb_bwt_sa_batch   <-> mb_b2_sa_batch     (SA index -> 2N position, in place)
  *
  * Implementation is C++ (bwa-mem3's FMI_search is C++); this header is the
@@ -49,6 +50,12 @@ void  mb_b2_destroy(void *b2);
  * a[i].v via the caller's kalloc pool `km`. Intervals are in the bwa-mem2 SA
  * space (x[0]/x[1] are bwa-mem2 SA-interval bounds). */
 void  mb_b2_smem_batch(void *km, void *b2, int32_t n, mb_smem_entry_t *a);
+
+/* mb_bwt_smem_feed without the text extension (pac): n slots; with feed, slots
+ * start empty and feed() refills a slot as soon as its entry finishes (see
+ * mb_smem_feed_f in bwt.h). mb_b2_smem_batch(km,b2,n,a) is
+ * mb_b2_smem_feed(km,b2,n,a,0,0). */
+void  mb_b2_smem_feed(void *km, void *b2, int32_t n, mb_smem_entry_t *a, mb_smem_feed_f feed, void *data);
 
 /* Resolve n suffix-array indices in place: a[i] (bwa-mem2 SA index) -> a[i]
  * (position in the 2N concatenated reference), matching mb_bwt_sa_batch. Uses

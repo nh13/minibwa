@@ -1,7 +1,7 @@
 /* b2idx — minibwa seeding on the bwa-mem2/bwa-mem3 FM-index. See b2idx.h.
  *
  * This is a faithful port of minibwa's FM-index seeding leaves (mb_bwt_extend,
- * mb_bwt_set_intv, mb_bwt_count_kmer, mb_bwt_smem_batch, mb_bwt_sa_batch) with
+ * mb_bwt_set_intv, mb_bwt_count_kmer, mb_bwt_smem_feed, mb_bwt_sa_batch) with
  * the single occ primitive swapped from minibwa's classic-BWT rank to
  * bwa-mem2's checkpointed cp_occ. The algorithm, the SMEM state machine, the
  * 10-mer cache, and the cross-read block prefetch are structurally identical to
@@ -164,8 +164,8 @@ static void b2_build_cache(mb_b2_t *b2, int depth)
 }
 
 /* --------------------------- SMEM state machine --------------------------- */
-/* Exact structural port of mb_bwt_smem_batch (bwt.c:356), operating on the
- * caller's mb_smem_entry_t array (honoring per-entry min_len/min_occ/st/en) and
+/* Structural port of mb_bwt_smem_feed (bwt.c), operating on the caller's
+ * mb_smem_entry_t array (honoring per-entry min_len/min_occ/st/en) and
  * appending to each entry's v via the caller's kalloc pool. */
 
 static inline void b2_one_step_back(const mb_b2_t *b2, mb_smem_entry_t *s)
@@ -181,31 +181,43 @@ static inline void b2_one_step_back(const mb_b2_t *b2, mb_smem_entry_t *s)
     }
 }
 
-extern "C" void mb_b2_smem_batch(void *km, void *b2_, int32_t n, mb_smem_entry_t *a)
+/* Start entry i: stage 1 at x=st, its v preallocated to >=64 (mirrors
+ * minibwa's se_start), and queued at the back of the ring. */
+static inline void b2_se_start(void *km, int32_t *ring, int32_t mask, int32_t front, int32_t *count, mb_smem_entry_t *a, int32_t i)
+{
+    mb_smem_entry_t *s = &a[i];
+    ring[(front + (*count)++) & mask] = i;
+    s->stage = 1;
+    s->x = s->st;
+    if (s->v->m < 64) { s->v->m = 64; s->v->a = (mb_sai_t*)krealloc(km, s->v->a, s->v->m * sizeof(mb_sai_t)); }
+}
+
+/* Port of mb_bwt_smem_feed (bwt.c) without the text extension: n slots in a
+ * ring, each slot queued at most once; with feed, slots start empty and feed()
+ * refills a slot as soon as its entry finishes (see mb_smem_feed_f). */
+extern "C" void mb_b2_smem_feed(void *km, void *b2_, int32_t n, mb_smem_entry_t *a, mb_smem_feed_f feed, void *data)
 {
     const mb_b2_t *b2 = (const mb_b2_t *)b2_;
     const mb_sai_t *pre = b2->pre.data();
     const int pre_len = b2->pre_len;
+    int32_t cap = 1, mask, front = 0, count = 0, n_idle = 0, *ring, *idle = 0;
 
-    /* init: stage 1, x=st, preallocate each v to >=64 (mirrors minibwa).
-     * Reuse a thread-local ring queue so the hot path allocates nothing. */
-    static thread_local std::vector<int32_t> q;
-    q.clear(); q.reserve(n);
+    while (cap < n) cap <<= 1;
+    mask = cap - 1;
+    ring = Kmalloc(km, int32_t, cap);
+    if (feed) idle = Kmalloc(km, int32_t, n);
     for (int32_t i = 0; i < n; ++i) {
-        mb_smem_entry_t *s = &a[i];
-        s->stage = 1;
-        s->x = s->st;
-        if (s->v->m < 64) { s->v->m = 64; s->v->a = (mb_sai_t*)krealloc(km, s->v->a, s->v->m * sizeof(mb_sai_t)); }
-        q.push_back(i);
+        if (!feed || feed(data, &a[i], 0)) b2_se_start(km, ring, mask, front, &count, a, i);
+        else idle[n_idle++] = i;
     }
 
-    size_t head = 0;
-    while (head < q.size()) {
-        int32_t idx = q[head++];
+    while (count > 0) {
+        int32_t idx = ring[front];
+        front = (front + 1) & mask, --count;
         mb_smem_entry_t *s = &a[idx];
         if (s->stage == 1) {
             int32_t i, xn;
-            if (s->en - s->x < s->min_len) continue;   /* drop: skip re-queue */
+            if (s->en - s->x < s->min_len) goto end_entry;   /* skips the re-queue */
             for (i = s->x, xn = -1; i < s->x + s->min_len; ++i)
                 if (s->q[i] > 3) xn = i;
             if (xn >= 0) { s->x = xn + 1; }
@@ -242,7 +254,7 @@ extern "C" void mb_b2_smem_batch(void *km, void *b2_, int32_t n, mb_smem_entry_t
                 s->p.info = (uint64_t)s->x << 32 | (uint32_t)s->i;
                 Kgrow(km, mb_sai_t, s->v->a, s->v->n, s->v->m);
                 s->v->a[s->v->n++] = s->p;
-                continue;
+                goto end_entry;
             } else {
                 int32_t i, c = 3 - (int32_t)s->q[s->i];
                 mb_sai_t ok[4];
@@ -271,12 +283,23 @@ extern "C" void mb_b2_smem_batch(void *km, void *b2_, int32_t n, mb_smem_entry_t
             if (s->i < s->x + 1) { s->x = s->i + 1; s->stage = 1; }
             else b2_one_step_back(b2, s);
         }
-        q.push_back(idx);
-        if (head > (1u << 16) && head * 2 > q.size()) {
-            q.erase(q.begin(), q.begin() + head);
-            head = 0;
+        ring[(front + count++) & mask] = idx;
+        continue;
+end_entry: /* refill the finished slot, then idle slots, while there are jobs */
+        if (feed) {
+            int fin;
+            idle[n_idle++] = idx;
+            for (fin = 1; n_idle > 0 && feed(data, &a[idle[n_idle - 1]], fin); fin = 0)
+                b2_se_start(km, ring, mask, front, &count, a, idle[--n_idle]);
         }
     }
+    kfree(km, idle);
+    kfree(km, ring);
+}
+
+extern "C" void mb_b2_smem_batch(void *km, void *b2, int32_t n, mb_smem_entry_t *a)
+{
+    mb_b2_smem_feed(km, b2, n, a, 0, 0);
 }
 
 /* ------------------------------ SA lookup --------------------------------- */
@@ -288,8 +311,7 @@ extern "C" void mb_b2_sa_batch(void *km, void *b2_, int64_t n, uint64_t *a)
     (void)km;
     mb_b2_t *b2 = (mb_b2_t *)b2_;
     if (n <= 0) return;
-    /* Thread-local reusable staging buffers: this is called once per ~20-coord
-     * process_batch, so per-call heap churn would dominate. */
+    /* Thread-local reusable staging buffers, so repeated calls allocate nothing. */
     static thread_local std::vector<SMEM>    sm;
     static thread_local std::vector<int64_t> coord;
     if ((int64_t)sm.size()    < n) sm.resize(n);

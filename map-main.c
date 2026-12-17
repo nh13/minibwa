@@ -605,7 +605,14 @@ int main_map(int argc, char *argv[])
 		uint64_t budget = mb_mem_budget(index_mem_cap);
 		int pick = mb_regime_pick(rgs, nrg, budget, mode, use_mmap, forced_regime);
 		if (pick < 0 && forced_regime) {
-			fprintf(stderr, "[ERROR] unknown or unavailable index regime '%s' (see 'minibwa map --list-regimes <idx>' for available regimes)\n", forced_regime);
+			int i;
+			for (i = 0; i < nrg && strcmp(rgs[i].name, forced_regime) != 0; ++i) {}
+			if (i < nrg && rgs[i].mode_mask == MB_MODE_SRPE) // found, but not for this mode
+				fprintf(stderr, "[ERROR] index regime '%s' is for short-read/paired-end mapping only (-x sr; not --meth, --hic, --long or -x lr)\n", forced_regime);
+			else if (i < nrg)
+				fprintf(stderr, "[ERROR] index regime '%s' does not support this mapping mode\n", forced_regime);
+			else
+				fprintf(stderr, "[ERROR] unknown or unavailable index regime '%s' (see 'minibwa map --list-regimes <idx>' for available regimes)\n", forced_regime);
 			if (hdr_ins.s) free(hdr_ins.s);
 			return 1;
 		}

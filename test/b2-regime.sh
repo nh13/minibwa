@@ -92,7 +92,8 @@ done
 
 echo "# (g) cp_occ is short-read/paired-end only: --long, --hic and -x lr refuse it, -5 alone does not"
 for flags in "-x sr --long" "-x sr --hic" "-x lr"; do
-	if "$MINIBWA" map -a $flags --index-regime sa8-b2 "$ok" "$R1" > /dev/null 2>&1; then fail "(g) '$flags' accepted sa8-b2"; fi
+	if "$MINIBWA" map -a $flags --index-regime sa8-b2 "$ok" "$R1" > /dev/null 2> "$WORK/g.err"; then fail "(g) '$flags' accepted sa8-b2"; fi
+	grep -q 'short-read/paired-end mapping only' "$WORK/g.err" || fail "(g) '$flags': expected the short-read/paired-end error, got: $(cat "$WORK/g.err")"
 done
 "$MINIBWA" map -a -x sr -5 --index-regime sa8-b2 "$ok" "$R1" "$R2" > /dev/null 2>&1 || fail "(g) '-5' alone rejected sa8-b2"
 

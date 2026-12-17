@@ -246,7 +246,12 @@ static int32_t mb_ungap(void *km, int32_t qlen, const uint8_t *qseq, int32_t tle
 	return max;
 }
 
-static void mb_matesw_align(void *km, const mb_opt_t *opt, int32_t qlen, uint8_t *qseq, int32_t tlen, uint8_t *tseq, mb_hit_t *h, int32_t min_sc, l2b_meth_t mt, ksw_extz_t *ez)
+// defined in align.c; not in mbpriv.h because that header does not include ksw2.h
+void mb_align_pair(void *km, const mb_opt_t *opt, int qlen, const uint8_t *qseq, int tlen, const uint8_t *tseq, const int8_t *mat, int w, int end_bonus, int pen_clip, int zdrop, int ksw_flag, ksw_extz_t *ez);
+// defined in align.c, shared with seed extension: whether a to-end extension ends at an insertion only the bonus pays for
+int mb_end_ins_by_bonus(int n_cigar, const uint32_t *cigar, int step, const uint8_t *qseq, const uint8_t *tseq, int qi, int ti, const int8_t *mat, int q, int e, int q2, int e2);
+
+static void mb_matesw_align(void *km, const mb_opt_t *opt, int32_t qlen, uint8_t *qseq, int32_t tlen, uint8_t *tseq, mb_hit_t *h, int32_t min_sc, l2b_meth_t mt, int32_t rev, ksw_extz_t *ez)
 {
 	int8_t mat[25];
 	int32_t max_sc = qlen < tlen? qlen : tlen;
@@ -255,7 +260,10 @@ static void mb_matesw_align(void *km, const mb_opt_t *opt, int32_t qlen, uint8_t
 	int32_t b_ambi = (opt->b_ambi + opt->a - 1) / opt->a;
 	int32_t gapo = (opt->q + opt->a - 1) / opt->a;
 	int32_t gape = (opt->e + opt->a - 1) / opt->a;
-	int32_t sz, xtra;
+	// -L names the read's 5'/3' ends; a reverse-strand mate is reverse-complemented, so its query end is the read's 5' end
+	int32_t pen_clip_l = rev? opt->pen_clip3 : opt->pen_clip5;
+	int32_t pen_clip_r = rev? opt->pen_clip5 : opt->pen_clip3;
+	int32_t sz, xtra, qs0;
 	void *qp;
 	ksw_llrst_t rst;
 
@@ -284,7 +292,11 @@ static void mb_matesw_align(void *km, const mb_opt_t *opt, int32_t qlen, uint8_t
 		mb_seq_rev(te, tseq);
 		ksw_gen_nt4_mat(mat, opt->a, opt->b, opt->b_ts, opt->b_ambi, (int)mt);
 		if (mt != L2B_METH_NONE) ksw_flag |= KSW_EZ_GENERIC_SC;
-		ksw_extz2_sse(km, qe, qseq, te, tseq, 5, mat, opt->q, opt->e, opt->bw, opt->zdrop, opt->end_bonus, ksw_flag, ez);
+		ksw_extz2_sse(km, qe, qseq, te, tseq, 5, mat, opt->q, opt->e, opt->bw, opt->zdrop, opt->end_bonus + pen_clip_l, ksw_flag, ez); // the reverse extension decides the left end
+		// -L must not buy an insertion at the read start (it would also be rewritten to a clip that AS still pays
+		// for): then align as without -L. The sequences are reversed here, and cigar[0] is the op at the read start.
+		if (pen_clip_l > 0 && ez->reach_end && mb_end_ins_by_bonus(ez->n_cigar, ez->cigar, 1, qseq, tseq, qe, ez->mqe_t + 1, mat, opt->q, opt->e, opt->q, opt->e))
+			ksw_extz2_sse(km, qe, qseq, te, tseq, 5, mat, opt->q, opt->e, opt->bw, opt->zdrop, opt->end_bonus, ksw_flag, ez);
 		mb_seq_rev(qe, qseq);
 		mb_seq_rev(te, tseq);
 		if (ez->n_cigar > 0 && ez->max >= opt->min_dp_max * opt->a) {
@@ -294,6 +306,10 @@ static void mb_matesw_align(void *km, const mb_opt_t *opt, int32_t qlen, uint8_t
 			h->ts = te - (ez->reach_end? ez->mqe_t + 1 : ez->max_t + 1);
 			h->qs = qe - (ez->reach_end? qe : ez->max_q + 1);
 			h->p->dp_max = h->p->dp_score = ez->max;
+			// With -L, score the alignment as reported, as the extension path does. Without it, keep stock's AS: the local
+			// best, even when end_bonus alone made the alignment reach the read end with a lower score.
+			if (ez->reach_end && (pen_clip_l > 0 || pen_clip_r > 0))
+				h->p->dp_score = ez->mqe;
 			h->p->dp_max2 = (int32_t)((double)ez->max / rst.score * rst.score2 + .499);
 			if (h->p->dp_max2 < 0) h->p->dp_max2 = 0;
 			h->score = h->score0 = rst.score;
@@ -306,7 +322,28 @@ static void mb_matesw_align(void *km, const mb_opt_t *opt, int32_t qlen, uint8_t
 				for (i = 0; i < ez->n_cigar; ++i) fprintf(stderr, "%d%c", ez->cigar[i]>>4, MB_CIGAR_STR[ez->cigar[i]&0xf]);
 				fputc('\n', stderr);
 			}
+			// -L on the right end: the local alignment above clips the right end with no end bonus at all. With -L set,
+			// extend from the local end to the read end the way the seed path's right extension does (end_bonus + L,
+			// with the seed path's gap model and Z-drop), so a right-side L > 0 also switches on end_bonus there. Only a
+			// to-end result is taken, and never one ending in an insertion that only the bonus pays for. The rescue
+			// score and sub-optimal score stay those of the local alignment, so -L cannot lose a mate rescue found.
+			// dp_max and the identity (mlen/blen) that pairing and MAPQ read are recomputed by mb_update_extra()
+			// below from the reported alignment, extended ends included, as after seed extension.
+			if (pen_clip_r > 0 && qe < qlen && te < tlen) {
+				int32_t flag_r = KSW_EZ_EXTZ_ONLY | (mt != L2B_METH_NONE? KSW_EZ_GENERIC_SC : 0);
+				mb_align_pair(km, opt, qlen - qe, qseq + qe, tlen - te, tseq + te, mat, opt->bw, opt->end_bonus, pen_clip_r, opt->zdrop, flag_r, ez);
+				if (ez->reach_end && ez->n_cigar > 0 && !mb_end_ins_by_bonus(ez->n_cigar, ez->cigar, -1, qseq + qe, tseq + te, qlen - qe, ez->mqe_t + 1, mat, opt->q, opt->e, opt->q2, opt->e2)) {
+					mb_append_cigar(h, ez->n_cigar, ez->cigar);
+					h->qe = qlen, h->te = te + ez->mqe_t + 1;
+					h->p->dp_score += ez->mqe;
+				}
+			}
+			qs0 = h->qs;
 			mb_update_extra(km, h, &qseq[h->qs], &tseq[h->ts], mat, opt->q, opt->e, opt->flag, 0);
+			// end_bonus alone can keep an insertion at the left end when gaps are cheap (e.g. -O4 -E1). mb_fix_cigar() has
+			// just turned it into a clip, so with -L take its cost back out of AS.
+			if (h->qs > qs0 && (pen_clip_l > 0 || pen_clip_r > 0))
+				h->p->dp_score += opt->q + opt->e * (h->qs - qs0);
 		}
 	}
 }
@@ -356,7 +393,7 @@ static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t
 				if (te2 > te) te2 = te;
 			}
 			if (max_ug >= 10 || max_ug >= n_kmer * 0.33)
-				mb_matesw_align(km, opt, len, seq[is_rev], te2 - ts2, &ref[ts2 - ts], &ht, min_sc, mt, ez);
+				mb_matesw_align(km, opt, len, seq[is_rev], te2 - ts2, &ref[ts2 - ts], &ht, min_sc, mt, is_rev, ez);
 			if (ht.p) { // a good hit found
 				ht.tid = h0->tid;
 				ht.ts += ts2, ht.te += ts2;

@@ -303,6 +303,18 @@ rather than soft-clip it. Mirrors bwa-mem's
 .BR -L
 flag; default 0,0 preserves historical minibwa behavior (bwa-mem
 defaults to 5,5).
+The penalty also applies to mates placed by mate rescue. Without
+.BR -L ,
+rescue gives the right end of a mate (in reference orientation) no end
+bonus at all; any
+.I L
+> 0 for that end extends it with the end bonus plus
+.IR L ,
+as for seed extension. For a rescued mate, the penalty never pays for an
+insertion at a read end: an end that only an insertion would reach stays
+clipped. The rescue score stays that of the clipped alignment, so
+.B -L
+never makes a rescued mate unmapped.
 
 .SS Paired-end Options
 .TP 10

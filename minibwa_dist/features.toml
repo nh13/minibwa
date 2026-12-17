@@ -28,6 +28,24 @@ output = "identical"
 summary = "reassociate the affine-gap recurrence in ksw2_ll for arm64"
 upstream = { pr = 37, status = "rejected" }
 
+# From lh3/minibwa#79. Shares only ksw2_ll_sse.c with ll-affine-reassoc (it merges
+# clean on top) and no later feature edits that file, so it moves no rerere
+# pre-image. x86-only at run time: the AVX2 kernel is selected only on x86 CPUs
+# with AVX2; arm64 builds and runs exactly the code they did before. The gate
+# runs on both, so byte-identity is checked on each.
+# fork PR nh13/minibwa#74
+[[feature]]
+name = "ll-avx2"
+branch = "perf/p79-ll-avx2"
+required = false
+output = "identical"
+# upstreamable = false: fork-only, as #74 says; upstream parked a similar wide
+# kernel (lh3/minibwa#20) over maintenance cost, so the reconcile bot must not
+# nominate it.
+upstreamable = false
+summary = "32-lane AVX2 ksw_ll_u8 for mate rescue, selected at run time on x86 CPUs with AVX2 (1.17-1.19x rescue kernel at 150-250 bp); x86-only, so arm64 is unchanged"
+upstream = { status = "unsubmitted" }
+
 [[feature]]
 name = "ksw2-extension-kernels"
 branch = "perf/ksw2-extension-kernels"

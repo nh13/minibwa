@@ -84,11 +84,12 @@ static int seed_feed(void *data, mb_smem_entry_t *s, int fin)
 	return 1;
 }
 
-void mb_seed_intv_batch(void *km, const mb_bwt_t *bwt, int32_t n_seq, const int32_t *len, uint8_t *const* seq, int32_t min_len, int32_t max_sub_occ, mb_sai_v *v)
-{ // identical to mb_seed_intv() though the order of intervals is often different
+void mb_seed_intv_batch(void *km, const mb_idx_t *idx, int32_t n_seq, const int32_t *len, uint8_t *const* seq, int32_t min_len, int32_t max_sub_occ, mb_sai_v *v)
+{ // identical to mb_seed_intv() except that the order of intervals is often different and x[1] may carry MB_SA_KNOWN
 	const int max_batch_size = 50;
 	mb_smem_entry_t *s;
 	seed_jobs_t f;
+	const uint64_t *pac;
 	int32_t i;
 
 	// queue first passes; seed_feed() queues the sub-SMEMs of a read when its first pass finishes
@@ -105,7 +106,8 @@ void mb_seed_intv_batch(void *km, const mb_bwt_t *bwt, int32_t n_seq, const int3
 		t->v = &v[i];
 	}
 	s = Kcalloc(km, mb_smem_entry_t, max_batch_size);
-	mb_bwt_smem_feed(km, bwt, max_batch_size, s, seed_feed, &f);
+	pac = !idx->is_meth && idx->bwt->seq_len == idx->l2b->tot_len * 2? idx->l2b->pac : 0; // the BWT text is pac and its reverse complement, but not in the methylation index
+	mb_bwt_smem_feed(km, idx->bwt, pac, max_batch_size, s, seed_feed, &f);
 	kfree(km, f.a);
 	kfree(km, s);
 }
@@ -193,7 +195,8 @@ static uint64_t *seed_sa(void *km, const mb_bwt_t *bwt, int32_t n_seq, mb_sai_v 
 				const mb_sai_t *q = &u->a[i0];
 				Kgrow(km, uint64_t, a, n + (q->size < max_occ? q->size : max_occ) - 1, m);
 				if (q->size <= max_occ) { // get SA for all of them
-					for (j = 0; j < q->size; ++j)
+					if (q->x[1] & MB_SA_KNOWN) a[n++] = q->x[1]; // the text position of x[0], the same for any duplicate
+					else for (j = 0; j < q->size; ++j)
 						a[n++] = q->x[0] + j;
 				} else { // sample exactly max_occ, as mb_anchor() expects
 					int32_t l = 0;

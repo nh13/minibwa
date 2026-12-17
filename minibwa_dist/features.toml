@@ -84,6 +84,18 @@ upstreamable = false
 summary = "right-size klib radix key widths -- 5-byte genome-coordinate and 4-byte int32 chain-score sorts; byte-identical, 1.5-4.9x per-sort but <~1% of map CPU"
 upstream = { status = "unsubmitted" }
 
+# From lh3/minibwa#79. Touches only ksort.h, which no other feature edits, so it
+# is disjoint wherever it goes and moves no rerere pre-image; it sits beside
+# radix-key-width, the other radix-sort change (no shared file).
+# fork PR nh13/minibwa#67
+[[feature]]
+name = "radix-skip-digit"
+branch = "perf/p79-radix-skip-digit"
+required = false
+output = "identical"
+summary = "klib radix sort skips levels where every key shares the digit"
+upstream = { status = "unsubmitted" }
+
 # smem-search-memtraffic graduated: upstream took the occ prefetch as lh3/minibwa#65
 # (c42d875), so master carries it and the block is deleted per "Removing a feature".
 # Recording status = "merged" is not an option -- the parser rejects graduated

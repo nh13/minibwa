@@ -263,6 +263,17 @@ output = "identical"
 summary = "score runs of exact matches in one step in mb_update_extra() when there is no log_gap and the diagonal is uniform and non-negative"
 upstream = { status = "unsubmitted" }
 
+# Touches align.c, map-algo.c and mbpriv.h, all of which the hub also edits; it
+# merges clean with the hub and with every feature above.
+# fork PR nh13/minibwa#65
+[[feature]]
+name = "hit-prefetch"
+branch = "perf/p79-hit-prefetch"
+required = false
+output = "identical"
+summary = "prefetch the reference window of short-read hits before mb_align1() extracts it"
+upstream = { status = "unsubmitted" }
+
 # --- the hub: touches 9 shared files, merges last, never blocks the build ---
 [[feature]]
 name = "alt-liftgroup"

@@ -274,6 +274,17 @@ output = "identical"
 summary = "prefetch the reference window of short-read hits before mb_align1() extracts it"
 upstream = { status = "unsubmitted" }
 
+# Touches pe.c (radix-key-width and the hub also edit it; merges clean with
+# both) and dev.md.
+# fork PR nh13/minibwa#69
+[[feature]]
+name = "rescue-kmer-once"
+branch = "perf/p79-rescue-kmer-once"
+required = false
+output = "identical"
+summary = "build the mate-rescue 7-mer tables once per mate and strand instead of once per rescue window"
+upstream = { status = "unsubmitted" }
+
 # --- the hub: touches 9 shared files, merges last, never blocks the build ---
 [[feature]]
 name = "alt-liftgroup"

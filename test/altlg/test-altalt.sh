@@ -1,15 +1,17 @@
 #!/bin/sh
-# Integration test for the ALT-ALTERNATE fold-in (mb_reconcile_alt step 2b).
+# Integration test for the strict ALT fold rule in mb_reconcile_alt.
 #
-# An ALT twin that the per-base lift cannot co-locate with its primary hit --
-# because an .alt-internal structural indel DISPLACES it beyond MB_LIFT_TOL
-# (r-disp) or drops it into an insertion HOLE (r-hole) -- must still be folded
-# into the primary's group, recognized as an alternate placement of that locus
-# via the .alt correspondence.  After the fold:
-#   - the SAM primary is the non-ALT chrP hit (read NOT placed on the ALT contig);
-#   - the primary MAPQ is > 0 (the ALT twin no longer dilutes it);
-#   - the ALT twin is secondary (0x100) or dropped, and at the grouping level is
-#     a subordinate (grp != its own id).
+# An ALT hit joins a primary hit's liftover group only where the per-base lift
+# co-locates the two (step 2).  An ALT hit that the per-base lift cannot
+# co-locate -- because an .alt-internal structural indel DISPLACES it beyond
+# MB_LIFT_TOL (r-disp) or drops it into an insertion HOLE (r-hole) -- is backed
+# only by the lift blocks next to it, which does not show that it is the same
+# locus.  It stays its own group and competes:
+#   - the SAM primary is the non-ALT chrP hit (ties go to the primary assembly);
+#   - the primary MAPQ is 0 (two equally good, distinct placements);
+#   - the ALT hit is secondary (0x100), and at the grouping level is its own
+#     representative (grp == its own id).
+# An ALT hit that lifts 900bp away (r-far) is a competitor for the same reason.
 #
 # Baseline: chrM (no .alt) => mb_any_alt gate off => reconcile inert => output
 # byte-identical across runs.
@@ -66,40 +68,36 @@ check_read() {   # <qname> <alt-ctg>
     pf=$(primary_flag  "$TMPD/aln.sam" "$q")
     pq=$(primary_mapq  "$TMPD/aln.sam" "$q")
     [ -n "$pr" ] || fail "($q) no primary record"
-    [ "$pr" = "chrP" ] || fail "($q) SAM primary on '$pr'; expected chrP (ALT twin stole the primary slot)"
+    [ "$pr" = "chrP" ] || fail "($q) SAM primary on '$pr'; expected chrP (a tie is reported on the primary assembly)"
     ok "($q) SAM primary is chrP (flag=$pf)"
-    [ "$pq" -gt 0 ] || fail "($q) primary MAPQ=$pq; expected >0 (ALT twin must not dilute it)"
-    ok "($q) primary MAPQ=$pq > 0"
+    [ "$pq" = "0" ] || fail "($q) primary MAPQ=$pq; expected 0 -- an ALT hit the per-base lift cannot co-locate was folded in"
+    ok "($q) primary MAPQ=0: the uncolocated ALT hit still competes"
     af=$(flag_of "$TMPD/aln.sam" "$q" "$altc")
-    if [ -n "$af" ]; then
-        s=$(has_bit "$af" 256)
-        [ "$s" = "1" ] || fail "($q) $altc present but not secondary (flag=$af)"
-        ok "($q) $altc twin is secondary (flag=$af)"
-    else
-        ok "($q) $altc twin absent (collapsed into primary group)"
-    fi
-    # grouping level: the ALT hit must be a subordinate (grp != its own id)
+    [ -n "$af" ] || fail "($q) no $altc record"
+    [ "$(has_bit "$af" 256)" = "1" ] || fail "($q) $altc present but not secondary (flag=$af)"
+    ok "($q) $altc hit is secondary (flag=$af)"
+    # grouping level: the ALT hit must be its own group (grp == its own id)
     gid=$(grp_field "$TMPD/grp.txt" "$q" "$altc" id)
     gpa=$(grp_field "$TMPD/grp.txt" "$q" "$altc" grp)
     [ -n "$gid" ] && [ -n "$gpa" ] || fail "($q) no $altc hit in grouping dump"
-    [ "$gpa" != "$gid" ] || fail "($q) $altc is its own group rep (grp=$gpa == id=$gid); ALT alternate must be folded into the primary group"
-    ok "($q) $altc folded as subordinate (grp=$gpa != id=$gid)"
+    [ "$gpa" = "$gid" ] || fail "($q) $altc folded into another group (grp=$gpa != id=$gid); only a per-base co-location may fold"
+    ok "($q) $altc stays its own group (grp=$gpa == id=$gid)"
 }
 
-echo "== r-disp: deletion-displaced ALT twin folds into chrP =="
+echo "== r-disp: a deletion-displaced ALT hit is not folded into chrP =="
 check_read r-disp chrP_altF
-echo "== r-hole: insertion-hole (unliftable) ALT twin folds into chrP =="
+echo "== r-hole: an ALT hit in an insertion hole is not folded into chrP =="
 check_read r-hole chrP_altG
 
-# --- far competitor: the fold-in needs LOCAL lift support, not contig coverage ---
+# --- far competitor: contig coverage is not co-location ---
 # chrP_altW is an ALT of chrP[0,2000) (.alt 2000M) whose bases [100,250) carry
 # X = chrP[1000,1150) instead of chrP's own [100,250), and whose [1000,1150) is
 # unrelated sequence.  Read X therefore fits exactly at chrP:1001 and exactly at
 # chrP_altW:101, which lifts to chrP:101 -- 900bp from the primary hit, a
 # genuinely different locus.  The ALT contig's overall primary span [0,2000)
 # covers chrP:1001, so a whole-span fold-in would merge the two and hand the
-# primary hit a confident MAPQ; local support (the ALT hit's own ends, lifted
-# through the blocks at them) keeps them apart: two tied groups, MAPQ 0.
+# primary hit a confident MAPQ; the per-base lift keeps them apart: two tied
+# groups, MAPQ 0.
 echo "== r-far: an ALT hit that lifts 900bp away is a competitor, not a twin =="
 . "$(dirname "$0")/fixlib.sh"
 FD="$TMPD/far"; mkdir -p "$FD"
@@ -124,7 +122,7 @@ fgr=$(grp_field "$FD/grp.txt" r-far chrP_altW grp)
 [ "$fgr" = "$fid" ] || fail "(r-far) chrP_altW folded into another group (grp=$fgr != id=$fid)"
 ok "(r-far) distant ALT hit stays its own group (grp=$fgr == id=$fid); primary chrP MAPQ 0"
 
-echo "[test-altalt] chrM baseline (no .alt): byte-identical to stock ...""
+echo "[test-altalt] chrM baseline (no .alt): byte-identical to stock ..."
 chrm_baseline "(BASELINE) chrM" se --outn=5
 
 echo "[test-altalt] PASS"

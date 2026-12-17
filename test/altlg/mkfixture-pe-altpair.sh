@@ -13,6 +13,9 @@
 # that endpoint before pairing (instead of de-duplicating group pairs after)
 # leaves no proper pair at all once rescue is off.
 #
+# r-altfar is the same pair with R1 160bp further out (insert 630): its R1 ALT
+# hit is still the twin of its chrP hit, so the pair has no competitor.
+#
 # Filler pairs (jittered FR insert 400..520) from unique chrP windows establish
 # pestat.
 set -eu
@@ -52,6 +55,10 @@ for i in range(30):
     pos += 80
 
 a, b = fq("r-altpair", ALT[260:380], revcomp(ALT[610:730]))
+reads1.append(a); reads2.append(b)
+# As r-altpair, but with a 630bp insert, far enough out of the filler
+# distribution that the pair score sits well below the two single-end scores.
+a, b = fq("r-altfar", ALT[100:220], revcomp(ALT[610:730]))
 reads1.append(a); reads2.append(b)
 with open(f"{d}/reads_1.fq", "w") as f: f.writelines(reads1)
 with open(f"{d}/reads_2.fq", "w") as f: f.writelines(reads2)

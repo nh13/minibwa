@@ -47,6 +47,24 @@ static inline int32_t mb_hit_grp(const mb_hit_t *h, int any_alt)
 	return any_alt? h->grp : h->id;
 }
 
+/* Whether pair endpoint h (of a read with n_hit hits) is a placement other than
+ * the one the read would be reported on unpaired, so that pairing it trades
+ * the best unpaired placement for another locus.  Without an ALT hit that is
+ * any non-self-parented hit, as in stock.  Under ALT liftover groups an ALT
+ * twin of the read's top hit is secondary to it but is the same locus, so
+ * compare groups: walk to the self-parented top hit and ask whether h belongs
+ * to its group. */
+static int mb_pe_other_locus(int32_t n_hit, const mb_hit_t *hit, const mb_hit_t *h)
+{
+	const mb_hit_t *t = h;
+	int32_t i;
+	if (h->id == h->parent) return 0;
+	if (!mb_any_alt(n_hit, hit)) return 1;
+	for (i = 0; t->parent != t->id && i < n_hit; ++i)
+		t = &hit[t->parent];
+	return t->grp != h->grp;
+}
+
 static inline double mb_pair_score(const mb_hit_t *h0, const mb_hit_t *h1, const mb_pestat_t pes[4], int32_t match_sc)
 {
 	const double MB_SQRT1_2 = 0.707106781186547524401;
@@ -238,6 +256,10 @@ static void mb_pair_hits(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 		int32_t a0 = mb_any_alt(n_hit[0], hit[0]), a1 = mb_any_alt(n_hit[1], hit[1]), n, best;
 		uint64_t gsc = 0;   /* best pair score within the current group pair */
 		mb128_t *g = Kmalloc(km, mb128_t, n_pp), *t = Kmalloc(km, mb128_t, n_pp);
+		/* km == NULL (MB_F_NO_KALLOC) is libc malloc, which can fail.  Keeping
+		 * every pair would count an ALT twin as the second-best pair, so this is
+		 * fatal, as in mb_reconcile_alt(). */
+		if (g == 0 || t == 0) mb_alt_oom(__func__);
 		for (i = 0; i < n_pp; ++i) {
 			const mb_hit_t *h0 = &hit[0][pp[i].y>>32], *h1 = &hit[1][(uint32_t)pp[i].y];
 			g[i].x = (uint64_t)(uint32_t)mb_hit_grp(h0, a0) << 32 | (uint32_t)mb_hit_grp(h1, a1);
@@ -263,7 +285,6 @@ static void mb_pair_hits(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 		n_pp = n;
 		kfree(km, g);
 	}
-
 	ret->n_pp = n_pp;
 	if (n_pp > 0) {
 		uint64_t max = 0, max2 = 0;
@@ -661,7 +682,9 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 		double identity;
 		assert(n_hit[0] > 0 && n_hit[1] > 0);
 		identity = (double)(h[0]->mlen + h[1]->mlen) / (h[0]->blen + h[1]->blen);
-		if ((h[0]->id != h[0]->parent || h[1]->id != h[1]->parent) && score2 < score_se - opt->pen_unpair * opt->a)
+		/* Pairing away from the best unpaired placement puts that placement up
+		 * as the alternative; an ALT twin of it is the same locus and does not. */
+		if ((mb_pe_other_locus(n_hit[0], hit[0], h[0]) || mb_pe_other_locus(n_hit[1], hit[1], h[1])) && score2 < score_se - opt->pen_unpair * opt->a)
 			score2 = score_se - opt->pen_unpair * opt->a;
 		diff = paux.score - score2;
 		if (diff > paux.score + pe_bonus * opt->a - score_se2) // inspired by dragmap
@@ -809,7 +832,7 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 	}
 end_pairing:
 	if (reset_sam_pri) {
-		mb_set_sam_pri(n_hit[0], hit[0], !!(opt->flag & MB_F_PRIMARY5));
-		mb_set_sam_pri(n_hit[1], hit[1], !!(opt->flag & MB_F_PRIMARY5));
+		mb_set_sam_pri_alt(n_hit[0], hit[0], !!(opt->flag & MB_F_PRIMARY5));
+		mb_set_sam_pri_alt(n_hit[1], hit[1], !!(opt->flag & MB_F_PRIMARY5));
 	}
 }

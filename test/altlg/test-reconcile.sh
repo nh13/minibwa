@@ -38,6 +38,8 @@
 #      secondary (not supplementary) competing placements.
 #  (g) ALT twins of a kept locus do not spend the -N secondary budget, so a
 #      locus with many ALT haplotypes cannot prune a distinct near-tied locus.
+#  (i) running out of memory while grouping ends the run with an error and exit
+#      status 1; it never reports the hits ungrouped.
 #  Baseline: chrM (no .alt) — mb_any_alt gate => pass never runs => byte-identical.
 #
 # Usage: test/altlg/test-reconcile.sh [<minibwa-dir>]
@@ -386,6 +388,42 @@ h_ctl=$(primary_mapq "$HD/ctl.sam" r-h)
 [ "$h_n0" = "$h_ctl" ] \
     || fail "(h) -N 0 with the ALT twin: MAPQ=$h_n0, without it: $h_ctl -- the pruned tied locus was forgotten"
 ok "(h) -N 0: MAPQ $h_n0 with the ALT twin, as without it"
+
+# =========================================================================
+# --- case (i): running out of memory while grouping is an error ---
+# Carrying on with ungrouped hits would report wrong MAPQs and primaries with a
+# zero exit status.  The probe makes one allocation fail (see ex-group-check.c)
+# at each of the four places that keep or group ALT hits: the survival guard,
+# single-end reconciliation, reconciliation after mate rescue, and the pair
+# de-duplication.
+echo "== case (i): out of memory while grouping ALT hits =="
+MK_HAPPY="$MDIR/test/altlg/mkfixture-pe-happy.sh"
+MK_RESC="$MDIR/test/altlg/mkfixture-pe-rescue.sh"
+OD="$TMPD/oom"
+test_reads() { awk '/^@r-/{p=4} p>0{print;p--}' "$1"; }   # drop the filler pairs
+/bin/sh "$MK_REC" "$OD/se" 2>/dev/null
+/bin/sh "$MK_HAPPY" "$OD/happy" 2>/dev/null
+/bin/sh "$MK_RESC" "$OD/resc" 2>/dev/null
+for d in se happy resc; do "$MINIBWA" index "$OD/$d/ref.fa" 2>/dev/null; done
+for d in happy resc; do for r in 1 2; do test_reads "$OD/$d/reads_$r.fq" > "$OD/$d/r$r.fq"; done; done
+oom_case() { # <label> <calloc|malloc|select> <function that must report it> <idx> <reads> [<mates>]
+    label="$1"; kind="$2"; func="$3"; shift 3
+    "$EX_GROUP" "$@" > "$OD/ctl.txt" 2>/dev/null || fail "(i) $label: control run failed"
+    grep -q 'is_alt=1' "$OD/ctl.txt" || fail "(i) $label: control run has no ALT hit to group"
+    rc=0
+    "$EX_GROUP" -f "$kind" "$@" > "$OD/out.txt" 2> "$OD/err.txt" || rc=$?
+    [ "$rc" = 1 ] || fail "(i) $label: exit status $rc, expected 1 (stderr: $(cat "$OD/err.txt"))"
+    grep -qF "[E::$func] out of memory" "$OD/err.txt" \
+        || fail "(i) $label: no out-of-memory error from $func (stderr: $(cat "$OD/err.txt"))"
+    [ ! -s "$OD/out.txt" ] || fail "(i) $label: hits were reported after the failure"
+    # For pairs the failure must be in mb_pair(), after both ends were mapped.
+    [ $# -lt 3 ] || grep -q '^paired ' "$OD/err.txt" || fail "(i) $label: failed before pairing"
+    ok "(i) $label: error from $func, exit status 1, no hits"
+}
+oom_case "survival guard" select mb_select_sub "$OD/se/ref.fa" "$OD/se/reads.fq"
+oom_case "single-end" calloc mb_reconcile_alt "$OD/se/ref.fa" "$OD/se/reads.fq"
+oom_case "paired-end, after mate rescue" calloc mb_reconcile_alt "$OD/resc/ref.fa" "$OD/resc/r1.fq" "$OD/resc/r2.fq"
+oom_case "paired-end, pair de-duplication" malloc mb_pair_hits "$OD/happy/ref.fa" "$OD/happy/r1.fq" "$OD/happy/r2.fq"
 
 # =========================================================================
 # --- baseline: chrM (no .alt) — mb_any_alt gate => byte-identical ---

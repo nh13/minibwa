@@ -125,6 +125,7 @@ mb_hit_t *mb_gen_hit(void *km, uint32_t hash, int qlen, const l2b_t *l2b, int n_
 void mb_sync_high_cov(int32_t n, mb_hit_t *h);
 void mb_set_parent(void *km, float mask_level, int mask_len, int n, mb_hit_t *r, int sub_diff, int hard_mask_level);
 int32_t mb_set_sam_pri(int32_t n, mb_hit_t *r, int32_t is_primary5);
+int32_t mb_set_sam_pri_alt(int32_t n, mb_hit_t *r, int32_t is_primary5);
 void mb_hit_sort(void *km, int *n_regs, mb_hit_t *r);
 void mb_sync_hits(void *km, int n_regs, mb_hit_t *regs);
 void mb_select_sub(void *km, float pri_ratio, int min_diff, int best_n, int *n_, mb_hit_t *r,
@@ -138,6 +139,9 @@ int mb_any_alt(int n_hit, const mb_hit_t *hit);
  * footprint is in holes.  See mb_place_t. */
 mb_place_t mb_hit_place(const l2b_t *l2b, const mb_hit_t *h);
 int mb_places_colocate(const mb_place_t *a, const mb_place_t *b, int lift_tol);
+/* Print an out-of-memory error for ALT grouping and exit with status 1; does not return. */
+void mb_alt_oom(const char *func);
+/* Exits through mb_alt_oom() if its scratch memory cannot be allocated. */
 void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int sub_diff, int lift_tol);
 void mb_filter_hits(const mb_opt_t *opt, int qlen, int *n_regs, mb_hit_t *regs);
 int mb_squeeze_a(void *km, int n_regs, mb_hit_t *regs, mb_anchor_t *a);

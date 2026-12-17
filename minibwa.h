@@ -178,6 +178,15 @@ int32_t mb_tbuf_reset(mb_tbuf_t *b, int64_t max_block_size);
  * @param b          thread buffer; can be NULL
  * @param qname      query name
  *
+ * With an ALT file loaded, running out of memory while ALT hits are grouped
+ * ends the whole process without running exit handlers, since returning would
+ * report wrong mapping qualities. How it ends depends on the allocator: with a
+ * memory pool (mb_tbuf_init(0), or mb_map_batch() with b == NULL) the pool calls
+ * abort() (SIGABRT); without one an error is printed and _Exit(EXIT_FAILURE) is
+ * called.
+ * A caller that must survive this should map in a separate process. The same
+ * holds for mb_map_batch() and for pairing.
+ *
  * @return hit array
  */
 mb_hit_t *mb_map(const mb_opt_t *opt, const mb_idx_t *idx, int32_t qlen, const char *seq, int32_t mt, int32_t *n_hit, mb_tbuf_t *b, const char *qname);

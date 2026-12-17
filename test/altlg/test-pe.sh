@@ -199,11 +199,22 @@ for mb in 64 128; do
     [ "$rn" = "chrP_altI" ] || fail "(ALTPAIR) mate $mb primary on $rn, expected chrP_altI (the only concordant placement)"
 done
 ok "(ALTPAIR) both mates proper-pair primaries on chrP_altI with rescue off"
+# r-altfar pairs the same way with a long insert, so its pair score is well
+# below its single-end scores.  R1's ALT endpoint is a twin of its chrP hit, not
+# a second locus: it must not be scored as trading the chrP placement away,
+# which put R1's MAPQ at 42 instead of 60.
+for mb in 64 128; do
+    pf=$(prim_flag_mate "$TMPD/altpair.sam" r-altfar "$mb")
+    pm=$(prim_mapq_mate "$TMPD/altpair.sam" r-altfar "$mb")
+    [ -n "$pf" ] && [ "$(has_bit "$pf" 2)" = "1" ] || fail "(ALTPAIR) r-altfar mate $mb has no proper-pair primary (flag=${pf:-none})"
+    [ "$pm" = "60" ] || fail "(ALTPAIR) r-altfar mate $mb MAPQ=$pm, expected 60: the ALT twin was scored as a competing locus"
+done
+ok "(ALTPAIR) an ALT twin endpoint does not cost the pair MAPQ"
 
 # =========================================================================
 echo "[test-pe] (ALTBETTER) building fixture ..."
 BD="$TMPD/altbetter"; /bin/sh "$MK_ABETTER" "$BD" 2>/dev/null
-run_pe "$BD" "$TMPD/altbetter.sam"
+run_pe "$BD" "$TMPD/altbetter.sam" --alt-records
 echo "----- altbetter r-altbetter SAM -----"
 awk '$1=="r-altbetter"{printf "%s flag=%d %s pos=%s mapq=%s\n",$1,$2,$3,$4,$5}' "$TMPD/altbetter.sam"
 echo "-------------------------------------"

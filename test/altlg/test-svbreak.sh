@@ -48,10 +48,9 @@ alt_secondary_flag() {
 }
 
 # has_subpl <place-file> <ctg> <pri>:<st>:<rev> -> exit 0 iff the first hit on
-# <ctg> lists that sub-placement (order-independent).  The MAPQ checks alone also
-# pass if placement collapses to one interval at 200, because the coarse .alt
-# span fold-in (mb_reconcile_alt step 2b) still groups the twins; this asserts
-# the multi-interval placement itself.
+# <ctg> lists that sub-placement (order-independent).  The MAPQ checks alone say
+# only that the twins grouped somehow; this asserts the multi-interval placement
+# itself.
 has_subpl() {
     awk -v c="$2" -v want="$3" '$2==c {
         for (i = 1; i <= NF; i++) if (index($i, "subpl=") == 1) {

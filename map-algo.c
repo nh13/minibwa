@@ -575,7 +575,7 @@ static void mb_dbg_anchor(const mb_idx_t *idx, int qlen, int64_t n, const mb_anc
 	}
 }
 
-mb_hit_t *mb_map_sai(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, const char *seq0, l2b_meth_t mt, mb_sai_v *u, int32_t *n_hit_, mb_tbuf_t *b, const char *qname)
+mb_hit_t *mb_map_sai(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, const char *seq0, l2b_meth_t mt, mb_sai_v *u, uint64_t **sa, int32_t *n_hit_, mb_tbuf_t *b, const char *qname)
 {
 	const int32_t min_rechain_len = 1000;
 	const double min_rechain_ratio = 0.1;
@@ -607,7 +607,7 @@ mb_hit_t *mb_map_sai(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, con
 	// collect anchors
 	chn_pen_gap = opt->chain_gap_scale * .01 * opt->min_len;
 	if (kom_dbg_flag & MB_DBG_SEED) mb_dbg_seed(u->n, u->a, qname);
-	seed_ratio = mb_anchor(b->km, idx, u, opt->min_len, qlen, seq, mt, opt->max_occ, &v);
+	seed_ratio = mb_anchor(b->km, idx, u, sa, opt->min_len, qlen, seq, mt, opt->max_occ, &v);
 	kfree(b->km, u->a); // no longer needed
 	u->n = 0, u->a = 0;
 
@@ -687,7 +687,7 @@ mb_hit_t *mb_map(const mb_opt_t *opt, const mb_idx_t *idx, int32_t qlen, const c
 		l2b_meth_convert(mt, qlen, seq);
 	mb_seed_intv(b->km, idx->bwt, qlen, seq, opt->min_len, opt->max_sub_occ, &u);
 	kfree(b->km, seq);
-	ret = mb_map_sai(&opt_adap, idx, qlen, seq0, mt, &u, n_hit_, b, qname);
+	ret = mb_map_sai(&opt_adap, idx, qlen, seq0, mt, &u, 0, n_hit_, b, qname);
 	if (b0 == 0) mb_tbuf_destroy(b);
 	return ret;
 }
@@ -698,6 +698,8 @@ mb_hit_t **mb_map_batch(const mb_opt_t *opt, const mb_idx_t *idx, int32_t n_seq,
 	mb_hit_t **hit;
 	mb_sai_v *sai;
 	uint8_t **seq4;
+	uint64_t *sa, *sa_p;
+	int64_t n_sa = 0;
 	void *km;
 	int32_t i, j, k, sb_st, sb_len, sb_max, is_pe = !!(opt->flag & MB_F_PE), is_meth = !!(opt->flag & MB_F_METH);
 
@@ -731,6 +733,7 @@ mb_hit_t **mb_map_batch(const mb_opt_t *opt, const mb_idx_t *idx, int32_t n_seq,
 			// batch SMEM for sub-batch
 			memset(sai, 0, sb_n * sizeof(mb_sai_v));
 			mb_seed_intv_batch(km, idx->bwt, sb_n, &qlen[sb_st], seq4, opt->min_len, opt->max_sub_occ, sai);
+			sa = sa_p = mb_seed_sa(km, idx->bwt, sb_n, sai, opt->max_occ, &n_sa);
 			for (k = 0; k < sb_n; ++k) kfree(km, seq4[k]);
 
 			// map each sequence in sub-batch
@@ -739,8 +742,10 @@ mb_hit_t **mb_map_batch(const mb_opt_t *opt, const mb_idx_t *idx, int32_t n_seq,
 				mb_opt_t opt_adap;
 				l2b_meth_t mt = !is_meth? L2B_METH_NONE : !is_pe || (idx_k&1) == 0? L2B_METH_C2T : L2B_METH_G2A;
 				mb_opt_adap(opt, qlen[idx_k], &opt_adap);
-				hit[idx_k] = mb_map_sai(&opt_adap, idx, qlen[idx_k], seq[idx_k], mt, &sai[k], &n_hit[idx_k], b, qname? qname[idx_k] : 0);
+				hit[idx_k] = mb_map_sai(&opt_adap, idx, qlen[idx_k], seq[idx_k], mt, &sai[k], sa? &sa_p : 0, &n_hit[idx_k], b, qname? qname[idx_k] : 0);
 			}
+			assert(sa == 0 || sa_p == sa + n_sa);
+			kfree(km, sa);
 
 			sb_st = i;
 			sb_len = 0;

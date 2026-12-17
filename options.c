@@ -90,7 +90,7 @@ void mb_opt_adap(const mb_opt_t *opt0, int32_t len, mb_opt_t *opt)
 {
 	const int32_t min_len = 100, mid_len = 2000;
 	double a, b;
-	*opt = *opt0;
+	*opt = *opt0; // NB: max_occ must not change; mb_seed_sa() and mb_anchor() rely on that
 	if (!(opt0->flag & MB_F_ADAP)) return;
 	a = -log(0.5) / (mid_len - min_len);
 	b = exp(-a * ((len > min_len? len : min_len) - min_len));

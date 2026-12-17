@@ -43,6 +43,8 @@ static void worker_for_se_batch(void *data, long i, int tid)
 	int64_t tot;
 	int32_t n, j, k, l, p, *len;
 	uint8_t **seq, *buf;
+	uint64_t *sa, *sa_p;
+	int64_t n_sa = 0;
 	mb_sai_v *sai;
 
 	km = mb_tbuf_km(b);
@@ -73,6 +75,7 @@ static void worker_for_se_batch(void *data, long i, int tid)
 	}
 	assert(p == n);
 	mb_seed_intv_batch(km, idx->bwt, n, len, seq, opt->min_len, opt->max_sub_occ, sai);
+	sa = sa_p = mb_seed_sa(km, idx->bwt, n, sai, opt->max_occ, &n_sa);
 	kfree(km, seq);
 	kfree(km, len);
 	kfree(km, buf);
@@ -85,10 +88,12 @@ static void worker_for_se_batch(void *data, long i, int tid)
 			mb_opt_t opt_adap;
 			l2b_meth_t mt = !idx->is_meth? L2B_METH_NONE : (j&1) == 0? L2B_METH_C2T : L2B_METH_G2A;
 			mb_opt_adap(opt, t->l_seq, &opt_adap);
-			s->hit[off+j] = mb_map_sai(&opt_adap, idx, t->l_seq, t->seq, mt, &sai[p], &s->n_hit[off+j], b, t->name);
+			s->hit[off+j] = mb_map_sai(&opt_adap, idx, t->l_seq, t->seq, mt, &sai[p], sa? &sa_p : 0, &s->n_hit[off+j], b, t->name);
 			++p;
 		}
 	}
+	assert(sa == 0 || sa_p == sa + n_sa);
+	kfree(km, sa);
 	kfree(km, sai);
 	mb_tbuf_reset(b, opt->cap_kalloc);
 }

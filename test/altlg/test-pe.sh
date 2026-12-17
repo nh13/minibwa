@@ -92,7 +92,7 @@ prim_mapq_mate() { mawk -v q="$2" -v mb="$3" '$1==q { f=int($2);
 
 run_pe() { # <fixture-dir> <out.sam>
     "$MINIBWA" index "$1/ref.fa" 2>/dev/null
-    "$MINIBWA" map --outn=50 "$1/ref.fa" "$1/reads_1.fq" "$1/reads_2.fq" 2>/dev/null \
+    "$MINIBWA" map --outn=50 --alt "$1/ref.fa.alt" "$1/ref.fa" "$1/reads_1.fq" "$1/reads_2.fq" 2>/dev/null \
         | mawk '$1 !~ /^@/' > "$2"
     [ -s "$2" ] || fail "mapping produced no alignments ($1)"
 }
@@ -155,7 +155,7 @@ RD="$TMPD/resc"; /bin/sh "$MK_RESC" "$RD" 2>/dev/null
 "$MINIBWA" index "$RD/ref.fa" 2>/dev/null
 # (1) the peppered mate is rescue-only: unmapped when mapped single-end.
 mawk '/^@r-rescue/{p=4} p>0{print;p--}' "$RD/reads_2.fq" > "$RD/r2.fq"
-r2se=$("$MINIBWA" map --outn=50 "$RD/ref.fa" "$RD/r2.fq" 2>/dev/null | mawk '$1=="r-rescue/2"{print $2; exit}')
+r2se=$("$MINIBWA" map --outn=50 --alt "$RD/ref.fa.alt" "$RD/ref.fa" "$RD/r2.fq" 2>/dev/null | mawk '$1=="r-rescue/2"{print $2; exit}')
 [ -n "$r2se" ] || fail "(RESCUE) no single-end record for R2"
 [ "$(has_bit "$r2se" 4)" = "1" ] || fail "(RESCUE) R2 mapped single-end (flag=$r2se); fixture must be rescue-only"
 ok "(RESCUE) R2 is rescue-only (unmapped single-end, flag=$r2se)"
@@ -186,7 +186,7 @@ ok "(RESCUE) rescued chrP_altG hit is grouped (secondary 0x100, not a competing 
 echo "[test-pe] (ALTPAIR) building fixture ..."
 AD="$TMPD/altpair"; /bin/sh "$MK_APAIR" "$AD" 2>/dev/null
 "$MINIBWA" index "$AD/ref.fa" 2>/dev/null
-"$MINIBWA" map --rescue=0 --outn=50 "$AD/ref.fa" "$AD/reads_1.fq" "$AD/reads_2.fq" 2>/dev/null \
+"$MINIBWA" map --rescue=0 --outn=50 --alt "$AD/ref.fa.alt" "$AD/ref.fa" "$AD/reads_1.fq" "$AD/reads_2.fq" 2>/dev/null \
     | mawk '$1 !~ /^@/' > "$TMPD/altpair.sam"
 echo "----- altpair r-altpair SAM -----"
 mawk '$1=="r-altpair"{printf "%s flag=%d %s pos=%s mapq=%s\n",$1,$2,$3,$4,$5}' "$TMPD/altpair.sam"
@@ -233,7 +233,7 @@ ok "(ALTTIE) exact ties between a primary and an ALT group pair are reported on 
 echo "[test-pe] (ALTDEEP) building fixture ..."
 DD="$TMPD/altdeep"; /bin/sh "$MK_ADEEP" "$DD" 2>/dev/null
 "$MINIBWA" index "$DD/ref.fa" 2>/dev/null
-"$MINIBWA" map --rescue=0 --outn=50 "$DD/ref.fa" "$DD/reads_1.fq" "$DD/reads_2.fq" 2>/dev/null \
+"$MINIBWA" map --rescue=0 --outn=50 --alt "$DD/ref.fa.alt" "$DD/ref.fa" "$DD/reads_1.fq" "$DD/reads_2.fq" 2>/dev/null \
     | mawk '$1 !~ /^@/' > "$TMPD/altdeep.sam"
 echo "----- altdeep r-altdeep SAM -----"
 mawk '$1=="r-altdeep"{printf "%s flag=%d %s pos=%s mapq=%s\n",$1,$2,$3,$4,$5}' "$TMPD/altdeep.sam"

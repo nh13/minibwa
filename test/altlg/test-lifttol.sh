@@ -26,7 +26,7 @@ echo "[test-lifttol] building fixture ..."
 "$MINIBWA" index "$TMPD/ref.fa" 2>/dev/null
 
 run_mapq() { # <lift_tol>
-    "$MINIBWA" map --outn=50 --alt-lift-tol "$1" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null \
+    "$MINIBWA" map --outn=50 --alt-lift-tol "$1" --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null \
         | mawk '$1 !~ /^@/' > "$TMPD/t$1.sam"
     [ -s "$TMPD/t$1.sam" ] || fail "tol=$1: no alignments emitted"
     primary_mapq "$TMPD/t$1.sam" r-near
@@ -51,13 +51,13 @@ echo "== malformed --alt-lift-tol is rejected by both map and mem =="
 # values before upstream r422); assert on the diagnostic and on empty output.
 for sub in map mem; do
     for bad in 10bp abc '' -1 99999999999; do
-        "$MINIBWA" "$sub" --alt-lift-tol="$bad" "$TMPD/ref.fa" "$TMPD/reads.fq" \
+        "$MINIBWA" "$sub" --alt-lift-tol="$bad" --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" \
             > "$TMPD/bad.sam" 2> "$TMPD/bad.err" || true
         grep -q 'invalid --alt-lift-tol' "$TMPD/bad.err" \
             || fail "$sub --alt-lift-tol='$bad' was accepted (stderr: $(cat "$TMPD/bad.err"))"
         [ ! -s "$TMPD/bad.sam" ] || fail "$sub --alt-lift-tol='$bad' still emitted output"
     done
-    "$MINIBWA" "$sub" --alt-lift-tol=0 "$TMPD/ref.fa" "$TMPD/reads.fq" \
+    "$MINIBWA" "$sub" --alt-lift-tol=0 --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" \
         > "$TMPD/zero.sam" 2> "$TMPD/zero.err" || true
     ! grep -q 'invalid --alt-lift-tol' "$TMPD/zero.err" || fail "$sub rejected an explicit --alt-lift-tol=0"
     [ -s "$TMPD/zero.sam" ] || fail "$sub --alt-lift-tol=0 emitted no output"

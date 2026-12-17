@@ -42,7 +42,7 @@ echo "[test-segdup] LIFT locus is chrP POS=$LIFT_POS1; max_occ (-c) = $C"
 
 # --- RED: projection disabled ---
 echo "== RED: MB_NO_ALT_PROJECT=1 (no projection) =="
-"$MINIBWA" map --dbg-no-alt-proj -c "$C" --outn=999 "$TMPD/ref.fa" "$TMPD/reads.fq" \
+"$MINIBWA" map --dbg-no-alt-proj -c "$C" --outn=999 --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" \
     2>/dev/null > "$TMPD/red.sam"
 mawk '$1 !~ /^@/' "$TMPD/red.sam" > "$TMPD/red.body.sam"
 [ -s "$TMPD/red.body.sam" ] || fail "RED: no alignments emitted"
@@ -53,7 +53,7 @@ ok "RED: no chrP candidate at LIFT POS=$LIFT_POS1 (segdup seed subsampled out)"
 
 # --- GREEN: projection enabled (default) ---
 echo "== GREEN: projection enabled (default) =="
-"$MINIBWA" map -c "$C" --outn=999 "$TMPD/ref.fa" "$TMPD/reads.fq" \
+"$MINIBWA" map -c "$C" --outn=999 --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" \
     2>/dev/null > "$TMPD/green.sam"
 echo "  chrP POS (GREEN): $(chrP_pos_list "$TMPD/green.sam")"
 green_hit=$(has_pos "$TMPD/green.sam" "$LIFT_POS1")
@@ -85,7 +85,7 @@ alt_present=$(mawk '$1!~/^@/ && $3=="chrP_altS"{print "1"; exit}' "$TMPD/green.s
 ok "GREEN: chrP_altS ALT hit present (the projected anchor's source seed)"
 
 # Determinism: GREEN chrP POS list is stable across runs.
-"$MINIBWA" map -c "$C" --outn=999 "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/green2.sam"
+"$MINIBWA" map -c "$C" --outn=999 --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/green2.sam"
 [ "$(chrP_pos_list "$TMPD/green.sam")" = "$(chrP_pos_list "$TMPD/green2.sam")" ] \
     || fail "GREEN: chrP POS list not deterministic across runs"
 ok "GREEN: chrP POS list deterministic across runs"
@@ -107,7 +107,7 @@ printf 'chrP_alt\t0\tchrP\t201\t60\t230M\t*\t0\t0\t*\t*\n' > "$CP/ref.fa.alt"
 CP_R="$CP_M"; for s in 84 85 86 87; do CP_R="$CP_R$(gen "$s" 30)$CP_M"; done
 printf '@r-cap\n%s\n+\n%s\n' "$CP_R" "$(printf '%270s' '' | tr ' ' 'I')" > "$CP/reads.fq"
 "$MINIBWA" index "$CP/ref.fa" 2>/dev/null
-"$MINIBWA" map --dbg-alt-proj "$CP/ref.fa" "$CP/reads.fq" 2>"$CP/proj.err" >/dev/null
+"$MINIBWA" map --dbg-alt-proj --alt "$CP/ref.fa.alt" "$CP/ref.fa" "$CP/reads.fq" 2>"$CP/proj.err" >/dev/null
 cp_n=$(grep -c '^MB_PROJ	chrP	' "$CP/proj.err" || true)
 ! grep -q 'dropped_locuscap=[1-9]' "$CP/proj.err" \
     || fail "projection cap dropped a distinct query placement: $(grep MB_PROJ_CAP "$CP/proj.err")"

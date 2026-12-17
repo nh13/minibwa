@@ -44,10 +44,13 @@ structural changes anyway.
 
 Minibwa is designed for mapping short reads and accurate long reads. It does
 not support spliced alignment and has not been tuned for aligning long contigs.
-Alternate contigs are supported: when a `<idx>.alt` file sits beside the index
-it is loaded automatically and ALT hits are reconciled with their primary
-counterparts, so an ALT twin no longer collapses the primary's mapping quality.
-Pass `--no-alt` to ignore it and align exactly as if no ALT file existed.
+Alternate contigs are supported: pass the bwa-style ALT file with `--alt
+<idx>.alt` and ALT hits are reconciled with their primary counterparts, so an
+ALT copy of a locus no longer collapses the primary's mapping quality. ALT-aware
+mapping is off unless `--alt` is given; a `<idx>.alt` beside the index is not
+loaded on its own. The file must have been made against the index in use, and
+minibwa refuses one whose contig names or lengths do not match, or whose `@SQ`
+`M5` tag (when present) differs from the MD5 of that contig in the index.
 
 ### Installation
 

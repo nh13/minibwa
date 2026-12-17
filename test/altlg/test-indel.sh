@@ -41,7 +41,7 @@ echo "[test-indel] building indel fixture (.alt 75M5D75M) ..."
 "$MINIBWA" index "$TMPD/ref.fa" 2>/dev/null
 
 "$MINIBWA" map --dbg-alt-proj -c 4 --outn=999 \
-    "$TMPD/ref.fa" "$TMPD/reads.fq" 2>"$TMPD/err" >"$TMPD/sam"
+    --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>"$TMPD/err" >"$TMPD/sam"
 echo "  MB_PROJ traces:"
 grep '^MB_PROJ' "$TMPD/err" | sed 's/^/    /'; grep -q '^MB_PROJ' "$TMPD/err" || echo "    (none)"
 
@@ -55,7 +55,7 @@ mkdir -p "$TMPD/ctl"
 cp "$TMPD"/ref.fa* "$TMPD/ctl/"
 printf 'chrP_altI\t0\tchrP\t%d\t60\t150M\t*\t0\t0\t*\t*\n' "$LIFT_POS1" > "$TMPD/ctl/ref.fa.alt"
 "$MINIBWA" map --dbg-alt-proj -c 4 --outn=999 \
-    "$TMPD/ctl/ref.fa" "$TMPD/reads.fq" 2>"$TMPD/ctl.err" >/dev/null
+    --alt "$TMPD/ctl/ref.fa.alt" "$TMPD/ctl/ref.fa" "$TMPD/reads.fq" 2>"$TMPD/ctl.err" >/dev/null
 # LEFT is 75bp; the first GAP bases may match the shifted primary by chance, so
 # the run can be a couple of bases longer -- but never the whole read.
 ctl=$(mawk -v p="$LIFT_POS1" '$1=="MB_PROJ" && $2=="chrP" && $3==p && $4=="+" { l=substr($5,5)+0; if (l>=75 && l<150) c++ } END{print c+0}' "$TMPD/ctl.err")

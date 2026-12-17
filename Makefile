@@ -104,7 +104,7 @@ ksw2_extd2_sse.o: ksw2.h
 ksw2_extz2_sse.o: ksw2.h
 ksw2_ll_sse.o: ksw2.h
 kthread.o: kthread.h
-l2bit.o: kommon.h l2bit.h kseq.h
+l2bit.o: kommon.h l2bit.h md5.h kseq.h
 lchain.o: mbpriv.h minibwa.h l2bit.h bwt.h kommon.h bseq.h kalloc.h ksort.h
 libsais.o: libsais.h
 libsais64.o: libsais.h libsais64.h

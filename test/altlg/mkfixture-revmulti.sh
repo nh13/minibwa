@@ -9,7 +9,7 @@
 #                         CIGAR walks the reverse-complement of the ALT contig, so
 #                         the block coordinates need an RC->forward remap; before
 #                         the fix the two blocks were swapped.
-#   chrPhc_alt  (100bp) : two records for one ALT contig — a primary 50M @ POS
+#   chrPhc_alt  (100bp) : two records for one ALT contig — a primary 50M50S @ POS
 #                         1001 (FLAG 0) and a supplementary 50H50M @ POS 2001
 #                         (FLAG 2048).  The leading hard clip is the offset into
 #                         the ALT contig; before the fix H consumed nothing and
@@ -31,6 +31,6 @@ d="$1"; mkdir -p "$d"
 
 {
     printf 'chrPrev_alt\t16\tchrP\t201\t60\t75M2000D75M\t*\t0\t0\t*\t*\n'
-    printf 'chrPhc_alt\t0\tchrP\t1001\t60\t50M\t*\t0\t0\t*\t*\n'
+    printf 'chrPhc_alt\t0\tchrP\t1001\t60\t50M50S\t*\t0\t0\t*\t*\n'
     printf 'chrPhc_alt\t2048\tchrP\t2001\t60\t50H50M\t*\t0\t0\t*\t*\n'
 } > "$d/ref.fa.alt"

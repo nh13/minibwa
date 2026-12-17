@@ -69,7 +69,7 @@ echo "[test-projrev] 150bp SMEM SA=2 (ALT-contig + LIFT-reverse); -c 1 subsample
 # =========================================================================
 # --- RED: projection disabled ---
 echo "== RED: MB_NO_ALT_PROJECT=1 (no projection) =="
-"$MINIBWA" map --dbg-no-alt-proj -c "$C" --outn=999 "$TMPD/ref.fa" "$TMPD/reads.fq" \
+"$MINIBWA" map --dbg-no-alt-proj -c "$C" --outn=999 --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" \
     2>/dev/null > "$TMPD/red.sam"
 
 red_hit=$(has_pos "$TMPD/red.sam" "$LIFT_POS1")
@@ -84,7 +84,7 @@ ok "RED: chrP_altS alignment present (ALT seed was the sampled hit, as expected)
 # =========================================================================
 # --- GREEN: projection enabled (default) ---
 echo "== GREEN: projection enabled (default) =="
-"$MINIBWA" map -c "$C" --outn=999 "$TMPD/ref.fa" "$TMPD/reads.fq" \
+"$MINIBWA" map -c "$C" --outn=999 --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" \
     2>/dev/null > "$TMPD/green.sam"
 
 green_hit=$(has_pos "$TMPD/green.sam" "$LIFT_POS1")
@@ -125,7 +125,7 @@ alt_flag=${alt_in_green% *}; alt_mapq=${alt_in_green#* }
 ok "GREEN: chrP_altS is a secondary (FLAG=$alt_flag), not supplementary, with MAPQ 0"
 
 # Determinism: chrP POS=LIFT_POS1 MAPQ is stable across runs.
-"$MINIBWA" map -c "$C" --outn=999 "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/green2.sam"
+"$MINIBWA" map -c "$C" --outn=999 --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/green2.sam"
 green2_mapq=$(mapq_at_pos "$TMPD/green2.sam" "$LIFT_POS1")
 [ "$green2_mapq" = "$green_mapq" ] \
     || fail "GREEN: chrP POS=$LIFT_POS1 MAPQ not deterministic (run1=$green_mapq run2=$green2_mapq)"

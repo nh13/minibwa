@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <string.h>
 #include <assert.h>
 #include <stdio.h>
 #include <zlib.h>
@@ -36,11 +37,14 @@ int main(int argc, char *argv[])
 
 	mb_idx_t *idx = mb_idx_load(argv[1], 0);
 	assert(idx);
-	/* The loaders do not resolve .alt; the caller does.  This probe needs it:
+	/* The loaders never read an .alt; the caller names it.  This probe needs it:
 	 * without ALT records every hit is a plain identity placement, and the
 	 * output would look valid while testing nothing. */
-	if (mb_idx_set_alt_auto(idx, argv[1]) <= 0) {
-		fprintf(stderr, "%s: no usable ALT records in '%s.alt'\n", "ex-group-check", argv[1]);
+	char *alt_fn = (char*)malloc(strlen(argv[1]) + 5);
+	strcat(strcpy(alt_fn, argv[1]), ".alt");
+	if (mb_idx_set_alt(idx, alt_fn) <= 0) {
+		fprintf(stderr, "%s: no usable ALT records in '%s'\n", "ex-group-check", alt_fn);
+		free(alt_fn);
 		mb_idx_destroy(idx);
 		kseq_destroy(ks);
 		gzclose(f);
@@ -67,6 +71,7 @@ int main(int argc, char *argv[])
 		}
 		free(hit);
 	}
+	free(alt_fn);
 	mb_idx_destroy(idx);
 	kseq_destroy(ks);
 	gzclose(f);

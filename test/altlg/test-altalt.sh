@@ -49,7 +49,7 @@ echo "[test-altalt] building fixture ..."
 "$MINIBWA" index "$TMPD/ref.fa" 2>/dev/null
 
 echo "[test-altalt] mapping (--outn=50) ..."
-"$MINIBWA" map --outn=50 "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/full.sam"
+"$MINIBWA" map --outn=50 --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/full.sam"
 mawk '$1 !~ /^@/' "$TMPD/full.sam" > "$TMPD/aln.sam"
 [ -s "$TMPD/aln.sam" ] || fail "no alignments emitted"
 echo "----- altalt SAM -----"
@@ -108,7 +108,7 @@ printf '>chrP\n%s\n>chrP_altW\n%s\n' "$F_S" "$F_ALT" > "$FD/ref.fa"
 printf 'chrP_altW\t0\tchrP\t1\t60\t2000M\t*\t0\t0\t*\t*\n' > "$FD/ref.fa.alt"
 printf '@r-far\n%s\n+\n%s\n' "$F_X" "$(printf '%150s' '' | tr ' ' 'I')" > "$FD/reads.fq"
 "$MINIBWA" index "$FD/ref.fa" 2>/dev/null
-"$MINIBWA" map --outn=5 "$FD/ref.fa" "$FD/reads.fq" 2>/dev/null > "$FD/out.sam"
+"$MINIBWA" map --outn=5 --alt "$FD/ref.fa.alt" "$FD/ref.fa" "$FD/reads.fq" 2>/dev/null > "$FD/out.sam"
 sam_body "$FD/out.sam" | cut -f1-6
 "$EX_GROUP" "$FD/ref.fa" "$FD/reads.fq" 2>/dev/null > "$FD/grp.txt"
 cat "$FD/grp.txt"

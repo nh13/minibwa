@@ -74,7 +74,7 @@ echo "[test-output] read length = $READ_LEN; ALT contig = chrP_altA; lifted to c
 # 1. WITHOUT --alt-records: no chrP_altA record in SAM
 # ============================================================
 echo "== WITHOUT --alt-records =="
-"$MINIBWA" map "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/no-flag.sam"
+"$MINIBWA" map --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/no-flag.sam"
 alt_lines=$(mawk '$1!~/^@/ && $3=="chrP_altA"' "$TMPD/no-flag.sam" | wc -l | tr -d ' ')
 [ "$alt_lines" -eq 0 ] \
     || fail "without --alt-records: $alt_lines chrP_altA record(s) emitted (expected 0)"
@@ -84,7 +84,7 @@ ok "without --alt-records: no chrP_altA record (ALT hits suppressed by default)"
 # 2. WITH --alt-records: chrP_altA IS emitted with full-length SEQ
 # ============================================================
 echo "== WITH --alt-records =="
-"$MINIBWA" map --alt-records "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/with-flag.sam"
+"$MINIBWA" map --alt-records --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/with-flag.sam"
 
 # Check the ALT record exists
 alt_lines=$(mawk '$1!~/^@/ && $3=="chrP_altA"' "$TMPD/with-flag.sam" | wc -l | tr -d ' ')
@@ -118,7 +118,7 @@ printf '>chrS\n%s%s%s\n>chrS_alt\n%s%s%s\n' "$(gen 53 300)" "$CL_A" "$(gen 54 30
 printf 'chrS_alt\t0\tchrS\t1001\t60\t180M\t*\t0\t0\t*\t*\n' > "$CL/ref.fa.alt"
 printf '@r-clip\n%s%s\n+\n%s\n' "$CL_A" "$CL_B" "$(printf '%200s' '' | tr ' ' 'I')" > "$CL/reads.fq"
 "$MINIBWA" index "$CL/ref.fa" 2>/dev/null
-"$MINIBWA" map --alt-records "$CL/ref.fa" "$CL/reads.fq" 2>/dev/null > "$CL/out.sam"
+"$MINIBWA" map --alt-records --alt "$CL/ref.fa.alt" "$CL/ref.fa" "$CL/reads.fq" 2>/dev/null > "$CL/out.sam"
 sam_body "$CL/out.sam" | cut -f1-6
 # CIGAR query length (M/I/S/=/X) of every chrS_alt record must equal its SEQ
 # length, and SEQ must be the whole 200bp read: a hard-clipped 120H80M with an

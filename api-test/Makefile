@@ -17,22 +17,22 @@ all:$(EXE)
 	(cd ..; make libminibwa.a)
 
 mbmap-one:ex-one.c ../libminibwa.a
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ -I.. $^ -lz -lm $(LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ -I.. $^ -lz -lm -lpthread $(LIBS)
 
 mbmap-batch:ex-batch.c ../libminibwa.a
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ -I.. $^ -lz -lm $(LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ -I.. $^ -lz -lm -lpthread $(LIBS)
 
 ex-lift-check:ex-lift-check.c ../libminibwa.a
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ -I.. $^ -lz -lm $(LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ -I.. $^ -lz -lm -lpthread $(LIBS)
 
 ex-place-check:ex-place-check.c ../libminibwa.a
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ -I.. $^ -lz -lm $(LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ -I.. $^ -lz -lm -lpthread $(LIBS)
 
 ex-group-check:ex-group-check.c ../libminibwa.a
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ -I.. $^ -lz -lm $(LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ -I.. $^ -lz -lm -lpthread $(LIBS)
 
 ex-selsub-check:ex-selsub-check.c ../libminibwa.a
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ -I.. $^ -lz -lm $(LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ -I.. $^ -lz -lm -lpthread $(LIBS)
 
 clean:
 	rm -f $(EXE)

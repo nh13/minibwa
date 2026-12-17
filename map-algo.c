@@ -72,18 +72,6 @@ int mb_idx_set_alt(mb_idx_t *idx, const char *fn)
 	return l2b_set_alt(idx->l2b, fn);
 }
 
-int mb_idx_set_alt_auto(mb_idx_t *idx, const char *prefix)
-{
-	char *buf;
-	int ret;
-	if (idx == 0 || idx->l2b == 0) return -1;
-	buf = kom_calloc(char, strlen(prefix) + 5);
-	strcat(strcpy(buf, prefix), ".alt");
-	ret = l2b_set_alt(idx->l2b, buf); /* -1 (ENOENT) if absent — the common case */
-	free(buf);
-	return ret;
-}
-
 /* Reference (target) span the hit's CIGAR consumes, as a half-open interval on
  * h->tid.  Post-DP (h->p != NULL) this walks the CIGAR's reference-consuming ops
  * (M/=/X/D/N) starting at h->ts; pre-DP (h->p == NULL) it falls back to the

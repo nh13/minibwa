@@ -90,17 +90,27 @@ prim_flag_mate() { awk -v q="$2" -v mb="$3" '$1==q { f=int($2);
 prim_mapq_mate() { awk -v q="$2" -v mb="$3" '$1==q { f=int($2);
     if (int(f/256)%2==0 && int(f/2048)%2==0 && int(f/mb)%2==1) { print $5; exit } }' "$1"; }
 
-run_pe() { # <fixture-dir> <out.sam>
-    "$MINIBWA" index "$1/ref.fa" 2>/dev/null
-    "$MINIBWA" map --outn=50 "$1/ref.fa" "$1/reads_1.fq" "$1/reads_2.fq" 2>/dev/null \
-        | awk '$1 !~ /^@/' > "$2"
-    [ -s "$2" ] || fail "mapping produced no alignments ($1)"
+# map_body <out.sam> <map args...>: run `minibwa map`, fail unless it exits 0,
+# then keep the SAM body.  Filtering in a pipeline would report awk's status,
+# not the mapper's, so the raw SAM goes to a file first.
+map_body() {
+    out="$1"; shift
+    "$MINIBWA" map "$@" 2>/dev/null > "$out.raw" || fail "minibwa map $* exited nonzero"
+    awk '$1 !~ /^@/' "$out.raw" > "$out"
+    rm -f "$out.raw"
+}
+
+run_pe() { # <fixture-dir> <out.sam> [extra map args...]
+    d="$1"; o="$2"; shift 2
+    "$MINIBWA" index "$d/ref.fa" 2>/dev/null
+    map_body "$o" --outn=50 --alt "$d/ref.fa.alt" "$@" "$d/ref.fa" "$d/reads_1.fq" "$d/reads_2.fq"
+    [ -s "$o" ] || fail "mapping produced no alignments ($d)"
 }
 
 # =========================================================================
 echo "[test-pe] (HAPPY / Hook B) building fixture ..."
 HD="$TMPD/happy"; /bin/sh "$MK_HAPPY" "$HD" 2>/dev/null
-run_pe "$HD" "$TMPD/happy.sam"
+run_pe "$HD" "$TMPD/happy.sam" --alt-records
 echo "----- happy r-twin SAM -----"
 awk '$1=="r-twin"{printf "%s flag=%d %s pos=%s mapq=%s\n",$1,$2,$3,$4,$5}' "$TMPD/happy.sam"
 echo "----------------------------"
@@ -120,8 +130,13 @@ for mb in 64 128; do  # 0x40 first mate, 0x80 last mate
     [ "$pm" = "60" ] || fail "(HAPPY) mate $mb MAPQ=$pm; the ALT twin depressed it (expected 60)"
     ok "(HAPPY) mate $mb: chrP proper-pair primary, MAPQ=$pm"
 done
-# every chrP_altF twin record must be secondary (0x100).  Run the assertion in a
-# single awk that exits nonzero on the first non-secondary record; a `while read`
+# Each mate has an ALT twin record, so the secondary check below has something to
+# check, and every chrP_altF twin record must be secondary (0x100).
+for mb in 64 128; do
+    n=$(awk -v mb="$mb" '$1=="r-twin" && $3=="chrP_altF" && int($2/mb)%2==1' "$TMPD/happy.sam" | wc -l | tr -d ' ')
+    [ "$n" -ge 1 ] || fail "(HAPPY) no chrP_altF twin record for mate bit $mb"
+done
+# Run the secondary assertion in a single awk that exits nonzero on the first non-secondary record; a `while read`
 # pipeline would `exit 1` only from its subshell under /bin/sh, falsely PASSing.
 if ! awk '$1=="r-twin" && $3=="chrP_altF" && int($2/256)%2==0 { bad=1; exit } END{ exit (bad?1:0) }' "$TMPD/happy.sam"; then
     fail "(HAPPY) found chrP_altF record that is not secondary (0x100)"
@@ -155,7 +170,8 @@ RD="$TMPD/resc"; /bin/sh "$MK_RESC" "$RD" 2>/dev/null
 "$MINIBWA" index "$RD/ref.fa" 2>/dev/null
 # (1) the peppered mate is rescue-only: unmapped when mapped single-end.
 awk '/^@r-rescue/{p=4} p>0{print;p--}' "$RD/reads_2.fq" > "$RD/r2.fq"
-r2se=$("$MINIBWA" map --outn=50 "$RD/ref.fa" "$RD/r2.fq" 2>/dev/null | awk '$1=="r-rescue/2"{print $2; exit}')
+map_body "$TMPD/resc-se.sam" --outn=50 --alt "$RD/ref.fa.alt" "$RD/ref.fa" "$RD/r2.fq"
+r2se=$(awk '$1=="r-rescue/2"{print $2; exit}' "$TMPD/resc-se.sam")
 [ -n "$r2se" ] || fail "(RESCUE) no single-end record for R2"
 [ "$(has_bit "$r2se" 4)" = "1" ] || fail "(RESCUE) R2 mapped single-end (flag=$r2se); fixture must be rescue-only"
 ok "(RESCUE) R2 is rescue-only (unmapped single-end, flag=$r2se)"
@@ -186,8 +202,7 @@ ok "(RESCUE) rescued chrP_altG hit is grouped (secondary 0x100, not a competing 
 echo "[test-pe] (ALTPAIR) building fixture ..."
 AD="$TMPD/altpair"; /bin/sh "$MK_APAIR" "$AD" 2>/dev/null
 "$MINIBWA" index "$AD/ref.fa" 2>/dev/null
-"$MINIBWA" map --rescue=0 --outn=50 "$AD/ref.fa" "$AD/reads_1.fq" "$AD/reads_2.fq" 2>/dev/null \
-    | awk '$1 !~ /^@/' > "$TMPD/altpair.sam"
+map_body "$TMPD/altpair.sam" --rescue=0 --outn=50 --alt "$AD/ref.fa.alt" "$AD/ref.fa" "$AD/reads_1.fq" "$AD/reads_2.fq"
 echo "----- altpair r-altpair SAM -----"
 awk '$1=="r-altpair"{printf "%s flag=%d %s pos=%s mapq=%s\n",$1,$2,$3,$4,$5}' "$TMPD/altpair.sam"
 echo "---------------------------------"
@@ -225,6 +240,10 @@ for mb in 64 128; do
     rn=$(awk -v mb="$mb" '$1=="r-altbetter"{f=int($2); if(int(f/256)%2==0 && int(f/2048)%2==0 && int(f/mb)%2==1){print $3; exit}}' "$TMPD/altbetter.sam")
     [ "$rn" = "chrP" ] || fail "(ALTBETTER) mate $mb primary on $rn, expected chrP (the group's representative)"
 done
+for mb in 64 128; do
+    n=$(awk -v mb="$mb" '$1=="r-altbetter" && $3=="chrP_altB" && int($2/mb)%2==1' "$TMPD/altbetter.sam" | wc -l | tr -d ' ')
+    [ "$n" -ge 1 ] || fail "(ALTBETTER) no chrP_altB record for mate bit $mb"
+done
 n_altpri=$(awk '$1=="r-altbetter" && $3=="chrP_altB" && int($2/256)%2==0' "$TMPD/altbetter.sam" | wc -l | tr -d ' ')
 [ "$n_altpri" = "0" ] || fail "(ALTBETTER) $n_altpri chrP_altB record(s) not secondary"
 ok "(ALTBETTER) a better-scoring ALT pair is reported on its primary-assembly representatives"
@@ -244,8 +263,7 @@ ok "(ALTTIE) exact ties between a primary and an ALT group pair are reported on 
 echo "[test-pe] (ALTDEEP) building fixture ..."
 DD="$TMPD/altdeep"; /bin/sh "$MK_ADEEP" "$DD" 2>/dev/null
 "$MINIBWA" index "$DD/ref.fa" 2>/dev/null
-"$MINIBWA" map --rescue=0 --outn=50 "$DD/ref.fa" "$DD/reads_1.fq" "$DD/reads_2.fq" 2>/dev/null \
-    | awk '$1 !~ /^@/' > "$TMPD/altdeep.sam"
+map_body "$TMPD/altdeep.sam" --rescue=0 --outn=50 --alt "$DD/ref.fa.alt" "$DD/ref.fa" "$DD/reads_1.fq" "$DD/reads_2.fq"
 echo "----- altdeep r-altdeep SAM -----"
 awk '$1=="r-altdeep"{printf "%s flag=%d %s pos=%s mapq=%s\n",$1,$2,$3,$4,$5}' "$TMPD/altdeep.sam"
 echo "---------------------------------"
@@ -286,8 +304,7 @@ echo "[test-pe] (RESCUE-PEAK) building fixtures ..."
 /bin/sh "$MK_RPEAK" "$TMPD/rpeak" twin 2>/dev/null
 /bin/sh "$MK_RPEAK" "$TMPD/rpeak-ctl" notwin 2>/dev/null
 "$MINIBWA" index "$TMPD/rpeak-ctl/ref.fa" 2>/dev/null
-"$MINIBWA" map --outn=50 "$TMPD/rpeak-ctl/ref.fa" "$TMPD/rpeak-ctl/reads_1.fq" "$TMPD/rpeak-ctl/reads_2.fq" 2>/dev/null \
-    | awk '$1 !~ /^@/' > "$TMPD/rpeak-ctl.sam"
+map_body "$TMPD/rpeak-ctl.sam" --outn=50 "$TMPD/rpeak-ctl/ref.fa" "$TMPD/rpeak-ctl/reads_1.fq" "$TMPD/rpeak-ctl/reads_2.fq"
 run_pe "$TMPD/rpeak" "$TMPD/rpeak.sam"
 # FLAG, contig, POS, MAPQ and the md tag (dp_max - dp_max2) of each primary.
 prim_summary() { awk '$1=="r-peak" { f=int($2); if (int(f/256)%2==0 && int(f/2048)%2==0) {
@@ -296,7 +313,19 @@ prim_summary() { awk '$1=="r-peak" { f=int($2); if (int(f/256)%2==0 && int(f/204
 echo "----- rescue-peak r-peak primaries: with ALT twin / without -----"
 prim_summary "$TMPD/rpeak.sam"; echo "--"; prim_summary "$TMPD/rpeak-ctl.sam"
 echo "-----------------------------------------------------------------"
-[ -n "$(prim_summary "$TMPD/rpeak-ctl.sam")" ] || fail "(RESCUE-PEAK) the control produced no primary records"
+# Both runs must actually rescue the mate: an unmapped pair also prints a
+# summary, and two of them would compare equal.  Each mate needs a mapped
+# proper-pair primary, and the rescued mate (R2) a real md tag.
+for f in rpeak rpeak-ctl; do
+    for mb in 64 128; do
+        pf=$(prim_flag_mate "$TMPD/$f.sam" r-peak "$mb")
+        [ -n "$pf" ] && [ "$(has_bit "$pf" 4)" = "0" ] && [ "$(has_bit "$pf" 2)" = "1" ] \
+            || fail "(RESCUE-PEAK) $f: no mapped proper-pair primary for mate bit $mb (flag=${pf:-none})"
+    done
+    md=$(awk '$1=="r-peak" { f=int($2); if (int(f/128)%2==1 && int(f/256)%2==0 && int(f/2048)%2==0) {
+        for (i=12;i<=NF;i++) if (substr($i,1,5)=="md:i:") { print substr($i,6); exit } } }' "$TMPD/$f.sam")
+    [ -n "$md" ] || fail "(RESCUE-PEAK) $f: the rescued mate has no md tag"
+done
 [ "$(prim_summary "$TMPD/rpeak.sam")" = "$(prim_summary "$TMPD/rpeak-ctl.sam")" ] \
     || fail "(RESCUE-PEAK) primaries differ from the reference without the ALT twin (a lost rescue second peak shows in md; a twin counted as a second hit shows in MAPQ)"
 ok "(RESCUE-PEAK) primaries match the reference without the ALT twin, second peak included"

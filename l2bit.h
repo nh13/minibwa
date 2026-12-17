@@ -61,8 +61,31 @@ void l2b_meth_convert(l2b_meth_t mt, int64_t len, uint8_t *seq);
 
 /* Load an ALT file (SAM), set l2b_ctg_t.is_alt and populate lift[] blocks for each
  * ALT contig.  Safe to call multiple times (re-entrant: frees old lift[] first).
- * Returns the number of ALT records parsed (a contig may carry several; the
- * contig count is l2b->n_alt_ctg), or -1 on file error. */
+ *
+ * The file must have been made against this reference.  Its contig names and
+ * lengths are checked against the index: every mapped record's QNAME and RNAME
+ * must be index contigs, its CIGAR query length (M/I/S/=/X/H) must equal the
+ * ALT contig's length, its reference span must fit the primary contig, and each
+ * @SQ header line, if any, must carry SN and LN (and no tag of SN, LN or M5
+ * twice) and give an index contig with its length.  An @SQ line with M5 must also give that contig's MD5 in the
+ * index, except that a contig in which the index records ambiguous bases is
+ * only warned about (the index keeps them all as N, so it cannot reproduce the
+ * FASTA's MD5 when they are other IUPAC codes).  The index does not record a
+ * run of ambiguous bases at the very end of a contig, so a contig whose only
+ * ambiguous bases are such a run is checked as if it had none, and its M5 is
+ * refused even when it came from the same FASTA; once the reference is
+ * confirmed to match, drop M5 from that contig's @SQ line.  The MD5 is computed
+ * only for lines with M5, on up to 8 threads.  Every lift must end on a primary
+ * (non-ALT) contig.  A file that fails any of these is refused whole.  A record
+ * that is merely malformed (bad FLAG, POS or CIGAR syntax, a clip between
+ * aligned blocks, or no aligned block) is skipped.
+ *
+ * Returns the number of ALT records loaded (a contig may carry several; the
+ * contig count is l2b->n_alt_ctg), -1 on a file error or when out of memory, -2
+ * if the file does not match the index, or -3 if it is not a valid ALT file (an
+ * @SQ line without SN or LN or with a repeated SN, LN or M5, or a lift onto an
+ * ALT contig); the reason is
+ * printed to stderr.  On a negative return no ALT table is left loaded. */
 int l2b_set_alt(l2b_t *l2b, const char *fn);
 
 /* Map (alt_tid, alt_pos) to (pri_tid, pri_pos).  alt_pos is 0-based.

@@ -1,12 +1,14 @@
 #!/bin/sh
-# Integration test for Hook C UNLIFTABLE-demotion path (pe.c mb_distinct_lifted_group).
+# Integration test: an unliftable ALT hit is reported as secondary.
 #
 # MECHANISM:
-#   mb_distinct_lifted_group() returns 0 when EITHER hit is unliftable (!pa.liftable
-#   || !pb.liftable), so it falls through to NORMAL chimeric demotion.  Only two
-#   LIFTABLE hits that are genuinely distinct primary groups get the "continue" skip.
-#   An unliftable is_alt hit is NOT a protected distinct group -- shielding it would
-#   preserve a spurious competitor and wrongly affect MAPQ.
+#   R2 matches chrHC and the part of chrHC_altU that no .alt block covers, so the
+#   ALT hit has no lifted placement and cannot join the chrHC hit's liftover
+#   group.  It covers the same read bases as the chrHC hit, so it must still end
+#   up secondary to it, not supplementary.
+#
+#   This fixture does not reach the PE demotion guard (pe.c
+#   mb_distinct_lifted_group); test-pe-spared.sh covers that guard.  See (2).
 #
 # FIXTURE (mkfixture-hookc.sh):
 #   chrHC        4000bp primary
@@ -31,7 +33,7 @@
 #       mb_distinct_lifted_group return 1 for unliftable hits, or removing the
 #       guard, leaves this test green.  The guard is reached only by a
 #       self-parented hit other than the chosen endpoint's top-level hit (a
-#       split segment overlapping the endpoint); no fixture builds one.
+#       split segment overlapping the endpoint); test-pe-spared.sh builds one.
 #   (3) The primary chrHC R2 hit is a proper-pair primary with MAPQ > 0.
 #   (4) chrM PE baseline: no .alt -> byte-identical across runs.
 #
@@ -91,9 +93,11 @@ ok "chrHC primary hit: liftable=1 confirmed"
 # =========================================================================
 # (2)+(3) Run PE mapping and assert on flags/MAPQ.
 echo "[test-hookc] running PE minibwa mem ..."
-"$MINIBWA" map --outn=50 "$TMPD/fix/ref.fa" \
-    "$TMPD/fix/reads_1.fq" "$TMPD/fix/reads_2.fq" 2>/dev/null \
-    | awk '$1 !~ /^@/' > "$TMPD/pe.sam"
+# Raw SAM first: in a pipeline the status would be awk's, not the mapper's.
+"$MINIBWA" map --outn=50 --alt "$TMPD/fix/ref.fa.alt" "$TMPD/fix/ref.fa" \
+    "$TMPD/fix/reads_1.fq" "$TMPD/fix/reads_2.fq" 2>/dev/null > "$TMPD/pe.raw.sam" \
+    || fail "PE minibwa map exited nonzero"
+awk '$1 !~ /^@/' "$TMPD/pe.raw.sam" > "$TMPD/pe.sam"
 [ -s "$TMPD/pe.sam" ] || fail "PE mapping produced no alignments"
 
 echo "----- r-hookc SAM records -----"

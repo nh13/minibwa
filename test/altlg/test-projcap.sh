@@ -30,8 +30,9 @@ trap 'rm -rf "$TMPD"' EXIT
 # -c above every seed's occurrence count, so that no ALT copy is sampled away.
 proj() { # <dir> -> MB_PROJ* trace lines on stdout
     "$MINIBWA" index "$1/ref.fa" 2>/dev/null
-    "$MINIBWA" map -c 400 --dbg-alt-proj --alt "$1/ref.fa.alt" "$1/ref.fa" "$1/reads.fq" 2>&1 >/dev/null \
-        | awk '$1 ~ /^MB_PROJ/'
+    "$MINIBWA" map -c 400 --dbg-alt-proj --alt "$1/ref.fa.alt" "$1/ref.fa" "$1/reads.fq" 2>"$1/map.err" >/dev/null \
+        || fail "minibwa map exited nonzero on $1 (stderr: $(cat "$1/map.err"))"
+    awk '$1 ~ /^MB_PROJ/' "$1/map.err"
 }
 
 # =========================================================================

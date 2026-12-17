@@ -142,20 +142,26 @@ extern "C" {
 mb_idx_t *mb_idx_load(const char *prefix, int32_t is_meth);
 mb_idx_t *mb_idx_load_mmap(const char *prefix, int32_t is_meth, int preload);
 void mb_idx_destroy(mb_idx_t *idx);
-/* Load an ALT file from an explicit path.  Returns as l2b_set_alt() does:
- * the number of ALT records parsed, or -1 if the file cannot be read. */
-int mb_idx_set_alt(mb_idx_t *idx, const char *fn);
-
 /**
- * Load <prefix>.alt if it exists beside the index.
+ * Load an ALT file and turn on ALT-aware mapping for this index.
  *
- * Neither mb_idx_load() nor mb_idx_load_mmap() does this for you: the caller
- * decides, so that the two loaders cannot disagree about whether a given index
- * is ALT-aware, and so that a caller wanting stock (non-ALT) behaviour simply
- * does not call this.  Returns the number of .alt records loaded, or -1 if the
- * file is absent or unreadable -- the common case, and not an error.
+ * No index loader (mb_idx_load(), mb_idx_load_mmap() or any other) reads an
+ * .alt, and none looks for one beside the index: ALT mode is on only when the
+ * caller names the file here, so an .alt left over from another build of the
+ * reference cannot switch it on.  The file must match the index (see
+ * l2b_set_alt() for the checks); one made against a different reference is
+ * refused.
+ *
+ * Returns the number of ALT records loaded, -1 if the file cannot be read or
+ * memory runs out, -2 if it does not match the index, or -3 if it is not a
+ * valid ALT file.
+ *
+ * A call replaces the ALT table set by an earlier one, and a failed call leaves
+ * none: the earlier table is dropped before the new file is read, so mapping on
+ * is without ALT contigs until a later call succeeds.  Do not call this while
+ * another thread is mapping with the same index.
  */
-int mb_idx_set_alt_auto(mb_idx_t *idx, const char *prefix);
+int mb_idx_set_alt(mb_idx_t *idx, const char *fn);
 const char *mb_idx_ctg_name(const mb_idx_t *idx, int32_t tid);
 int64_t mb_idx_ctg_len(const mb_idx_t *idx, int32_t tid);
 

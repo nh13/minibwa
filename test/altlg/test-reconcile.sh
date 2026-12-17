@@ -73,7 +73,7 @@ echo "[test-reconcile] building reconcile fixture ..."
 "$MINIBWA" index "$TMPD/ref.fa" 2>/dev/null
 
 echo "[test-reconcile] mapping reconcile reads (--outn=50) ..."
-"$MINIBWA" map --outn=50 "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null \
+"$MINIBWA" map --outn=50 --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null \
     > "$TMPD/rec.full.sam"
 awk '$1 !~ /^@/' "$TMPD/rec.full.sam" > "$TMPD/rec.sam"
 [ -s "$TMPD/rec.sam" ] || fail "reconcile mapping: no alignments emitted"
@@ -147,7 +147,7 @@ dlt=$(( lstB - lstA )); [ "$dlt" -lt 0 ] && dlt=$(( -dlt ))
 ok "(b) altA lst=$lstA altB lst=$lstB are $dlt bp apart (> MB_LIFT_TOL=10): distinct groups"
 
 echo "[test-reconcile] mapping paralog read (--outn=50) ..."
-"$MINIBWA" map --outn=50 "$PARD/ref.fa" "$PARD/reads.fq" 2>/dev/null \
+"$MINIBWA" map --outn=50 --alt "$PARD/ref.fa.alt" "$PARD/ref.fa" "$PARD/reads.fq" 2>/dev/null \
     > "$PARD/par.full.sam"
 awk '$1 !~ /^@/' "$PARD/par.full.sam" > "$PARD/par.sam"
 [ -s "$PARD/par.sam" ] || fail "paralog mapping: no alignments emitted"
@@ -274,7 +274,7 @@ printf '>chrP\n%s%s%s%s%s\n>chrP_altX\n%s\n' \
 printf 'chrP_altX\t0\tchrP\t1451\t60\t150M\t*\t0\t0\t*\t*\n' > "$ED/ref.fa.alt"
 printf '@r-e\n%s\n+\n%s\n' "$E_X" "$(printf '%150s' '' | tr ' ' 'I')" > "$ED/reads.fq"
 "$MINIBWA" index "$ED/ref.fa" 2>/dev/null
-"$MINIBWA" map --outn=5 "$ED/ref.fa" "$ED/reads.fq" 2>/dev/null > "$ED/out.sam"
+"$MINIBWA" map --outn=5 --alt "$ED/ref.fa.alt" "$ED/ref.fa" "$ED/reads.fq" 2>/dev/null > "$ED/out.sam"
 sam_body "$ED/out.sam" | cut -f1-6
 e_pos=$(awk '$1!~/^@/{f=int($2); if(int(f/256)%2==0 && int(f/2048)%2==0){print $3":"$4; exit}}' "$ED/out.sam")
 [ "$e_pos" = "chrP:301" ] || fail "(e) SAM primary at '$e_pos', expected the exact match chrP:301"
@@ -309,7 +309,7 @@ printf '>chrP\n%s%s%s%s%s\n>chrP_altY\n%s\n' \
 printf 'chrP_altY\t0\tchrP\t301\t60\t150M\t*\t0\t0\t*\t*\n' > "$FD/ref.fa.alt"
 printf '@r-f\n%s\n+\n%s\n' "$F_X" "$(printf '%150s' '' | tr ' ' 'I')" > "$FD/reads.fq"
 "$MINIBWA" index "$FD/ref.fa" 2>/dev/null
-"$MINIBWA" map --outn=5 "$FD/ref.fa" "$FD/reads.fq" 2>/dev/null > "$FD/out.sam"
+"$MINIBWA" map --outn=5 --alt "$FD/ref.fa.alt" "$FD/ref.fa" "$FD/reads.fq" 2>/dev/null > "$FD/out.sam"
 sam_body "$FD/out.sam" | cut -f1-6,12-15
 f_pos=$(awk '$1!~/^@/{f=int($2); if(int(f/256)%2==0 && int(f/2048)%2==0){print $3":"$4; exit}}' "$FD/out.sam")
 [ "$f_pos" = "chrP:301" ] || fail "(f) SAM primary at '$f_pos', expected P1 chrP:301 (its group fits the read best)"
@@ -349,8 +349,8 @@ for k in 1 2 3 4 5 6; do
 done
 printf '@r-g\n%s\n+\n%s\n' "$G_X" "$(printf '%150s' '' | tr ' ' 'I')" > "$GD/reads.fq"
 "$MINIBWA" index "$GD/ref.fa" 2>/dev/null
-"$MINIBWA" map --outn=10 "$GD/ref.fa" "$GD/reads.fq" 2>/dev/null > "$GD/default.sam"
-"$MINIBWA" map -N 1 --outn=10 "$GD/ref.fa" "$GD/reads.fq" 2>/dev/null > "$GD/n1.sam"
+"$MINIBWA" map --outn=10 --alt "$GD/ref.fa.alt" "$GD/ref.fa" "$GD/reads.fq" 2>/dev/null > "$GD/default.sam"
+"$MINIBWA" map -N 1 --outn=10 --alt "$GD/ref.fa.alt" "$GD/ref.fa" "$GD/reads.fq" 2>/dev/null > "$GD/n1.sam"
 sam_body "$GD/n1.sam" | cut -f1-6
 g_def=$(primary_mapq "$GD/default.sam" r-g)
 g_n1=$(primary_mapq "$GD/n1.sam" r-g)

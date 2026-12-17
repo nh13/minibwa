@@ -98,6 +98,10 @@ upstream = { status = "unsubmitted" }
     assert out["merged"] == ["a", "b"]
     assert out["dropped"] == []
     assert out["version"] is None
+    assert out["heads"] == {
+        "a": run(repo, "rev-parse", "fork/feat/a"),
+        "b": run(repo, "rev-parse", "fork/feat/b"),
+    }, "every merged feature's branch sha is recorded for the ship check"
     assert out["base"] == base_sha, (
         "the release job proves a tag matches the tree it names by reading this field "
         "back out of dist-manifest.json"
@@ -129,6 +133,9 @@ upstream = { status = "unsubmitted" }
     out = json.loads(capsys.readouterr().out)
     assert out["merged"] == []
     assert out["dropped"] == [{"name": "x", "files": ["src.c"]}]
+    assert out["heads"] == {"x": run(repo, "rev-parse", "fork/feat/x")}, (
+        "a dropped feature's sha is recorded too, so a fix to it shows as a moved head"
+    )
 
 
 def test_sync_with_stamp_produces_the_expected_version_string(

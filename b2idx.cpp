@@ -318,7 +318,11 @@ extern "C" void mb_b2_sa_batch(void *km, void *b2_, int64_t n, uint64_t *a)
     if ((int64_t)coord.size() < n) coord.resize(n);
     for (int64_t i = 0; i < n; i++) {
         std::memset(&sm[i], 0, sizeof(SMEM));
+#if FMI_SEED_API_VERSION >= 3 /* k shares a word with rid; a row is below 2^SMEM_K_BITS */
+        sm[i].k_rid = smem_k_rid((int64_t)a[i], 0);
+#else
         sm[i].k = (int64_t)a[i];
+#endif
         sm[i].s = 1;
     }
     int64_t dummy = 0, id = 0;

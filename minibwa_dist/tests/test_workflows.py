@@ -790,3 +790,84 @@ def test_the_suite_timeout_fits_inside_the_job_timeout() -> None:
     assert _SUITE_TIMEOUT_S * 20 <= min(caps) * 60, (
         f"{_SUITE_TIMEOUT_S}s x 20 suites exceeds the {min(caps)}min job cap"
     )
+
+
+def _sync_pr_body(assembly: dict[str, object]) -> str:
+    """Run the sync PR step against `assembly` and return the body it sends.
+
+    The step reads a fixed `/tmp/assembly.json`; the test points it at a private
+    file instead, and substitutes the one Actions expression bash cannot parse.
+    Both substitutions are asserted, so a renamed path cannot silently send the
+    step to a stale file left behind by some earlier local run.
+    """
+    script = _run(_sync(), "assemble", "Push dist-next and open the review PR")
+    assert script.count("/tmp/assembly.json") >= 2, "the step no longer reads /tmp/assembly.json"
+    assembly_path = _mktemp_path()
+    body_path = _mktemp_path()
+    try:
+        assembly_path.write_text(json.dumps(assembly))
+        script = script.replace("/tmp/assembly.json", str(assembly_path)).replace(
+            "${{ steps.assemble.outputs.version }}", "0.7-r427-nh13.dev+abc1234"
+        )
+        assert "${{" not in script, "an Actions expression bash cannot parse is left over"
+        git_stub = """
+        case "$1" in
+          push) exit 0 ;;
+          rev-parse)
+            case "$*" in
+              *refs/remotes/origin/dist*) exit 1 ;;
+              *--short*) echo abc1234 ;;
+              *) echo abc1234abc1234abc1234abc1234abc1234abcd ;;
+            esac ;;
+          *) echo "unexpected git $*" >&2; exit 99 ;;
+        esac
+        """
+        gh_stub = f"""
+        case "$1 $2" in
+          "pr list") exit 0 ;;
+          "pr create")
+            while [ $# -gt 0 ]; do
+              if [ "$1" = "--body" ]; then printf '%s' "$2" > "{body_path}"; fi
+              shift
+            done ;;
+          *) echo "unexpected gh $*" >&2; exit 99 ;;
+        esac
+        """
+        result = _sh(script, stubs={"git": git_stub, "gh": gh_stub})
+        assert result.returncode == 0, result.stderr
+        return body_path.read_text()
+    finally:
+        assembly_path.unlink(missing_ok=True)
+        body_path.unlink(missing_ok=True)
+
+
+def test_the_sync_pr_body_names_each_feature_with_its_short_sha() -> None:
+    """The reviewer matches each feature to its fork PR's head by these shas.
+
+    Distinct-character shas pin which seven characters are shown, two dropped
+    features pin the order, and `y` -- absent from a non-empty `heads` -- pins
+    the bare-name fallback.
+    """
+    heads = {
+        "a": "0123456789abcdef0123456789abcdef01234567",
+        "b": "89abcdef0123456789abcdef0123456789abcdef",
+        "x": "fedcba9876543210fedcba9876543210fedcba98",
+        "z": "76543210fedcba9876543210fedcba9876543210",
+    }
+    body = _sync_pr_body(
+        {
+            "merged": ["a", "b"],
+            "heads": heads,
+            "dropped": [{"name": "x", "files": ["src.c"]}, {"name": "y", "files": ["src.c"]}],
+        }
+    )
+    lines = body.splitlines()
+    assert "**Merged:** a `0123456`, b `89abcde`" in lines
+    assert "**Dropped:** x `fedcba9`, y" in lines
+
+
+def test_the_sync_pr_body_renders_bare_names_without_heads() -> None:
+    """An assembly from an engine that predates `heads` must still render."""
+    lines = _sync_pr_body({"merged": ["a", "b"], "dropped": []}).splitlines()
+    assert "**Merged:** a, b" in lines
+    assert "**Dropped:** none" in lines

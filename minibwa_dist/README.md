@@ -179,6 +179,33 @@ git push --force-with-lease nh13 rerere-cache
 
 Find the offending directory by resolving the conflict correctly by hand and comparing.
 
+## What a build records: `dist-manifest.json`
+
+Every sync commits the assembly's JSON as `dist-manifest.json` on `dist-next`, so every `dist`
+commit carries a record of what it was built from:
+
+| field | holds | consumers (of this file or the run's assembly JSON) |
+|---|---|---|
+| `base` | full sha of the upstream commit the features were merged onto | release lineage guard, arm64 gate |
+| `head` | the tip after the last feature merge, before stamping and re-parenting (not a commit on `dist`) | — |
+| `version` | the dev `MB_VERSION` stamp, e.g. `0.7-r427-nh13.dev+2d3e83b` | sync PR body |
+| `merged` | names of the features that merged, in manifest order | gates (coverage), next sync's regression check |
+| `heads` | `{name: full sha}` of the branch commit each feature was built from, merged **and** dropped | sync PR body, ship checks |
+| `dropped` | `[{name, files}]`, features that would not merge and the files they conflicted in | release notes, drop issue |
+| `regressed` | features that merged in the previous `dist-next` and no longer do | — |
+
+`heads` is what tells a ship check which features changed: diff it between `dist` and the sync PR's
+head, and compare it with each branch's live tip to catch a push made after the sync ran. A dropped
+feature keeps its sha so a push that fixes the drop shows up as a moved head. Builds from before
+`heads` existed lack the field; treat it as unknown rather than empty. The sync's "nothing to ship"
+check ignores `dist-manifest.json`, so a branch push that changes no file content publishes no new
+`dist-next`, and the recorded sha stays behind the live tip until a later sync changes something.
+
+```sh
+diff <(git show nh13/dist:dist-manifest.json | jq -S .heads) \
+     <(git show nh13/dist-next:dist-manifest.json | jq -S .heads)
+```
+
 ## Releases
 
 Upstream publishes `v0.6`; we publish `v0.6-nh13.1`. Re-cutting against the same upstream version

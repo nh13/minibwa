@@ -49,6 +49,10 @@ class MergeFailed(AssemblyError):
     """`git merge` refused to start. Not a conflict, and not something to commit."""
 
 
+class BranchMoved(AssemblyError):
+    """A feature branch moved between being recorded and being merged."""
+
+
 class UnknownStopTarget(AssemblyError):
     """`--stop-at` named something the manifest does not contain."""
 
@@ -63,12 +67,24 @@ class DroppedFeature:
 
 @dataclass(frozen=True)
 class AssemblyResult:
-    """Outcome of one assembly run."""
+    """Outcome of one assembly run.
+
+    `heads` maps every feature the run attempted -- merged and dropped alike --
+    to the full sha of the branch commit it merged, or tried to merge; the run
+    fails with `BranchMoved` if a ref no longer names its recorded sha. A ship
+    check compares these against the previous build's to see which features
+    changed, and against the branches' current tips to see whether one moved
+    after the sync ran. A dropped feature's sha is kept for the same reason: it
+    names the commit that would not merge, so a push that fixes the drop is
+    visible as a moved head rather than inferred from the drop disappearing.
+    Ordered by the manifest.
+    """
 
     base: str
     head: str
     merged: tuple[str, ...]
     dropped: tuple[DroppedFeature, ...]
+    heads: dict[str, str]
 
 
 def _conflicting_files(repo: Path) -> tuple[str, ...]:
@@ -190,14 +206,20 @@ def assemble(
             f"valid names: {', '.join(names) or '(none)'}"
         )
 
-    # Report every missing branch at once. Custody is a property of the whole
-    # manifest, and fixing them one failed run at a time is a slow way to learn
-    # that a prune took three branches, not one.
-    missing = [
-        f"{remote}/{f.branch} (feature '{f.name}')"
-        for f in manifest.features
-        if not git_ok(repo, "rev-parse", "--verify", f"{remote}/{f.branch}^{{commit}}")
-    ]
+    # Resolve every branch to a commit up front, and report every missing one
+    # at once. Custody is a property of the whole manifest, and fixing them one
+    # failed run at a time is a slow way to learn that a prune took three
+    # branches, not one. The resolved shas are what `heads` records.
+    heads: dict[str, str] = {}
+    missing: list[str] = []
+    for f in manifest.features:
+        resolved = git(
+            repo, "rev-parse", "--verify", "-q", f"{remote}/{f.branch}^{{commit}}", check=False
+        )
+        if resolved.returncode == 0:
+            heads[f.name] = resolved.stdout.strip()
+        else:
+            missing.append(f"{remote}/{f.branch} (feature '{f.name}')")
     if missing:
         raise MissingBranch(
             f"missing from the fork: {', '.join(missing)} — "
@@ -217,7 +239,23 @@ def assemble(
     restore_start_ref = True
     try:
         for feature in manifest.features:
-            ok, conflicts = _try_merge(repo, feature, f"{remote}/{feature.branch}")
+            ref = f"{remote}/{feature.branch}"
+            # Merge the ref, not the recorded sha: the name is what labels the
+            # conflict markers a human reads during `--stop-at` training. Then
+            # prove the ref still names the commit `heads` records, so a ref
+            # that moved mid-run (a concurrent fetch) cannot misreport the
+            # build. Checked on the ref rather than on `HEAD^2`: a branch whose
+            # commit HEAD already contains merges as "Already up to date" with
+            # no merge commit, and `HEAD^2` would then be absent or another
+            # feature's commit.
+            ok, conflicts = _try_merge(repo, feature, ref)
+            now = stdout(repo, "rev-parse", f"{ref}^{{commit}}")
+            if now != heads[feature.name]:
+                if not ok:
+                    git(repo, "merge", "--abort", check=False)
+                raise BranchMoved(
+                    f"{ref} moved during the assembly: recorded {heads[feature.name]}, now {now}"
+                )
             if ok:
                 merged.append(feature.name)
                 continue
@@ -247,7 +285,9 @@ def assemble(
         if restore_start_ref:
             git(repo, "checkout", "-q", start_ref)
 
-    return AssemblyResult(base=base, head=head, merged=tuple(merged), dropped=tuple(dropped))
+    return AssemblyResult(
+        base=base, head=head, merged=tuple(merged), dropped=tuple(dropped), heads=heads
+    )
 
 
 def previously_merged(repo: Path, ref: str) -> frozenset[str] | None:

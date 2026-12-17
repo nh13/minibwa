@@ -246,9 +246,18 @@ jobs:
           fi
           UPSTREAM_SHA=$(git rev-parse --short master)
           UPSTREAM_FULL=$(git rev-parse master)
-          MERGED=$(jq -r '.merged | join(", ")' /tmp/assembly.json)
-          DROPPED=$(jq -r 'if (.dropped|length)==0 then "none"
-                           else [.dropped[].name]|join(", ") end' /tmp/assembly.json)
+          # Each name carries the short sha of the branch commit it was built
+          # from (`heads` in the assembly JSON), so a reviewer can match the PR
+          # against the feature PRs' heads. An assembly from an engine that
+          # predates `heads`, or a name missing from it, renders bare.
+          MERGED=$(jq -r '(.heads // {}) as $h
+                          | [.merged[] | if $h[.] then "\(.) `\($h[.][0:7])`" else . end]
+                          | join(", ")' /tmp/assembly.json)
+          DROPPED=$(jq -r '(.heads // {}) as $h
+                           | if (.dropped|length)==0 then "none"
+                             else [.dropped[].name
+                                   | if $h[.] then "\(.) `\($h[.][0:7])`" else . end]
+                                  | join(", ") end' /tmp/assembly.json)
           BODY=$(printf '%s\n' \
             "Assembled as \`${{ steps.assemble.outputs.version }}\` on upstream [\`${UPSTREAM_SHA}\`](https://github.com/lh3/minibwa/commit/${UPSTREAM_FULL})." \
             "" "**Merged:** ${MERGED}" "**Dropped:** ${DROPPED}" "" \

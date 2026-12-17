@@ -325,7 +325,7 @@ static inline int32_t max_bw_from_mm(const mb_opt_t *opt, int32_t mm)
 	return max1 > max2? max1 : max2;
 }
 
-static void mb_align_pair(void *km, const mb_opt_t *opt, int qlen, const uint8_t *qseq, int tlen, const uint8_t *tseq,
+void mb_align_pair(void *km, const mb_opt_t *opt, int qlen, const uint8_t *qseq, int tlen, const uint8_t *tseq,
 						  const int8_t *mat, int w, int end_bonus, int pen_clip, int zdrop, int ksw_flag, ksw_extz_t *ez)
 {
 	const int max_bw_adj_len = 100; // don't adjust bandwidth if sequences are too long

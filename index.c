@@ -15,6 +15,17 @@ static ko_longopt_t long_opts[] = { // common long options shared across all ind
 	{ 0, 0, 0 }
 };
 
+// reject a reference too long for the 5-byte coordinate sort keys (see mb_idx_len_ok() in mbpriv.h)
+static int mb_check_idx_len(const l2b_t *l2b, int is_meth)
+{
+	if (mb_idx_len_ok(l2b->tot_len, is_meth)) return 1;
+	if (kom_verbose >= 1)
+		fprintf(stderr, "ERROR: the reference is %llu bp long; minibwa supports at most %llu bp%s\n",
+				(unsigned long long)l2b->tot_len, (unsigned long long)((1ULL << MB_COORD_BITS) / (is_meth? 4 : 2) - 1),
+				is_meth? " with --meth" : "");
+	return 0;
+}
+
 static inline uint8_t l2b_c2t(uint8_t b) { return b == 1? 3 : b; } // C(1) -> T(3)
 static inline uint8_t l2b_g2a(uint8_t b) { return b == 2? 0 : b; } // G(2) -> A(0)
 
@@ -130,6 +141,10 @@ int main_fa2bit(int argc, char *argv[])
 	}
 	if (argc - o.ind < 2) return usage_fa2bit(stderr, seed);
 	l2b = l2b_import(argv[o.ind], seed);
+	kom_assert(l2b, "failed to read the genome FASTA.");
+	// no mb_check_idx_len() here: conversion does not use the 5-byte sort keys, and
+	// both output formats hold longer references. genbwt, index and the index
+	// loaders enforce the mapping limit.
 	if (out_pac)
 		l2b_save_pac(argv[o.ind+1], l2b, both_strand);
 	else
@@ -218,6 +233,10 @@ int main_genbwt(int argc, char *argv[])
 	if (argc - o.ind < 2) return usage_genbwt(stderr, sa_bit, n_thread);
 	l2b = l2b_load(argv[o.ind]);
 	kom_assert(l2b, "failed to open the input file.");
+	if (!mb_check_idx_len(l2b, 0)) {
+		l2b_destroy(l2b);
+		return 1;
+	}
 	bwt = mb_bwt_libsais(l2b, sa_bit, both_strand, 0, n_thread);
 	l2b_destroy(l2b);
 	mb_bwt_save(argv[o.ind+1], bwt);
@@ -303,6 +322,11 @@ int main_index(int argc, char *argv[])
 
 	l2b = l2b_import(argv[o.ind], seed);
 	kom_assert(l2b, "failed to read the genome FASTA.");
+	if (!mb_check_idx_len(l2b, is_meth)) {
+		l2b_destroy(l2b);
+		free(fn_meth_bwt); free(fn_bwt); free(fn_l2b);
+		return 1;
+	}
 	if (low_mem) {
 #ifdef USE_GPL
 		l2b_save_pac(fn_l2b, l2b, 1);

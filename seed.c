@@ -27,7 +27,7 @@ static inline void mb_smem_batch_dispatch(void *km, const mb_idx_t *idx, int32_t
 #endif
 
 #define key_sai0(a) ((a).x[0])
-// key_sai0 is an SA/BWT coordinate, bounded by the index length (< 2^40); 5 bytes suffice.
+// key_sai0 is an SA/BWT coordinate, < 2^40 by mb_idx_len_ok(); 5 bytes suffice.
 KRADIX_SORT_INIT(mb_sai0, mb_sai_t, key_sai0, 5)
 
 #define key_sais(a) ((a).size)
@@ -37,7 +37,7 @@ KRADIX_SORT_INIT(mb_sais, mb_sai_t, key_sais, 8)
 KRADIX_SORT_INIT(mb_saii, mb_sai_t, key_saii, 8)
 
 #define key_anchor(a) ((a).tpos)
-// key_anchor is a concatenated-reference coordinate, bounded by the index length (< 2^40); 5 bytes suffice.
+// key_anchor is a doubled-strand reference coordinate (< 2*tot_len), < 2^40 by mb_idx_len_ok(); 5 bytes suffice.
 KRADIX_SORT_INIT(mb_anchor, mb_anchor_t, key_anchor, 5)
 
 /***********
@@ -271,7 +271,7 @@ static void mb_anchor_project_alt(void *km, const l2b_t *l2b, int32_t qlen, mb_a
 		const l2b_ctg_t *pri_ctg;
 		int64_t qf_s;                     /* query forward start of the seed */
 		int64_t new_qpos, fold_last, new_tpos;
-		int32_t new_sid, j, c;
+		int32_t new_sid, j, c, q_len;
 		mb_anchor_t *p;
 
 		/* Gate: only ALT contigs with lift blocks project. */
@@ -281,13 +281,13 @@ static void mb_anchor_project_alt(void *km, const l2b_t *l2b, int32_t qlen, mb_a
 
 		/* Recover the ALT contig-local FORWARD span from the concatenated tpos
 		 * (inverse of process_batch's q->tpos = off*2 + len*rev + cst + len-1).
-		 * The position component is the FOLDED last base for the seed strand;
-		 * recover that fold first, then unfold per strand to a forward span.
-		 * For a reverse seed the folded last base is the forward FIRST base of
-		 * the span, so cst = len-1-fold_last; for forward it is the last base. */
-		int64_t alt_fold_last = q->tpos - alt_ctg->off * 2 - alt_ctg->len * alt_rev;
-		if (alt_fold_last < 0 || alt_fold_last >= (int64_t)alt_ctg->len) continue;
-		alt_cst = alt_rev ? (int64_t)alt_ctg->len - 1 - alt_fold_last : alt_fold_last - (q->len - 1);
+		 * l2b_intv2cid() returns cst in the FORWARD contig frame for both strands
+		 * (strand lives only in sid&1 and the len*rev half-frame shift), so once
+		 * that shift is removed the position is the forward LAST base of the span
+		 * for either strand -- do not reflect it again for a reverse seed. */
+		int64_t alt_flast = q->tpos - alt_ctg->off * 2 - alt_ctg->len * alt_rev;
+		if (alt_flast < 0 || alt_flast >= (int64_t)alt_ctg->len) continue;
+		alt_cst = alt_flast + 1 - q->len;
 		alt_clast = alt_cst + q->len - 1; /* inclusive last forward ALT base */
 		if (alt_cst < 0 || alt_clast >= (int64_t)alt_ctg->len) continue;
 
@@ -367,12 +367,15 @@ static void mb_anchor_project_alt(void *km, const l2b_t *l2b, int32_t qlen, mb_a
 		if (cap_cnt[c] >= MB_PROJ_CAP_PER_LOCUS) { ++n_drop_locuscap; continue; }
 		++cap_cnt[c];
 
-		/* Inject the native-equivalent primary anchor (flag/flt = 0 via memset). */
+		/* Inject the native-equivalent primary anchor (flag/flt = 0 via memset).
+		 * Kgrow may move v->a, leaving q dangling: read everything needed from q
+		 * before growing (q_len), and never touch q after. */
+		q_len = q->len;
 		Kgrow(km, mb_anchor_t, v->a, v->n, v->m);
 		p = &v->a[v->n++];
 		memset(p, 0, sizeof(*p));
 		p->sid  = new_sid;
-		p->len  = q->len;
+		p->len  = q_len;
 		p->qpos = (int32_t)new_qpos;
 		p->tpos = new_tpos;
 	}

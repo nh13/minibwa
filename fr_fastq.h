@@ -62,7 +62,12 @@ void fr_fastq_destroy(fr_fastq_t *p);
 /* Parse the next record into *rec.
  *   returns 1  -> a record was parsed; slices in *rec are valid until the next call
  *   returns 0  -> clean end of input
- *   returns -2 -> malformed record (matches kseq_read's -2). */
+ *   returns -2 -> malformed record (matches kseq_read's -2); as with kseq, the
+ *                 bytes kseq would have consumed are skipped, so the next call
+ *                 resumes at the following record. A byte-source error
+ *                 (fr_read_fn returning -1) also returns -2; nothing is
+ *                 skipped, and later calls keep returning -2 while the source
+ *                 keeps failing. */
 int fr_fastq_next(fr_fastq_t *p, fr_fastq_rec_t *rec);
 
 /* 1 once the byte source has signalled EOF and every buffered byte is consumed. */

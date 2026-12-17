@@ -47,6 +47,7 @@ ifeq ($(ARCH), x86_64)
 else
 	EXTD2_OBJS= ksw2_extd2_dispatch.o ksw2_extd2_ref.o
 endif
+
 # ===================== B2: compile-optional cp_occ seeding backend =========
 # `make B2=1` links b2idx.o (minibwa's seeding leaves re-expressed over
 # bwa-mem2/bwa-mem3's cp_occ FM-index) against a pre-built bwa-mem3 libbwa.a.
@@ -59,6 +60,7 @@ endif
 LINK       = $(CC)
 LINK_FLAGS = $(CFLAGS)
 B2OBJS     =
+B3_DEPS    =
 B3_LDLIBS  =
 ifeq ($(B2),1)
 	override CPPFLAGS += -DMB_HAVE_B2
@@ -110,8 +112,10 @@ endif
 	# this, so it isn't in the prototype's Makefile. Use the vendored static
 	# archive bwa-mem3 itself builds (ext/zlib-ng/build/libz-ng.a).
 	B3_ZLIBNG = $(BWAMEM3_DIR)/ext/zlib-ng/build/libz-ng.a
-	B3_LDLIBS = $(BWAMEM3_DIR)/libbwa.a $(BWAMEM3_DIR)/ext/htslib/libhts.a $(B3_LIBSAIS) \
-	            $(B3_ZLIBNG) $(B3_OMP) $(B3_FRAMEWORKS) $(B3_EXTRA)
+	# The file inputs are split out as B3_DEPS so they are also prerequisites
+	# of minibwa: rebuilding any of them in bwa-mem3 forces a relink.
+	B3_DEPS   = $(BWAMEM3_DIR)/libbwa.a $(BWAMEM3_DIR)/ext/htslib/libhts.a $(B3_LIBSAIS) $(B3_ZLIBNG)
+	B3_LDLIBS = $(B3_DEPS) $(B3_OMP) $(B3_FRAMEWORKS) $(B3_EXTRA)
 	B2OBJS = b2idx.o
 	LINK       = $(CXX)
 	# Intentionally empty (native builds use LINK_FLAGS = $(CFLAGS)): under B2=1
@@ -136,16 +140,25 @@ endif
 # no sa*-b2 regime). Record the current mode in a stamp file, rewritten only
 # when the mode actually changes; every $(CPPFLAGS) object depends on it, so a
 # mode flip refreshes the stamp's mtime and forces those objects to recompile.
+# A B2 mode also records the canonical BWAMEM3_DIR: l2bit.o and b2idx.o compile
+# against its headers, so pointing at another bwa-mem3 checkout must recompile
+# them rather than link objects built against checkout A with libbwa.a from B.
 # force_build_mode is the first target rule in the file; without an explicit
 # default goal, GNU make would otherwise silently adopt it as the thing a
 # bare `make`/`make B2=1` builds instead of `all`.
 .DEFAULT_GOAL := all
-BUILD_MODE := $(if $(filter 1,$(B2)),b2,native)
+BUILD_MODE := $(if $(filter 1,$(B2)),b2:$(abspath $(BWAMEM3_DIR)),native)
 .PHONY: force_build_mode
 force_build_mode:
 .build-mode: force_build_mode
 	@[ "$$(cat $@ 2>/dev/null)" = "$(BUILD_MODE)" ] || echo "$(BUILD_MODE)" > $@
-$(LOBJS) $(AOBJS) main.o: .build-mode
+$(LOBJS) $(AOBJS) $(B2OBJS) main.o: .build-mode
+ifeq ($(B2),1)
+l2bit.o: $(BWAMEM3_DIR)/src/bntseq.h # l2b_from_bns, compiled only under MB_HAVE_B2
+# bwa-mem3 builds these; the empty recipe stops make's .c.o rule from
+# "updating" bwa-mem3's libsais{,64}.o in place with this Makefile's flags.
+$(B3_DEPS): ;
+endif
 # ===========================================================================
 
 .SUFFIXES:.c .o
@@ -178,7 +191,7 @@ mimalloc.o:
 libminibwa.a:$(LOBJS)
 		$(AR) -csru $@ $(LOBJS)
 
-minibwa:libminibwa.a $(MALLOC_O) $(AOBJS) $(B2OBJS) main.o
+minibwa:libminibwa.a $(MALLOC_O) $(AOBJS) $(B2OBJS) $(B3_DEPS) main.o
 		# $(LIBS) (-lz ...) MUST follow $(B3_LDLIBS): static libhts.a in there needs zlib
 		# resolved after it, or the B2 link fails on undefined zlib symbols. Native builds
 		# have an empty $(B3_LDLIBS), so this is just $(LIBS) at the end as before.
@@ -189,17 +202,18 @@ minibwa:libminibwa.a $(MALLOC_O) $(AOBJS) $(B2OBJS) main.o
 # -- without them those scripts fail on a fresh checkout. Set MB_STOCK to a stock
 # minibwa to enable the no-.alt byte-identity comparisons; they are skipped without it.
 test:minibwa
-		$(MAKE) -C api-test
+		$(MAKE) -C api-test asan=$(asan)
 		@if [ -z "$$MB_STOCK" ]; then \
 			echo "NOTE: MB_STOCK unset -> the no-.alt byte-identity-vs-stock comparisons are SKIPPED."; \
 			echo "      Set MB_STOCK=<path to a stock minibwa> to exercise that invariant."; \
 		fi
-		@fail=0; for t in test/altlg/test-*.sh; do \
+		@d=$$(mktemp -d) || exit 1; fail=0; \
+		for t in test/altlg/test-*.sh; do \
 			printf '%s: ' "$$t"; \
-			if sh "$$t" > /tmp/altlg-log.$$$$ 2>&1; then echo PASS; \
-			else echo FAIL; cat /tmp/altlg-log.$$$$; fail=1; fi; \
-			rm -f /tmp/altlg-log.$$$$; \
-		done; exit $$fail
+			if sh "$$t" > "$$d/log" 2>&1; then echo PASS; \
+			else echo FAIL; cat "$$d/log"; fail=1; fi; \
+			rm -f "$$d/log"; \
+		done; rm -rf "$$d"; exit $$fail
 
 clean:
 		rm -fr *.o a.out $(PROG) *~ *.a *.dSYM .build-mode

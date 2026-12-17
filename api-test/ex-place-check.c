@@ -11,6 +11,7 @@ KSEQ_INIT(gzFile, gzread)
 /* Probe for Task 2 (mb_hit_place).  For every hit of every read it prints:
  *   <qname> <ctg> ts=<ts> te=<te> rev=<rev> is_alt=<is_alt> cg=<cigar|.> ||
  *     place: pri=<pri_ctg> lst=<lifted_st> len=<lifted_en> prev=<rev> liftable=<liftable>
+ *     subpl=<pri>:<st>:<rev>[,...]
  * so the test script can assert on the placement (pri contig name, lifted_st,
  * folded rev, liftable) without depending on internal tid numbering.
  *
@@ -68,8 +69,15 @@ int main(int argc, char *argv[])
 			saved = h->p = NULL;            /* prevent any accidental re-use */
 
 			pri_name = (pl.pri_tid >= 0) ? mb_idx_ctg_name(idx, pl.pri_tid) : "?";
-			printf("\t||\tplace:\tpri=%s\tlst=%ld\tlen=%ld\tprev=%d\tliftable=%d\n",
+			printf("\t||\tplace:\tpri=%s\tlst=%ld\tlen=%ld\tprev=%d\tliftable=%d\tsubpl=",
 				pri_name, (long)pl.lifted_st, (long)pl.lifted_en, pl.rev, pl.liftable);
+			/* Every sub-placement as <pri>:<st>:<rev>, comma-separated ('.' if none),
+			 * so a multi-block footprint can be asserted block by block. */
+			if (pl.n_subpl == 0) putchar('.');
+			for (i = 0; i < pl.n_subpl; ++i)
+				printf("%s%s:%ld:%d", i? "," : "", mb_idx_ctg_name(idx, pl.subpl[i].pri_tid),
+					(long)pl.subpl[i].st, pl.subpl[i].rev);
+			putchar('\n');
 		}
 		free(hit);
 	}

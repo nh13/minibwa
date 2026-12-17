@@ -16,6 +16,7 @@ typedef struct {
 	int64_t  pri_tid;           /* primary contig index */
 	uint64_t pri_st, pri_en;   /* half-open interval on primary contig */
 	uint8_t  rev;               /* 1 = ALT is RC-aligned to primary */
+	uint64_t max_en;            /* max alt_en over lift[0..this]; set by l2b_set_alt() after sorting */
 } l2b_lift_t;
 
 typedef struct {

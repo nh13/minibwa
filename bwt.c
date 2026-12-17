@@ -145,7 +145,8 @@ mb_bwt_t *mb_bwt_init_from_inverted_sa(const uint8_t *a, int64_t len, int64_t pr
 	bwt->data = kom_malloc(uint64_t, bwt->data_len);
 
 #ifdef LIBSAIS_OPENMP
-	nt = n_thread;
+	nt = n_thread > 0? n_thread : omp_get_max_threads(); // libsais_omp's rule for a non-positive count
+	if (nt <= 0) nt = 1;
 #else
 	nt = 1;
 #endif

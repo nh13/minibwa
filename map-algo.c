@@ -15,8 +15,8 @@ KRADIX_SORT_INIT(mb128x, mb128_t, key_128x, 8)
 // Narrowed key-width variants for radix_sort. The klib radix does one 8-bit pass
 // per key byte, so declaring the true key width skips passes over always-zero high
 // bytes. Both bounds below are structural, not workload-dependent:
-//   _b5: keys that are concatenated-reference coordinates, bounded by the index
-//        length (< 2^40, i.e. references up to ~1 Tbp).
+//   _b5: keys that are concatenated-reference coordinates, < 2^MB_COORD_BITS (2^40)
+//        because the index builders enforce mb_idx_len_ok().
 //   _b4: keys that are a non-negative int32 chain score stored in a uint64 (< 2^32).
 KRADIX_SORT_INIT(mb128x_b5, mb128_t, key_128x, 5)
 KRADIX_SORT_INIT(mb128x_b4, mb128_t, key_128x, 4)
@@ -258,7 +258,7 @@ mb_place_t mb_hit_place(const l2b_t *l2b, const mb_hit_t *h)
 		const l2b_lift_t *blk = &ctg->lift[b];
 		int64_t a_lo, a_hi;       /* clamped ALT endpoints inside the footprint */
 		int64_t p0, p1, blk_st;
-		int64_t pt0, pt1; uint64_t pp0, pp1; uint8_t rv0, rv1;
+		int64_t pt0; uint8_t rv0;
 		uint8_t blk_rev;
 
 		if ((int64_t)blk->alt_en <= fp_st || (int64_t)blk->alt_st >= fp_en)
@@ -268,9 +268,19 @@ mb_place_t mb_hit_place(const l2b_t *l2b, const mb_hit_t *h)
 		a_hi -= 1;                /* inclusive last liftable ALT base in this block */
 		if (a_hi < a_lo) continue;
 
-		if (!l2b_lift(l2b, h->tid, (uint64_t)a_lo, &pt0, &pp0, &rv0)) continue;
-		if (!l2b_lift(l2b, h->tid, (uint64_t)a_hi, &pt1, &pp1, &rv1)) continue;
-		p0 = (int64_t)pp0; p1 = (int64_t)pp1;
+		/* Project both endpoints through THIS block.  A per-endpoint l2b_lift()
+		 * would pick whichever block it finds first, and with overlapping .alt
+		 * records the two endpoints could come from different blocks -- even
+		 * different primary contigs -- yielding a coordinate neither block maps
+		 * the footprint to.  For disjoint blocks the result is the same. */
+		pt0 = blk->pri_tid; rv0 = blk->rev;
+		if (!blk->rev) {
+			p0 = (int64_t)blk->pri_st + (a_lo - (int64_t)blk->alt_st);
+			p1 = (int64_t)blk->pri_st + (a_hi - (int64_t)blk->alt_st);
+		} else {
+			p0 = (int64_t)blk->pri_en - 1 - (a_lo - (int64_t)blk->alt_st);
+			p1 = (int64_t)blk->pri_en - 1 - (a_hi - (int64_t)blk->alt_st);
+		}
 		blk_st = p0 < p1 ? p0 : p1;   /* block's representative (min) lifted start */
 
 		/* MB_MAX_SUBPL spill: a footprint over a normal .alt CIGAR overlaps only a
@@ -804,17 +814,20 @@ static inline int mb_qspan_overlap(const mb_hit_t *a, const mb_hit_t *b)
  * strand on primary, and |Δlifted_st| <= MB_LIFT_TOL).  Each group represents
  * one primary locus; an ALT twin and the primary hit it lifts onto land in the
  * SAME group.  Within a group the representative (the surviving "primary" hit,
- * parent==id) is the highest-DP-scoring member; the others become subordinates
+ * parent==id) is the highest-DP-scoring member of the group's non-ALT members,
+ * or of its ALT members if it has no non-ALT one: a non-ALT member outranks an
+ * ALT member regardless of score (step 3).  The others become subordinates
  * (parent := rep->id) so mb_set_sam_pri/mb_set_mapq treat them as secondary.
  *
  * The MAPQ-critical step is recomputing the group-scoped suboptimal fields so a
  * read's MAPQ reflects the second-best GROUP, not an ALT twin of its own locus.
  * subsc / n_sub / dp_max2 were written by the :778/:784 mb_set_parent run as
  * running maxima/accumulators; here we ZERO them on every (post-grouping)
- * representative and recompute over representatives ONLY:
- *   - dp_max2 = best OTHER-group rep dp_max whose query span overlaps this rep
+ * representative and recompute them for representatives ONLY, scoring each
+ * OTHER group by its best member whose query span overlaps this rep:
+ *   - dp_max2 = the best such group score
  *   - subsc   = that competing score
- *   - n_sub   = count of other-group reps within sub_diff of this rep
+ *   - n_sub   = count of other groups whose score is within sub_diff of this rep
  * Intra-group members contribute nothing.  A hit promoted from subordinate to
  * representative by the new grouping is zeroed too: it still carries stale
  * numbers from when it was a child under the old parent.
@@ -988,20 +1001,27 @@ void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int 
 	}
 
 	/* 4c. recompute over REPRESENTATIVES ONLY: each rep's suboptimal comes from
-	 *     other GROUPS' reps whose query span overlaps it (chimeric, i.e.
-	 *     non-overlapping, segments are not competitors).  Intra-group members
-	 *     contribute nothing because we only ever compare distinct reps. */
+	 *     every OTHER group, scored as the best member of that group whose query
+	 *     span overlaps the rep (chimeric, i.e. non-overlapping, segments are not
+	 *     competitors).  A group's reporting representative is its non-ALT
+	 *     member, which can score below an ALT twin in the same group; the read
+	 *     fits that locus as well as the group's best member, so competition uses
+	 *     the best member.  Each group counts once toward n_sub however many of
+	 *     its members overlap, and intra-group members contribute nothing. */
 	for (i = 0; i < n_hit; ++i) {
 		mb_hit_t *ri = &hit[i];
 		if (rep[grp[i]] != i) continue;            /* ri is a representative */
 		for (j = 0; j < n_hit; ++j) {
-			mb_hit_t *rj;
-			int32_t sj;
-			if (rep[grp[j]] != j) continue;        /* rj is a representative */
+			int32_t sj = 0, k, found = 0;
+			if (rep[grp[j]] != j) continue;        /* j stands for its group */
 			if (grp[j] == grp[i]) continue;        /* same group: not a competitor */
-			rj = &hit[j];
-			if (!mb_qspan_overlap(ri, rj)) continue;
-			sj = mb_hit_dpscore(rj);
+			for (k = 0; k < n_hit; ++k) {
+				int32_t sk;
+				if (grp[k] != grp[j] || !mb_qspan_overlap(ri, &hit[k])) continue;
+				sk = mb_hit_dpscore(&hit[k]);
+				if (!found || sk > sj) sj = sk, found = 1;
+			}
+			if (!found) continue;                  /* no member overlaps ri */
 			if (sj > ri->subsc) ri->subsc = sj;
 			if (ri->p) {
 				if (sj > ri->p->dp_max2) ri->p->dp_max2 = sj;

@@ -10,10 +10,11 @@
 # The fixture's ALT contig lifts to the primary with a 5bp deletion (.alt CIGAR
 # 75M5D75M); the read's full-length SMEM spans that deletion, so its lifted span
 # is 5bp longer than the seed.  Asserted via the MB_PROJ_TRACE probe seam:
+#   * a length-preserving control (150M) DOES project the full-length seed, so
+#     an inactive projection cannot pass the rejection check;
 #   * the full-length spanning seed (len=150) produces NO projected anchor;
-#   * every projected anchor that IS emitted has len equal to its lifted span
-#     length (len-preserving) -- the probe prints the projected POS and len, and
-#     we re-derive the span length from the contig and require it to match.
+#   * the read is still recovered on the primary at the LIFT locus, with the
+#     5bp deletion in its CIGAR (SAM, not the probe).
 #
 # Without Fix 3 the spanning seed would project (a len-150 anchor at a 155bp span);
 # this is demonstrated in the task report by toggling the guard.
@@ -39,7 +40,20 @@ echo "[test-indel] building indel fixture (.alt 75M5D75M) ..."
 "$MINIBWA" map --dbg-alt-proj -c 4 --outn=999 \
     "$TMPD/ref.fa" "$TMPD/reads.fq" 2>"$TMPD/err" >"$TMPD/sam"
 echo "  MB_PROJ traces:"
-grep '^MB_PROJ' "$TMPD/err" | sed 's/^/    /' || echo "    (none)"
+grep '^MB_PROJ' "$TMPD/err" | sed 's/^/    /'; grep -q '^MB_PROJ' "$TMPD/err" || echo "    (none)"
+
+# 0) Control: the same read and contigs with a length-PRESERVING .alt (150M)
+#    must project the full-length seed to the LIFT locus.  Without this, an
+#    empty trace -- projection never running -- would satisfy check 1.
+mkdir -p "$TMPD/ctl"
+cp "$TMPD"/ref.fa* "$TMPD/ctl/"
+printf 'chrP_altI\t0\tchrP\t%d\t60\t150M\t*\t0\t0\t*\t*\n' "$LIFT_POS1" > "$TMPD/ctl/ref.fa.alt"
+"$MINIBWA" map --dbg-alt-proj -c 4 --outn=999 \
+    "$TMPD/ctl/ref.fa" "$TMPD/reads.fq" 2>"$TMPD/ctl.err" >/dev/null
+ctl=$(mawk -v p="$LIFT_POS1" '$1=="MB_PROJ" && $2=="chrP" && $3==p && $4=="+" && $5=="len=150"{c++} END{print c+0}' "$TMPD/ctl.err")
+[ "$ctl" -ge 1 ] \
+    || fail "control (150M .alt): the full-length seed did not project to chrP:$LIFT_POS1 -- projection is not running, so check 1 would pass vacuously"
+ok "control (150M .alt): full-length seed projected to chrP:$LIFT_POS1 (+)"
 
 # 1) The full-length spanning seed (len=150) must NOT have projected.
 span=$(mawk '$1=="MB_PROJ" && $5=="len=150"{print; c++} END{print "COUNT="c+0}' "$TMPD/err" | sed -n 's/^COUNT=//p')
@@ -48,11 +62,12 @@ span=$(mawk '$1=="MB_PROJ" && $5=="len=150"{print; c++} END{print "COUNT="c+0}' 
 ok "indel-spanning seed (len=150) NOT projected (length-changing lift rejected)"
 
 # 2) The read is still placed on the primary via the normal .alt path: a chrP
-#    record with a deletion in its CIGAR, anchored at the LIFT locus region.
-del_rec=$(mawk -v p="$LIFT_POS1" '$1!~/^@/ && $3=="chrP" && $6~/D/{print "1"; exit}' "$TMPD/sam")
+#    record at the LIFT locus whose CIGAR carries exactly the 5bp deletion
+#    (its position within the read may shift: the deletion is left-aligned).
+del_rec=$(mawk -v p="$LIFT_POS1" '$1!~/^@/ && $3=="chrP" && $4==p && $6~/^[0-9]+M5D[0-9]+M$/{print "1"; exit}' "$TMPD/sam")
 [ "${del_rec:-0}" = "1" ] \
-    || fail "no chrP record with a deletion CIGAR -- fixture did not exercise an indel-spanning placement"
-ok "read still placed on chrP across the deletion via the normal .alt path (CIGAR contains D)"
+    || fail "no chrP record at POS=$LIFT_POS1 with a single 5bp deletion -- the indel-spanning read was not recovered at the LIFT locus"
+ok "read recovered on chrP at POS=$LIFT_POS1 across the 5bp deletion via the normal .alt path"
 
 echo "[test-indel] PASS"
 exit 0

@@ -339,7 +339,7 @@ static inline int32_t max_bw_from_mm(const mb_opt_t *opt, int32_t mm)
  *
  * @return 1 if such an insertion exists, 0 otherwise
  */
-static int mb_end_ins_by_bonus(int n_cigar, const uint32_t *cigar, int step, const uint8_t *qseq, const uint8_t *tseq, int qi, int ti, const int8_t *mat, int q, int e, int q2, int e2)
+int mb_end_ins_by_bonus(int n_cigar, const uint32_t *cigar, int step, const uint8_t *qseq, const uint8_t *tseq, int qi, int ti, const int8_t *mat, int q, int e, int q2, int e2)
 {
 	int k, l, s = 0;
 	for (k = step > 0? 0 : n_cigar - 1; k >= 0 && k < n_cigar; k += step) {
@@ -386,7 +386,7 @@ static int64_t mb_ext_tspan(const mb_opt_t *opt, int64_t l, int64_t qspan, int64
 	return tspan;
 }
 
-static void mb_align_pair(void *km, const mb_opt_t *opt, int qlen, const uint8_t *qseq, int tlen, const uint8_t *tseq,
+void mb_align_pair(void *km, const mb_opt_t *opt, int qlen, const uint8_t *qseq, int tlen, const uint8_t *tseq,
 						  const int8_t *mat, int w, int end_bonus, int pen_clip, int zdrop, int ksw_flag, ksw_extz_t *ez)
 {
 	const int max_bw_adj_len = 100; // don't adjust bandwidth if sequences are too long

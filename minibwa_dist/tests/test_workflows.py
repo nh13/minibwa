@@ -790,3 +790,162 @@ def test_the_suite_timeout_fits_inside_the_job_timeout() -> None:
     assert _SUITE_TIMEOUT_S * 20 <= min(caps) * 60, (
         f"{_SUITE_TIMEOUT_S}s x 20 suites exceeds the {min(caps)}min job cap"
     )
+
+
+# The dist-next commit the sync PR step publishes in `_sync_pr_body`; distinct
+# from every other sha the stubs hand out, so the marker can only come from it.
+_CANDIDATE = "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00"
+
+
+def _sync_pr_body(assembly: dict[str, object]) -> str:
+    """Run the sync PR step against `assembly` and return the body it sends.
+
+    The step reads a fixed `/tmp/assembly.json`; the test points it at a private
+    file instead, and substitutes the one Actions expression bash cannot parse.
+    Both substitutions are asserted, so a renamed path cannot silently send the
+    step to a stale file left behind by some earlier local run.
+    """
+    script = _run(_sync(), "assemble", "Push dist-next and open the review PR")
+    assert script.count("/tmp/assembly.json") >= 2, "the step no longer reads /tmp/assembly.json"
+    assembly_path = _mktemp_path()
+    body_path = _mktemp_path()
+    try:
+        assembly_path.write_text(json.dumps(assembly))
+        script = script.replace("/tmp/assembly.json", str(assembly_path)).replace(
+            "${{ steps.assemble.outputs.version }}", "0.7-r427-nh13.dev+abc1234"
+        )
+        assert "${{" not in script, "an Actions expression bash cannot parse is left over"
+        git_stub = """
+        case "$1" in
+          push) exit 0 ;;
+          rev-parse)
+            case "$*" in
+              *refs/remotes/origin/dist*) exit 1 ;;
+              *dist-next*) echo "$CANDIDATE_SHA" ;;
+              *--short*) echo abc1234 ;;
+              *) echo abc1234abc1234abc1234abc1234abc1234abcd ;;
+            esac ;;
+          *) echo "unexpected git $*" >&2; exit 99 ;;
+        esac
+        """
+        gh_stub = f"""
+        case "$1 $2" in
+          "pr list") exit 0 ;;
+          "pr create")
+            while [ $# -gt 0 ]; do
+              if [ "$1" = "--body" ]; then printf '%s' "$2" > "{body_path}"; fi
+              shift
+            done ;;
+          *) echo "unexpected gh $*" >&2; exit 99 ;;
+        esac
+        """
+        result = _sh(
+            script,
+            stubs={"git": git_stub, "gh": gh_stub},
+            extra_env={"CANDIDATE_SHA": _CANDIDATE},
+        )
+        assert result.returncode == 0, result.stderr
+        return body_path.read_text()
+    finally:
+        assembly_path.unlink(missing_ok=True)
+        body_path.unlink(missing_ok=True)
+
+
+def test_the_sync_pr_body_names_each_feature_with_its_short_sha() -> None:
+    """The reviewer matches each feature to its fork PR's head by these shas.
+
+    Distinct-character shas pin which seven characters are shown, two dropped
+    features pin the order, and `y` -- absent from a non-empty `heads` -- pins
+    the bare-name fallback.
+    """
+    heads = {
+        "a": "0123456789abcdef0123456789abcdef01234567",
+        "b": "89abcdef0123456789abcdef0123456789abcdef",
+        "x": "fedcba9876543210fedcba9876543210fedcba98",
+        "z": "76543210fedcba9876543210fedcba9876543210",
+    }
+    body = _sync_pr_body(
+        {
+            "merged": ["a", "b"],
+            "heads": heads,
+            "dropped": [{"name": "x", "files": ["src.c"]}, {"name": "y", "files": ["src.c"]}],
+        }
+    )
+    lines = body.splitlines()
+    assert "**Merged:** a `0123456`, b `89abcde`" in lines
+    assert "**Dropped:** x `fedcba9`, y" in lines
+
+
+def test_the_sync_pr_body_renders_bare_names_without_heads() -> None:
+    """An assembly from an engine that predates `heads` must still render."""
+    lines = _sync_pr_body({"merged": ["a", "b"], "dropped": []}).splitlines()
+    assert "**Merged:** a, b" in lines
+    assert "**Dropped:** none" in lines
+
+
+def _ship_guarded(body: str, head_sha: str) -> tuple[subprocess.CompletedProcess[str], str]:
+    """Run the ship job's body check and its force-push, in order, as Actions
+    would: a failing check ends the job before the push step runs.
+
+    Returns the result and the `git` argv the stub saw, so "refused" is
+    asserted as "nothing was pushed", not just as a nonzero exit.
+    """
+    guard = _run(_ship(), "ship", "Check the PR body describes this head")
+    push = _run(_ship(), "ship", "Force-update dist")
+    log = _mktemp_path()
+    try:
+        result = _sh(
+            f"{guard}\n{push}",
+            stubs={"git": f'echo "$*" >> "{log}"'},
+            extra_env={"HEAD_SHA": head_sha, "PR_BODY": body},
+        )
+        return result, log.read_text()
+    finally:
+        log.unlink(missing_ok=True)
+
+
+def test_ship_pushes_the_candidate_the_sync_pr_body_names() -> None:
+    """The body the sync writes must let ship push the head it describes.
+
+    Round trip: the body comes from the real sync step, so a sync that stops
+    writing the marker fails here, not only a ship that stops reading it.
+    """
+    body = _sync_pr_body({"merged": ["a"], "dropped": []})
+    assert f"<!-- candidate: {_CANDIDATE} -->" in body.splitlines()
+    assert f"`{_CANDIDATE[:7]}`" in body, "the candidate's short sha must be visible"
+    result, pushed = _ship_guarded(body, _CANDIDATE)
+    assert result.returncode == 0, result.stderr
+    assert f"push --force origin {_CANDIDATE}:refs/heads/dist" in pushed, pushed
+    # A body edited in the web UI comes back with CRLF line endings.
+    crlf, crlf_pushed = _ship_guarded(body.replace("\n", "\r\n"), _CANDIDATE)
+    assert crlf.returncode == 0, crlf.stderr
+    assert f"{_CANDIDATE}:refs/heads/dist" in crlf_pushed, crlf_pushed
+
+
+def test_ship_refuses_a_body_that_describes_another_candidate() -> None:
+    """The sync pushes `dist-next` before it rewrites the body, so a head can
+    sit under the previous candidate's description. Shipping it would publish
+    a tree whose feature shas nobody saw."""
+    body = _sync_pr_body({"merged": ["a"], "dropped": []})
+    newer = "5eed00005eed00005eed00005eed00005eed0000"
+    result, pushed = _ship_guarded(body, newer)
+    assert result.returncode != 0, "a stale body must refuse the ship"
+    assert pushed == "", f"nothing may be pushed on a refusal: {pushed!r}"
+    assert _CANDIDATE[:7] in result.stderr and newer[:7] in result.stderr, result.stderr
+    assert "distro-sync" in result.stderr, "the refusal must say how to recover"
+
+
+def test_ship_refuses_a_body_without_exactly_one_candidate_marker() -> None:
+    """A body from a sync that predates the marker, or a hand-edited one with
+    the marker removed or duplicated, cannot be bound to a head: refuse."""
+    marker = f"<!-- candidate: {_CANDIDATE} -->"
+    for body in (
+        "**Merged:** a\n**Dropped:** none",
+        f"`{marker}`",
+        f"<!-- candidate: {_CANDIDATE[:7]} -->",
+        f"{marker}\n{marker}",
+    ):
+        result, pushed = _ship_guarded(body, _CANDIDATE)
+        assert result.returncode != 0, f"body {body!r} must refuse the ship"
+        assert pushed == "", f"nothing may be pushed on a refusal: {pushed!r}"
+        assert "distro-sync" in result.stderr, result.stderr

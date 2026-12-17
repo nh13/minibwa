@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+import minibwa_dist.assemble as assemble_module
 from minibwa_dist.assemble import (
     MergeFailed,
     MissingBranch,
@@ -156,6 +157,11 @@ def test_rerere_replays_a_recorded_resolution(repo: Path) -> None:
     # Second pass: same pre-image, so rerere replays it and the feature merges.
     second = assemble(repo, manifest, "master", "dist-next", remote="fork")
     assert second.merged == ("x",)
+    assert (
+        second.heads["x"]
+        == run(repo, "rev-parse", "fork/feat/x")
+        == run(repo, "rev-parse", "dist-next^2")
+    ), "a rerere hit commits the merge itself; it must still record the merged commit"
     assert second.dropped == ()
 
 
@@ -337,6 +343,173 @@ def test_the_result_records_the_commit_the_build_was_assembled_from(repo: Path) 
 
     assert result.base == expected
     assert result.head != expected, "the assembly tip is not the base it was built on"
+
+
+def test_heads_record_the_fork_sha_of_every_merged_and_dropped_feature(repo: Path) -> None:
+    """A ship check diffs these against the last build and the live branches.
+
+    Dropped features are recorded too: the sha names the commit that would not
+    merge, so a push that fixes the drop shows up as a moved head. The sha comes
+    from the remote namespace, never a drifted local branch of the same name.
+    """
+    branch_touching(repo, "feat/ok", "ok.c", "ok\n")
+    conflicting_branch(repo, "feat/x")
+    run(repo, "checkout", "-q", "feat/ok")
+    commit_file(repo, "ok.c", "STALE LOCAL\n", "local drift the fork never saw")
+    run(repo, "checkout", "-q", "master")
+    manifest = Manifest(features=(_feature("x", "feat/x"), _feature("ok", "feat/ok")), withdrawn=())
+
+    result = assemble(repo, manifest, "master", "dist-next", remote="fork")
+
+    assert result.merged == ("ok",)
+    assert [d.name for d in result.dropped] == ["x"]
+    assert result.heads == {
+        "x": run(repo, "rev-parse", "fork/feat/x"),
+        "ok": run(repo, "rev-parse", "fork/feat/ok"),
+    }
+    assert list(result.heads) == ["x", "ok"], "heads are in manifest order"
+    assert result.heads["ok"] != run(repo, "rev-parse", "feat/ok")
+
+
+def test_the_recorded_head_is_the_commit_that_was_merged(repo: Path) -> None:
+    """The record is only useful if it names what is actually in the build."""
+    branch_touching(repo, "feat/a", "a.c", "a\n")
+    manifest = Manifest(features=(_feature("a", "feat/a"),), withdrawn=())
+
+    result = assemble(repo, manifest, "master", "dist-next", remote="fork")
+
+    assert run(repo, "rev-parse", "dist-next^2") == result.heads["a"]
+
+
+def test_a_branch_that_moves_mid_assembly_still_merges_the_recorded_commit(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`heads` is resolved before the merges, and the merge reads that commit, not
+    the ref: a fetch that moves the ref in between cannot change what is built,
+    so the record names the build's input by construction. Re-reading the ref
+    afterwards could not prove that: a ref moved away and back passes the check.
+    """
+    branch_touching(repo, "feat/a", "a.c", "a\n")
+    recorded = run(repo, "rev-parse", "fork/feat/a")
+    run(repo, "checkout", "-q", "feat/a")
+    moved = commit_file(repo, "a.c", "a, pushed later\n", "a moves")
+    run(repo, "checkout", "-q", "master")
+    manifest = Manifest(features=(_feature("a", "feat/a"),), withdrawn=())
+    real_try_merge = assemble_module._try_merge
+
+    def fetch_then_merge(repo_: Path, feature: Feature, ref: str) -> tuple[bool, tuple[str, ...]]:
+        run(repo_, "update-ref", "refs/remotes/fork/feat/a", moved)
+        return real_try_merge(repo_, feature, ref)
+
+    monkeypatch.setattr("minibwa_dist.assemble._try_merge", fetch_then_merge)
+    result = assemble(repo, manifest, "master", "dist-next", remote="fork")
+
+    assert result.merged == ("a",)
+    assert result.heads == {"a": recorded}
+    assert run(repo, "rev-parse", "dist-next^2") == recorded
+    assert run(repo, "show", "dist-next:a.c") == "a"
+    assert run(repo, "rev-parse", "--abbrev-ref", "HEAD") == "master"
+
+
+def test_a_dropped_branch_whose_ref_moves_or_vanishes_is_still_aborted_cleanly(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dropped feature's recorded sha is the commit that was tried, and nothing
+    after a conflicting merge reads the ref again: a prune that deletes it there
+    must not skip the abort and strand the caller on a conflicted `dist-next`.
+    """
+    conflicting_branch(repo, "feat/x")
+    run(repo, "checkout", "-q", "-b", "feat/y", "master~1")
+    commit_file(repo, "src.c", "line1\nYOURS\n", "y edits line2")
+    run(repo, "checkout", "-q", "master")
+    run(repo, "update-ref", "refs/remotes/fork/feat/y", "feat/y")
+    recorded = {b: run(repo, "rev-parse", f"fork/feat/{b}") for b in ("x", "y")}
+    run(repo, "checkout", "-q", "feat/x")
+    moved = commit_file(repo, "other.c", "x, pushed later\n", "x moves")
+    run(repo, "checkout", "-q", "master")
+    manifest = Manifest(features=(_feature("x", "feat/x"), _feature("y", "feat/y")), withdrawn=())
+    real_try_merge = assemble_module._try_merge
+
+    def merge_then_move(repo_: Path, feature: Feature, ref: str) -> tuple[bool, tuple[str, ...]]:
+        result = real_try_merge(repo_, feature, ref)
+        if feature.name == "x":
+            run(repo_, "update-ref", "refs/remotes/fork/feat/x", moved)
+        else:
+            run(repo_, "update-ref", "-d", "refs/remotes/fork/feat/y")
+        return result
+
+    monkeypatch.setattr("minibwa_dist.assemble._try_merge", merge_then_move)
+    result = assemble(repo, manifest, "master", "dist-next", remote="fork")
+
+    assert [d.name for d in result.dropped] == ["x", "y"]
+    assert result.heads == recorded
+    assert run(repo, "rev-parse", "--abbrev-ref", "HEAD") == "master"
+    assert run(repo, "status", "--porcelain") == "", "the conflicted merge must be aborted"
+
+
+def test_training_conflict_markers_name_the_branch(repo: Path) -> None:
+    """The merge reads a pinned ref, not the bare sha, so the markers a human
+    resolves during `--stop-at` still say which branch the hunk came from.
+    The pins do not outlive the run.
+    """
+    conflicting_branch(repo, "feat/x")
+    manifest = Manifest(features=(_feature("x", "feat/x"),), withdrawn=())
+
+    with pytest.raises(TrainingStop):
+        assemble(repo, manifest, "master", "dist-next", remote="fork", stop_at="x")
+
+    conflicted = "\n".join(
+        (repo / f).read_text() for f in run(repo, "diff", "--name-only", "--diff-filter=U").split()
+    )
+    assert ">>>>>>> " in conflicted
+    assert "fork/feat/x" in conflicted.split(">>>>>>> ", 1)[1].splitlines()[0]
+    assert run(repo, "for-each-ref", "refs/minibwa-dist/") == ""
+
+
+def test_pins_are_private_to_the_run(repo: Path) -> None:
+    """Pins live under a per-run namespace, so a concurrent assembly in another
+    worktree of the same repository, or a pin a killed run left behind, can
+    neither move nor clash with this run's. A stale `<remote>/feat/a` pin would
+    make `<remote>/feat/a/b` a directory/file conflict in a shared namespace.
+    """
+    branch_touching(repo, "feat/a/b", "ab.c", "ab\n")
+    run(repo, "update-ref", "refs/minibwa-dist/fork/feat/a", "master")
+    manifest = Manifest(features=(_feature("ab", "feat/a/b"),), withdrawn=())
+
+    result = assemble(repo, manifest, "master", "dist-next", remote="fork")
+
+    assert result.merged == ("ab",)
+    assert run(repo, "for-each-ref", "--format=%(refname)", "refs/minibwa-dist/") == (
+        "refs/minibwa-dist/fork/feat/a"
+    ), "only the stale pin is left; this run's are gone"
+
+
+def test_a_branch_the_build_already_contains_still_merges(repo: Path) -> None:
+    """`git merge` of a contained commit is "Already up to date" and makes no
+    merge commit, so nothing may assume `HEAD^2` exists or names this feature.
+    Covers a branch with no commits of its own and a stacked child whose
+    commits an earlier feature already brought in.
+    """
+    branch_touching(repo, "feat/parent", "parent.c", "parent\n")
+    run(repo, "update-ref", "refs/remotes/fork/feat/empty", "master")
+    run(repo, "update-ref", "refs/remotes/fork/feat/child", "feat/parent")
+    manifest = Manifest(
+        features=(
+            _feature("empty", "feat/empty"),
+            _feature("parent", "feat/parent"),
+            _feature("child", "feat/child"),
+        ),
+        withdrawn=(),
+    )
+
+    result = assemble(repo, manifest, "master", "dist-next", remote="fork")
+
+    assert result.merged == ("empty", "parent", "child")
+    assert result.heads == {
+        "empty": run(repo, "rev-parse", "master"),
+        "parent": run(repo, "rev-parse", "fork/feat/parent"),
+        "child": run(repo, "rev-parse", "fork/feat/parent"),
+    }
 
 
 def test_stamp_dev_version_rewrites_only_the_version_line(repo: Path) -> None:

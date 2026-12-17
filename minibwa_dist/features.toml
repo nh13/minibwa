@@ -313,6 +313,18 @@ negative = "align the chrM fixture (151 bp pairs, sr mode); SAM must be byte-ide
 summary = "score the inverted segment of a long read with log gaps, as mb_align1() does, and drop an INV hit covered by a regular hit on the same strand"
 upstream = { status = "unsubmitted" }
 
+# Independent mate-rescue follow-up; the upstream-bound branch stays one line.
+[[feature]]
+name = "mate-rescue-log-gap"
+branch = "fix/mate-rescue-log-gap"
+required = false
+output = "conditional"
+condition = "mate rescue produces a gapped alignment for a read in long-read (non-sr) mode"
+negative = "align the chrM fixture (151 bp pairs, sr mode); SAM must be byte-identical to stock"
+tests = "test/mate-rescue-log-gap"
+summary = "use the rescued read's mode for maximum-segment gap rescoring, matching regular alignment"
+upstream = { status = "unsubmitted" }
+
 # --- the hub: touches 9 shared files, merges last, never blocks the build ---
 [[feature]]
 name = "alt-liftgroup"

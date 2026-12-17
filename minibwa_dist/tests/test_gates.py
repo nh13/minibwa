@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from minibwa_dist.gates import GateResult, run_feature_suites, run_gates, sam_digest
-from minibwa_dist.manifest import Feature, Manifest, Upstream
+from minibwa_dist.manifest import Feature, Manifest, Upstream, load_manifest
 from minibwa_dist.tests.conftest import stub_aligner
 
 
@@ -287,6 +287,18 @@ def _with_tests(name: str, tests: str | None) -> Feature:
         upstream=Upstream(status="unsubmitted"),
         tests=tests,
     )
+
+
+def test_mate_rescue_log_gap_has_a_registered_scoring_suite() -> None:
+    repo = Path(__file__).resolve().parents[2]
+    manifest = load_manifest(repo / "minibwa_dist/features.toml")
+    feature = next(f for f in manifest.features if f.name == "mate-rescue-log-gap")
+    assert feature.output == "conditional"
+    assert feature.tests == "test/mate-rescue-log-gap"
+    directory = repo / feature.tests
+    assert [p.name for p in directory.glob("test-*.sh")] == ["test-score.sh"]
+    assert (directory / "check-score.c").is_file()
+    assert (directory / "Makefile").is_file()
 
 
 def test_a_merged_features_suites_run_and_pass(tmp_path: Path) -> None:

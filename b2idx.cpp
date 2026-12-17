@@ -332,7 +332,10 @@ extern "C" void mb_b2_destroy(void *b2_)
  * this mirrors). Solve for the sampling rate from the file size: for each
  * candidate u in [0, CP_SHIFT], compute the layout size the on-disk file
  * would have if it were sampled at 1<<u and tagged, and match it against the
- * actual size. No tail match (legacy pre-B2 index) -> default rate 1/8. */
+ * actual size. No tail match -> a legacy pre-B2 index, which bwa-mem3 always
+ * built at 1/8; accept it only when the size matches that exact untagged
+ * layout, so a truncated or malformed file is not offered as an sa8-b2 regime
+ * (which outranks native sa8). */
 extern "C" int mb_b2_peek_sa_intv(const char *prefix)
 {
     char fn[1024];
@@ -344,6 +347,10 @@ extern "C" int mb_b2_peek_sa_intv(const char *prefix)
     fseeko(fp, 0, SEEK_END);
     off_t sz = ftello(fp);
     fclose(fp);
+    /* Every layout spends at least one byte per base on cp_occ, so a ref_len
+     * above the file size is a corrupt header; rejecting it also keeps the
+     * size arithmetic below far from signed overflow. */
+    if (ref_len <= 0 || sz < 0 || ref_len > (int64_t)sz) return -1;
 
     const int64_t HDR = 6 * 8; /* ref_seq_len + count[5] */
     int64_t cp = (ref_len >> CP_SHIFT) + 1;
@@ -352,7 +359,9 @@ extern "C" int mb_b2_peek_sa_intv(const char *prefix)
         off_t base = HDR + cp * (off_t)sizeof(CP_OCC) + ns * (1 + 4) + 8 /*sentinel*/;
         if (sz == base + 8 /*sa_compx tail*/) return 1 << u; /* tail present -> this u */
     }
-    return 8; /* legacy no-tail index -> default 1/8 */
+    const int legacy_u = 3; /* bwa-mem3's compile-time SA_COMPX */
+    off_t legacy = HDR + cp * (off_t)sizeof(CP_OCC) + ((ref_len >> legacy_u) + 1) * (1 + 4) + 8 /*sentinel*/;
+    return sz == legacy? 1 << legacy_u : -1; /* untagged legacy layout, or malformed */
 }
 
 /* --------------------- Phase-2: bns + pac reconstruction ------------------ */

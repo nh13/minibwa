@@ -29,6 +29,9 @@
 #      is not inflated.  Before the fix the merge ignored query overlap and the
 #      segment-2 hit was demoted to a same-group subordinate (parent != id).
 #      Asserted via the ex-group-check probe (parent/subsc per hit).
+#  (e) a competing group is scored by its best query-overlapping member, not
+#      only by its non-ALT reporting representative: an ALT member that ties
+#      the best hit must still zero its MAPQ.
 #  Baseline: chrM (no .alt) — mb_any_alt gate => pass never runs => byte-identical.
 #
 # Usage: test/altlg/test-reconcile.sh [<minibwa-dir>]
@@ -226,6 +229,37 @@ ok "(d) chrP_altE is its own group rep (parent=$d_parent == id=$d_id): disjoint 
 # And the genuine competitor's score is preserved (not zeroed by a wrongful merge).
 [ "$d_subsc" -gt 0 ] || fail "(d) chrP_altE subsc=$d_subsc; competitor score should be preserved (>0) when kept separate"
 ok "(d) chrP_altE competitor score preserved (subsc=$d_subsc > 0): MAPQ not inflated"
+
+# =========================================================================
+# --- case (e): a competing group is as good as its BEST overlapping member ---
+# The read X sits exactly at chrP:301 (P1).  A second locus P2 (chrP:1451)
+# carries X with 3 mismatches, and chrP_altX -- an ALT of P2 -- carries X
+# exactly.  P2 and its ALT twin form one group whose reporting representative is
+# the non-ALT P2 hit (3 mismatches), but the read fits that locus as well as the
+# ALT twin does: a tie with P1.  Scoring the group by its representative alone
+# hides the tie and gives P1 a confident MAPQ; it must be 0.
+echo "== case (e): competing group scored by its best overlapping member =="
+. "$(dirname "$0")/fixlib.sh"
+ED="$TMPD/e"; mkdir -p "$ED"
+E_X=$(gen 41 150)
+E_XP=$(printf '%s' "$E_X" | python3 -c "
+import sys
+s = list(sys.stdin.read().strip())
+for i in (30, 75, 120): s[i] = {'A':'C','C':'G','G':'T','T':'A'}[s[i]]
+print(''.join(s))")
+printf '>chrP\n%s%s%s%s%s\n>chrP_altX\n%s\n' \
+    "$(gen 42 300)" "$E_X" "$(gen 43 1000)" "$E_XP" "$(gen 44 300)" "$E_X" > "$ED/ref.fa"
+printf 'chrP_altX\t0\tchrP\t1451\t60\t150M\t*\t0\t0\t*\t*\n' > "$ED/ref.fa.alt"
+printf '@r-e\n%s\n+\n%s\n' "$E_X" "$(printf '%150s' '' | tr ' ' 'I')" > "$ED/reads.fq"
+"$MINIBWA" index "$ED/ref.fa" 2>/dev/null
+"$MINIBWA" map --outn=5 "$ED/ref.fa" "$ED/reads.fq" 2>/dev/null > "$ED/out.sam"
+sam_body "$ED/out.sam" | cut -f1-6
+e_pos=$(mawk '$1!~/^@/{f=int($2); if(int(f/256)%2==0 && int(f/2048)%2==0){print $3":"$4; exit}}' "$ED/out.sam")
+[ "$e_pos" = "chrP:301" ] || fail "(e) SAM primary at '$e_pos', expected the exact match chrP:301"
+e_mapq=$(primary_mapq "$ED/out.sam" r-e)
+[ "$e_mapq" = "0" ] \
+    || fail "(e) chrP:301 MAPQ=$e_mapq, expected 0: the P2 group's ALT member ties it"
+ok "(e) exact hit ties the competing group's best (ALT) member: MAPQ 0"
 
 # =========================================================================
 # --- baseline: chrM (no .alt) — mb_any_alt gate => byte-identical ---

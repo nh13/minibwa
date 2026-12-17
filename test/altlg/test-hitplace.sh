@@ -7,7 +7,8 @@
 # api-test/ex-place-check.  Each ex-place-check line looks like:
 #
 #   <qname> <ctg> ts=.. te=.. rev=.. is_alt=.. cg=.. || place: pri=<ctg> \
-#       lst=<lifted_st> len=<lifted_en> prev=<rev> liftable=<0|1>
+#       lst=<lifted_st> len=<lifted_en> prev=<rev> liftable=<0|1> \
+#       subpl=<pri>:<st>:<rev>[,...]
 #
 # Cases (c) and (d) are the BLOCKER branches: a reverse .alt block (strand fold +
 # min/max over lifted outputs) and a footprint end sitting in a hole (walk to the
@@ -115,6 +116,23 @@ within "coarse hole-end/chrP_alt lst == exact" \
 eq     "coarse hole-end/chrP_alt liftable" "$(field "$C" hole-end chrP_alt liftable)" 1
 within "coarse c-fwd/chrR_alt lst == exact (reverse fold)" \
 	"$(field_rev "$C" c-fwd chrR_alt 1 lst)" "$(field_rev "$P" c-fwd chrR_alt 1 lst)" 10
+echo "== overlapping .alt records: each sub-placement lifts through its own block =="
+# chrA[0,100) -> chrP1[1000,1100) and chrA[50,150) -> chrP2[100,200), both
+# forward.  A read of chrA[25,125) overlaps both blocks.  Each sub-placement must
+# carry its own block's contig and coordinate: chrP1:1025 and chrP2:100.  Lifting
+# each endpoint independently picks the enclosing chrP1 block for ALT position
+# 50, and pairs it with chrP2's 174 under chrP1 -- a locus neither block maps to.
+. "$(dirname "$0")/fixlib.sh"
+OV="$TMPD/ov"; mkdir -p "$OV"
+OV_ALT=$(gen 31 150)
+printf '>chrP1\n%s\n>chrP2\n%s\n>chrA\n%s\n' "$(gen 32 1300)" "$(gen 33 400)" "$OV_ALT" > "$OV/ref.fa"
+printf 'chrA\t0\tchrP1\t1001\t60\t100M50H\t*\t0\t0\t*\t*\nchrA\t0\tchrP2\t101\t60\t50H100M\t*\t0\t0\t*\t*\n' > "$OV/ref.fa.alt"
+printf '>ov\n%s\n' "$(printf '%s' "$OV_ALT" | cut -c26-125)" > "$OV/reads.fa"
+"$MINIBWA" index "$OV/ref.fa" 2>/dev/null
+"$EX_PLACE" "$OV/ref.fa" "$OV/reads.fa" all 2>/dev/null > "$OV/place.txt"
+cat "$OV/place.txt"
+eq "overlap/chrA sub-placements" "$(field "$OV/place.txt" ov chrA subpl)" "chrP1:1025:0,chrP2:100:0"
+
 
 echo "[test-hitplace] PASS"
 exit 0

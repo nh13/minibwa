@@ -34,6 +34,7 @@ MINIBWA="$MDIR/minibwa"
 # Shared no-.alt baseline check (see lib-baseline.sh).
 . "$(dirname "$0")/lib-baseline.sh"
 MK_SV="$MDIR/test/altlg/mkfixture-svbreak.sh"
+EX_PLACE="$MDIR/api-test/ex-place-check"
 
 TMPD=$(mktemp -d /tmp/altlg-svbreak.XXXXXX)
 trap 'rm -rf "$TMPD"' EXIT
@@ -44,6 +45,20 @@ trap 'rm -rf "$TMPD"' EXIT
 alt_secondary_flag() {
     mawk -v q="$2" -v c="$3" '$1==q && $3==c { f=int($2);
         if (int(f/256)%2==1) { print $2; exit } }' "$1"
+}
+
+# has_subpl <place-file> <ctg> <pri>:<st>:<rev> -> exit 0 iff the first hit on
+# <ctg> lists that sub-placement (order-independent).  The MAPQ checks alone also
+# pass if placement collapses to one interval at 200, because the coarse .alt
+# span fold-in (mb_reconcile_alt step 2b) still groups the twins; this asserts
+# the multi-interval placement itself.
+has_subpl() {
+    mawk -v c="$2" -v want="$3" '$2==c {
+        for (i = 1; i <= NF; i++) if (index($i, "subpl=") == 1) {
+            n = split(substr($i, 7), s, ","); for (k = 1; k <= n; k++) if (s[k] == want) found = 1
+        }
+        exit
+    } END { exit found ? 0 : 1 }' "$1"
 }
 
 # =========================================================================
@@ -72,6 +87,12 @@ ok "(fwd) chrP twin MAPQ=$fwd_mapq > 0 (grouped with breakpoint-spanning ALT)"
 fwd_alt=$(alt_secondary_flag "$TMPD/fwd.sam" r-sv-fwd chrP_altV)
 [ -n "$fwd_alt" ] || fail "(fwd) chrP_altV not present as secondary; expected grouped/demoted"
 ok "(fwd) chrP_altV ALT twin demoted to secondary (flag=$fwd_alt)"
+"$EX_PLACE" "$TMPD/ref.fa" "$TMPD/reads.fq" all 2>/dev/null > "$TMPD/fwd.place"
+for sp in chrP:200:0 chrP:2275:0; do
+    has_subpl "$TMPD/fwd.place" chrP_altV "$sp" \
+        || fail "(fwd) chrP_altV placement lacks sub-placement $sp: $(cat "$TMPD/fwd.place")"
+done
+ok "(fwd) chrP_altV placement has one sub-placement on each side of the breakpoint (chrP:200, chrP:2275, +)"
 
 # ---------------- reverse variant ----------------
 echo "== case (rev): breakpoint-spanning ALT groups with reverse primary twin =="
@@ -98,6 +119,12 @@ ok "(rev) chrP twin MAPQ=$rev_mapq > 0 (grouped via reverse-folded sub-interval)
 rev_alt=$(alt_secondary_flag "$TMPD/rev.sam" r-sv-rev chrP_altV)
 [ -n "$rev_alt" ] || fail "(rev) chrP_altV not present as secondary; expected grouped/demoted"
 ok "(rev) chrP_altV ALT twin demoted to secondary (flag=$rev_alt)"
+"$EX_PLACE" "$TMPD/rev/ref.fa" "$TMPD/rev/reads.fq" all 2>/dev/null > "$TMPD/rev.place"
+for sp in chrP:200:1 chrP:2275:1; do
+    has_subpl "$TMPD/rev.place" chrP_altV "$sp" \
+        || fail "(rev) chrP_altV placement lacks sub-placement $sp: $(cat "$TMPD/rev.place")"
+done
+ok "(rev) chrP_altV placement has one sub-placement on each side of the breakpoint (chrP:200, chrP:2275, -)"
 
 # =========================================================================
 # --- case (par): paralog safety — two primary loci 7kb apart + ALT ---

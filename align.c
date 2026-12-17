@@ -331,7 +331,7 @@ static void mb_align_pair(void *km, const mb_opt_t *opt, int qlen, const uint8_t
 {
 	const int max_bw_adj_len = 100; // don't adjust bandwidth if sequences are too long
 	int32_t j, n_mm = -1;
-	int eff_end_bonus = end_bonus >= 0? end_bonus + pen_clip : end_bonus; // -1 sentinel = no bonus
+	int eff_end_bonus = end_bonus + pen_clip; // the kernels use end_bonus numerically, including the lr preset's -1
 	if ((opt->b_ts != 0 && opt->b != opt->b_ts) || (opt->flag&MB_F_METH))
 		ksw_flag |= KSW_EZ_GENERIC_SC;
 	if ((ksw_flag & KSW_EZ_EXTZ_ONLY) && tlen >= qlen) { // ungapped extension
@@ -555,6 +555,9 @@ static void mb_align1(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qle
 	int64_t ts0, te0, ts1, te1, ts, te; // ts0/te0: range of extracted sequence; ts1/te1: range of alignment; ts/te: moving temporary
 	int32_t qs0, qe0, qs1, qe1, qs, qe;
 	int8_t mat[25];
+	// -L names the read's 5'/3' ends; on the reverse strand the query is reverse-complemented, so the left extension reaches the 3' end
+	const int32_t pen_clip_l = rev? opt->pen_clip3 : opt->pen_clip5;
+	const int32_t pen_clip_r = rev? opt->pen_clip5 : opt->pen_clip3;
 
 	is_sr = mb_is_sr_mode(opt, qlen);
 	max_back = is_sr? 0 : 10; // for long reads, allow up to 10bp "edges" from chain ends
@@ -596,10 +599,10 @@ static void mb_align1(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qle
 	if (is_sr) {
 		qs0 = 0, qe0 = qlen;
 		l = qs;
-		l += l * opt->a + opt->end_bonus > opt->q? (l * opt->a + opt->end_bonus - opt->q) / opt->e : 0;
+		l += l * opt->a + opt->end_bonus + pen_clip_l > opt->q? (l * opt->a + opt->end_bonus + pen_clip_l - opt->q) / opt->e : 0;
 		ts0 = ts - l > 0? ts - l : 0;
 		l = qlen - qe;
-		l += l * opt->a + opt->end_bonus > opt->q? (l * opt->a + opt->end_bonus - opt->q) / opt->e : 0;
+		l += l * opt->a + opt->end_bonus + pen_clip_r > opt->q? (l * opt->a + opt->end_bonus + pen_clip_r - opt->q) / opt->e : 0;
 		te0 = te + l < mi->l2b->ctg[tid].len? te + l : mi->l2b->ctg[tid].len;
 	} else {
 		// compute ts0 and qs0
@@ -643,7 +646,7 @@ static void mb_align1(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qle
 		l2b_getseq(mi->l2b, tid, ts0, ts, tseq);
 		mb_seq_rev(qs - qs0, qseq);
 		mb_seq_rev(ts - ts0, tseq);
-		mb_align_pair(km, opt, qs - qs0, qseq, ts - ts0, tseq, mat, bw, opt->end_bonus, opt->pen_clip5, r->split_inv? opt->zdrop_inv : opt->zdrop, ksw_flag|KSW_EZ_EXTZ_ONLY|KSW_EZ_RIGHT|KSW_EZ_REV_CIGAR, ez);
+		mb_align_pair(km, opt, qs - qs0, qseq, ts - ts0, tseq, mat, bw, opt->end_bonus, pen_clip_l, r->split_inv? opt->zdrop_inv : opt->zdrop, ksw_flag|KSW_EZ_EXTZ_ONLY|KSW_EZ_RIGHT|KSW_EZ_REV_CIGAR, ez);
 		if (ez->n_cigar > 0) {
 			mb_append_cigar(r, ez->n_cigar, ez->cigar);
 			r->p->dp_score += ez->reach_end? ez->mqe : ez->max;
@@ -733,7 +736,7 @@ static void mb_align1(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qle
 	if (!dropped && qe < qe0 && te < te0) { // right extension
 		qseq = &qseq0[rev][qe];
 		l2b_getseq(mi->l2b, tid, te, te0, tseq);
-		mb_align_pair(km, opt, qe0 - qe, qseq, te0 - te, tseq, mat, bw, opt->end_bonus, opt->pen_clip3, opt->zdrop, ksw_flag|KSW_EZ_EXTZ_ONLY, ez);
+		mb_align_pair(km, opt, qe0 - qe, qseq, te0 - te, tseq, mat, bw, opt->end_bonus, pen_clip_r, opt->zdrop, ksw_flag|KSW_EZ_EXTZ_ONLY, ez);
 		if (ez->n_cigar > 0) {
 			mb_append_cigar(r, ez->n_cigar, ez->cigar);
 			r->p->dp_score += ez->reach_end? ez->mqe : ez->max;
@@ -804,6 +807,7 @@ static int mb_align1_inv(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int 
 	r_inv->inv = 1;
 	r_inv->rev = !r1->rev;
 	r_inv->tid = r1->tid;
+	r_inv->is_alt = r1->is_alt; // same target as r1 (checked above), so the same ALT class
 	if (r_inv->rev == 0) {
 		r_inv->qs = r2->qe + q_off;
 		r_inv->qe = r_inv->qs + ez->max_q + 1;

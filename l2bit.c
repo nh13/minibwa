@@ -339,6 +339,19 @@ static int l2b_lift_cmp(const void *a, const void *b)
 	return 0;
 }
 
+/* Free every lift block and clear every ALT flag: the state of "no .alt". */
+static void l2b_clear_alt(l2b_t *l2b)
+{
+	uint64_t i;
+	for (i = 0; i < l2b->n_ctg; ++i) {
+		free(l2b->ctg[i].lift);
+		l2b->ctg[i].lift = 0;
+		l2b->ctg[i].n_lift = 0;
+		l2b->ctg[i].is_alt = 0;
+	}
+	l2b->n_alt_ctg = 0;
+}
+
 int l2b_set_alt(l2b_t *l2b, const char *fn)
 {
 	FILE *fp;
@@ -348,14 +361,7 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 	int n_alt = 0;
 	uint64_t i;
 
-	/* Reset: free any existing lift blocks and clear flags. */
-	for (i = 0; i < l2b->n_ctg; ++i) {
-		free(l2b->ctg[i].lift);
-		l2b->ctg[i].lift = 0;
-		l2b->ctg[i].n_lift = 0;
-		l2b->ctg[i].is_alt = 0;
-	}
-	l2b->n_alt_ctg = 0;
+	l2b_clear_alt(l2b); /* re-entrant: drop any previously loaded table */
 
 	fp = fopen(fn, "r");
 	if (fp == 0) return -1;
@@ -430,11 +436,12 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 		pri_pos = (uint64_t)(pos1 - 1);
 
 		ctg = &l2b->ctg[alt_tid];
-		/* n_alt_ctg counts contigs (a contig may carry several records via
-		 * supplementary lines), so only the first record for a contig advances it. */
-		if (!ctg->is_alt) ++l2b->n_alt_ctg;
-		ctg->is_alt = 1;
-		++n_alt;
+		/* A POS past the end of the primary contig cannot start a block. */
+		if (pri_pos >= l2b->ctg[pri_tid].len) {
+			if (kom_verbose >= 2)
+				fprintf(stderr, "[W::%s] QNAME '%s' has POS '%s' beyond '%s', skipping\n", __func__, fields[0], fields[3], fields[2]);
+			continue;
+		}
 
 		/* Walk CIGAR to build lift blocks.  alt_cursor tracks the position along
 		 * the CIGAR's query axis: for a forward record this IS the ALT-forward
@@ -452,9 +459,22 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 			uint64_t len = 0;
 			int op;
 			if (*p < '0' || *p > '9') { bad = 1; break; } /* expected an op length */
-			while (*p >= '0' && *p <= '9') len = len * 10 + (*p++ - '0');
+			/* Cap each length while parsing: no valid op exceeds the two contig
+			 * lengths combined, and the cap keeps len (and every cursor sum below)
+			 * far from overflow, so the bounds tests cannot wrap. */
+			while (*p >= '0' && *p <= '9') {
+				len = len * 10 + (*p++ - '0');
+				if (len > ctg->len + l2b->ctg[pri_tid].len) { bad = 1; break; }
+			}
+			if (bad) break;
 			if (*p == '\0') { bad = 1; break; } /* length with no operator (ran off the field) */
 			op = *p++;
+			/* Every op must stay inside the contig(s) whose axis it advances: a
+			 * block past either end would lift to coordinates that do not exist. */
+			if ((op == 'M' || op == '=' || op == 'X' || op == 'I' || op == 'S' || op == 'H')
+			    && alt_cursor + len > ctg->len) { bad = 1; break; }
+			if ((op == 'M' || op == '=' || op == 'X' || op == 'D' || op == 'N')
+			    && pri_cursor + len > l2b->ctg[pri_tid].len) { bad = 1; break; }
 			if (op == 'M' || op == '=' || op == 'X') {
 				/* Emit one lift block. */
 				l2b_lift_t blk;
@@ -464,6 +484,7 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 				blk.pri_st  = pri_cursor;
 				blk.pri_en  = pri_cursor + len;
 				blk.rev     = rev;
+				blk.max_en  = 0; /* set once every record is loaded and sorted */
 
 				/* Reverse record: the CIGAR walks the reverse-complement of the ALT
 				 * contig, so [alt_st, alt_en) is in RC coordinates.  Remap to
@@ -471,11 +492,8 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 				 * pri_st/pri_en unchanged; l2b_lift()'s reverse branch then maps the
 				 * forward query position back with its decreasing correspondence. */
 				if (rev) {
-					/* The remap subtracts from ctg->len, so a record whose query span
-					 * runs past the contig it names would wrap to ~UINT64_MAX and sort
-					 * to the end of lift[], where the binary search reads it as a valid
-					 * block -- silently wrong lifts, no crash. Reject the record. */
-					if (blk.alt_en > ctg->len) { bad = 1; break; }
+					/* The per-op bounds test above guarantees alt_en <= ctg->len, so
+					 * the subtraction cannot wrap. */
 					uint64_t fst = ctg->len - blk.alt_en;
 					uint64_t fen = ctg->len - blk.alt_st;
 					blk.alt_st = fst;
@@ -512,16 +530,32 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 			if (ctg->n_lift > 0 && ctg->n_lift < m_lift)
 				ctg->lift = kom_realloc(l2b_lift_t, ctg->lift, ctg->n_lift);
 			if (kom_verbose >= 2)
-				fprintf(stderr, "[W::%s] QNAME '%s' has an unparsable CIGAR '%s', skipping record\n", __func__, fields[0], fields[5]);
+				fprintf(stderr, "[W::%s] QNAME '%s' has a CIGAR '%s' that is unparsable or runs past the end of '%s' or '%s', skipping record\n", __func__, fields[0], fields[5], fields[0], fields[2]);
 			continue;
 		}
 
 		/* Shrink the lift array to exact size. */
 		if (ctg->n_lift > 0 && ctg->n_lift < m_lift)
 			ctg->lift = kom_realloc(l2b_lift_t, ctg->lift, ctg->n_lift);
+
+		/* Classify only now that the record parsed: a rejected record must not mark
+		 * the contig ALT or count toward the load.  n_alt_ctg counts contigs (a
+		 * contig may carry several records via supplementary lines), so only the
+		 * first accepted record for a contig advances it. */
+		if (!ctg->is_alt) ++l2b->n_alt_ctg;
+		ctg->is_alt = 1;
+		++n_alt;
 	}
 
 	free(line);
+	/* getline() returns -1 on EOF and on a read error alike.  A read error means
+	 * only a prefix of the table loaded, so discard everything and report the
+	 * failure rather than run on a partial lift table. */
+	if (ferror(fp)) {
+		fclose(fp);
+		l2b_clear_alt(l2b);
+		return -1;
+	}
 	fclose(fp);
 
 	/* Blocks were appended in file order.  Reverse records and multi-record ALT
@@ -530,8 +564,16 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 	 * loaded. */
 	for (i = 0; i < l2b->n_ctg; ++i) {
 		l2b_ctg_t *c = &l2b->ctg[i];
+		uint32_t b;
 		if (c->n_lift > 1)
 			qsort(c->lift, c->n_lift, sizeof(l2b_lift_t), l2b_lift_cmp);
+		/* Overlapping records (e.g. 200M plus 50H50M100H on one ALT) leave alt_en
+		 * non-monotonic after the alt_st sort; the running maximum lets
+		 * l2b_lift() find an enclosing block without a linear scan. */
+		for (b = 0; b < c->n_lift; ++b) {
+			uint64_t prev = b > 0? c->lift[b-1].max_en : 0;
+			c->lift[b].max_en = c->lift[b].alt_en > prev? c->lift[b].alt_en : prev;
+		}
 	}
 
 	return n_alt;
@@ -541,23 +583,31 @@ int l2b_lift(const l2b_t *l2b, int64_t alt_tid, uint64_t alt_pos,
              int64_t *pri_tid, uint64_t *pri_pos, uint8_t *rev)
 {
 	const l2b_ctg_t *ctg;
-	int64_t lo, hi, mid;
+	int64_t lo, hi, mid, hit;
 
 	if (alt_tid < 0 || alt_tid >= (int64_t)l2b->n_ctg) return 0;
 	ctg = &l2b->ctg[alt_tid];
 	if (!ctg->is_alt || ctg->n_lift == 0) return 0;
 
-	/* Binary search for the block whose [alt_st, alt_en) contains alt_pos. */
+	/* Binary search for the last block starting at or before alt_pos, then walk
+	 * back while the running max_en says an earlier block may still reach
+	 * alt_pos.  Blocks can overlap (alt_en is not monotonic in alt_st order), so
+	 * the nearest block may end before alt_pos while an earlier one encloses it.
+	 * For disjoint blocks the walk stops after one step.  When several blocks
+	 * enclose alt_pos the lowest index (smallest alt_st) wins, matching
+	 * the earlier first-alt_en-past-alt_pos search on disjoint and same-span blocks. */
 	lo = 0; hi = ctg->n_lift;
 	while (lo < hi) {
 		mid = (lo + hi) / 2;
-		if (ctg->lift[mid].alt_en <= alt_pos) lo = mid + 1;
+		if (ctg->lift[mid].alt_st <= alt_pos) lo = mid + 1;
 		else hi = mid;
 	}
-	if (lo >= (int64_t)ctg->n_lift) return 0;
+	for (mid = lo - 1, hit = -1; mid >= 0 && ctg->lift[mid].max_en > alt_pos; --mid) {
+		if (ctg->lift[mid].alt_en > alt_pos) hit = mid;
+	}
+	if (hit < 0) return 0; /* in a hole */
 	{
-		const l2b_lift_t *blk = &ctg->lift[lo];
-		if (alt_pos < blk->alt_st) return 0; /* in a hole */
+		const l2b_lift_t *blk = &ctg->lift[hit];
 		*pri_tid = blk->pri_tid;
 		*rev      = blk->rev;
 		if (!blk->rev) {

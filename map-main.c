@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <ctype.h>
 #include <errno.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <zlib.h>
 #include "kommon.h"
 #include "mbpriv.h"
@@ -13,6 +15,8 @@
 #include "kseq.h"
 #include "regime.h"
 KSTREAM_INIT(gzFile, gzread, 0x10000)
+
+#define MB_MAX_PEN_CLIP 32767 // upper bound for -L
 
 typedef struct {
 	int32_t n_fp, n_threads;
@@ -583,11 +587,47 @@ static void set_ins_size(mb_opt_t *opt, const char *arg)
 	opt->flag |= MB_F_PE_PREDEF;
 }
 
+// Validate a --max-sub-occ/--min-sub-occ value: a whole decimal number in [0, max_val].
+// main_map() runs this in its first option pass, so the atoi() that later stores the
+// value only ever sees a checked number.
+static int check_sub_occ(const char *arg, const char *name, long max_val)
+{
+	char *end;
+	long v;
+	errno = 0;
+	v = strtol(arg, &end, 10);
+	if (end == arg || *end != '\0' || errno == ERANGE || v < 0 || v > max_val) {
+		fprintf(stderr, "[ERROR] %s must be an integer between 0 and %ld; got '%s'\n", name, max_val, arg);
+		return -1;
+	}
+	return 0;
+}
+
+/* Parse --alt-lift-tol, shared by `map` and `mem`.  Accepts a non-negative
+ * decimal integer that fits in int32_t; rejects an empty string, trailing
+ * characters (e.g. "10bp") and out-of-range values rather than silently reading
+ * them as some other tolerance.  Returns 0 and sets *tol on success, 1 (after
+ * printing an error) otherwise. */
+static int mb_parse_lift_tol(const char *arg, int32_t *tol)
+{
+	char *end;
+	long v;
+	errno = 0;
+	v = strtol(arg, &end, 10);
+	if (end == arg || *end != '\0' || errno == ERANGE || v < 0 || v > INT32_MAX) {
+		fprintf(stderr, "[ERROR] invalid --alt-lift-tol '%s': expected a non-negative integer\n", arg);
+		return 1;
+	}
+	*tol = (int32_t)v;
+	return 0;
+}
+
 /* Resolve the .alt for a loaded index, shared by `map` and `mem` so their ALT
  * surface stays consistent.  Returns 0 on success, 1 on a hard error (an
  * explicitly-named --alt that will not load).  --no-alt loads nothing, leaving
  * every ALT code path inert.  Emits a warning when --alt is overridden by
- * --no-alt, and when an explicitly-named --alt yields zero usable records. */
+ * --no-alt, when an explicitly-named --alt yields zero usable records, and when
+ * an adjacent <prefix>.alt exists but fails to load. */
 static int mb_load_alt(mb_idx_t *idx, const char *prefix, const char *alt_fn, int no_alt)
 {
 	if (no_alt) {
@@ -603,8 +643,16 @@ static int mb_load_alt(mb_idx_t *idx, const char *prefix, const char *alt_fn, in
 		}
 		if (nr == 0)
 			fprintf(stderr, "[W::%s] --alt '%s' loaded 0 usable ALT records; running as if without a .alt\n", __func__, alt_fn);
-	} else { /* auto: an absent adjacent .alt is the normal case, not an error */
-		mb_idx_set_alt_auto(idx, prefix);
+	} else if (mb_idx_set_alt_auto(idx, prefix) < 0) {
+		/* auto: an absent adjacent .alt is the normal case, not an error.  One
+		 * that exists but will not load (unreadable, a read error) must not
+		 * silently turn ALT-aware mapping off, so say so. */
+		struct stat st;
+		char *fn = kom_calloc(char, strlen(prefix) + 5);
+		strcat(strcpy(fn, prefix), ".alt");
+		if (stat(fn, &st) == 0)
+			fprintf(stderr, "[W::%s] failed to load the adjacent ALT file '%s'; running as if without a .alt\n", __func__, fn);
+		free(fn);
 	}
 	return 0;
 }
@@ -637,6 +685,10 @@ int main_map(int argc, char *argv[])
 		} else if (c == '?') {
 			fprintf(stderr, "[ERROR] unknown option in \"%s\"\n", argv[o.erri]);
 			return 1;
+		} else if (c == 320) { // --max-sub-occ; below INT32_MAX as Pass-2 asks the batch seeder for size+1 occurrences in an int32_t
+			if (check_sub_occ(o.arg, "--max-sub-occ", INT32_MAX - 1) < 0) return 1;
+		} else if (c == 321) { // --min-sub-occ
+			if (check_sub_occ(o.arg, "--min-sub-occ", INT32_MAX) < 0) return 1;
 		}
 	}
 	o = KETOPT_INIT;
@@ -662,8 +714,22 @@ int main_map(int argc, char *argv[])
 		else if (c == 'P') mo.flag |= MB_F_NO_PAIRING;
 		else if (c == 's') mo.min_dp_max = atoi(o.arg);
 		else if (c == 'L') {
-			mo.pen_clip5 = mo.pen_clip3 = strtol(o.arg, &s, 10);
-			if (*s == ',') mo.pen_clip3 = strtol(s + 1, &s, 10);
+			long l5, l3;
+			char *s0;
+			int bad;
+			l5 = l3 = strtol(o.arg, &s, 10);
+			bad = (s == o.arg);
+			if (*s == ',') {
+				s0 = s + 1;
+				l3 = strtol(s0, &s, 10);
+				bad |= (s == s0);
+			}
+			bad |= (*s != '\0');
+			if (bad || l5 < 0 || l5 > MB_MAX_PEN_CLIP || l3 < 0 || l3 > MB_MAX_PEN_CLIP) { // bounded so end_bonus + L cannot overflow
+				fprintf(stderr, "[ERROR] -L expects INT[,INT] with each value in [0, %d]; got '%s'\n", MB_MAX_PEN_CLIP, o.arg);
+				return 1;
+			}
+			mo.pen_clip5 = l5, mo.pen_clip3 = l3;
 		}
 		else if (c == 'o') fn_out = o.arg;
 		else if (c == 't') mo.n_thread = atoi(o.arg);
@@ -722,8 +788,7 @@ int main_map(int argc, char *argv[])
 		} else if (c == 317) { // --alt-records
 			mo.flag |= MB_F_ALT_RECORDS;
 		} else if (c == 318) { // --alt-lift-tol
-			mo.lift_tol = atoi(o.arg);
-			if (mo.lift_tol < 0) mo.lift_tol = 0;
+			if (mb_parse_lift_tol(o.arg, &mo.lift_tol) != 0) return 1;
 		} else if (c == 319) { // --no-alt
 			no_alt = 1;
 		} else if (c == 601) { // --dbg-aln-seq
@@ -974,7 +1039,7 @@ int main_mem(int argc, char *argv[])
 		// ALT liftover-group knobs (shared with `map` via long_options)
 		else if (c == 316) alt_fn = o.arg;               // --alt
 		else if (c == 317) mo.flag |= MB_F_ALT_RECORDS;  // --alt-records
-		else if (c == 318) { mo.lift_tol = atoi(o.arg); if (mo.lift_tol < 0) mo.lift_tol = 0; } // --alt-lift-tol
+		else if (c == 318) { if (mb_parse_lift_tol(o.arg, &mo.lift_tol) != 0) return 1; } // --alt-lift-tol
 		else if (c == 319) no_alt = 1;                   // --no-alt
 		else if (c == 607) kom_dbg_flag |= MB_DBG_NO_ALT_PROJ; // --dbg-no-alt-proj
 		else if (c == 608) kom_dbg_flag |= MB_DBG_ALT_PROJ;    // --dbg-alt-proj

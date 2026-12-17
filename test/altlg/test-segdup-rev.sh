@@ -76,5 +76,29 @@ ok "GREEN: reverse ALT seed projected to the CORRECT primary locus (POS=$LIFT_PO
     || fail "GREEN: reverse projected POS not deterministic across runs"
 ok "GREEN: reverse projected POS deterministic across runs"
 
+# --- Reverse SEED on an interior ALT segment ---
+# Above, the read spans the WHOLE ALT contig, so the seed's forward span is
+# [0,len) whichever way the recovery reflects it: a reflected-coordinate bug is
+# invisible there.  Here the ALT contig is longer than the read and the read is
+# the reverse complement of ALT[100,250), so the seed lands on the ALT REVERSE
+# strand at an off-centre span.  Forward .alt block ALT[0,300) -> chrP[200,500):
+# the correct projection is chrP[300,450) -> POS=301, strand -.  Reflecting the
+# recovered coordinate a second time would give ALT[50,200) -> POS=251.
+echo "== reverse seed on an interior ALT segment =="
+. "$(dirname "$0")/fixlib.sh"
+RS="$TMPD/rs"; mkdir -p "$RS"
+RS_ALT=$(gen 12 300)
+printf '>chrP\n%s\n>chrP_alt\n%s\n' "$(gen 11 700)" "$RS_ALT" > "$RS/ref.fa"
+printf 'chrP_alt\t0\tchrP\t201\t60\t300M\t*\t0\t0\t*\t*\n' > "$RS/ref.fa.alt"
+RS_READ=$(rc "$(printf '%s' "$RS_ALT" | cut -c101-250)")
+printf '@r-rs\n%s\n+\n%s\n' "$RS_READ" "$(printf '%150s' '' | tr ' ' 'I')" > "$RS/reads.fq"
+"$MINIBWA" index "$RS/ref.fa" 2>/dev/null
+"$MINIBWA" map --dbg-alt-proj "$RS/ref.fa" "$RS/reads.fq" 2>"$RS/err" >/dev/null
+grep '^MB_PROJ' "$RS/err" | sed 's/^/    /' || true
+rs_pos=$(proj_pos "$RS/err" -)
+[ "$rs_pos" = "301" ] \
+    || fail "reverse interior seed projected to POS=${rs_pos:-<none>}, expected 301 strand -"
+ok "reverse interior ALT seed projected to chrP POS=301, strand -"
+
 echo "[test-segdup-rev] PASS"
 exit 0

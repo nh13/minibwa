@@ -396,7 +396,7 @@ int mb_regime_discover(const char *prefix, int is_meth, int b2_available, mb_reg
 		snprintf(fn_ann, sizeof fn_ann, "%s.ann", prefix);
 		if (stat(fn_b2, &st_b2) == 0 && stat(fn_pac, &st_pac) == 0 &&
 		    stat(fn_amb, &st_amb) == 0 && stat(fn_ann, &st_ann) == 0) {
-			int intv = mb_b2_peek_sa_intv(prefix); /* 8, 16, ... or -1 if absent */
+			int intv = mb_b2_peek_sa_intv(prefix); /* 8, 16, ... or -1 if absent or malformed */
 			if (intv > 0) {
 				mb_regime_t *g = &out[n];
 				int sa_bit;

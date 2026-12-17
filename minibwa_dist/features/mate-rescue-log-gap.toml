@@ -1,0 +1,6 @@
+output = "conditional"
+condition = "mate rescue produces a gapped alignment for a read in long-read (non-sr) mode"
+negative = "align the chrM fixture (151 bp pairs, sr mode); SAM must be byte-identical to stock"
+summary = "use the rescued read's mode for maximum-segment gap rescoring, matching regular alignment"
+tests = ["test/mate-rescue-log-gap/test-*.sh"]
+upstream = { status = "unsubmitted" }

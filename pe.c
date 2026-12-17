@@ -238,6 +238,9 @@ static void mb_pair_hits(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 		int32_t a0 = mb_any_alt(n_hit[0], hit[0]), a1 = mb_any_alt(n_hit[1], hit[1]), n, best;
 		uint64_t gsc = 0;   /* best pair score within the current group pair */
 		mb128_t *g = Kmalloc(km, mb128_t, n_pp), *t = Kmalloc(km, mb128_t, n_pp);
+		/* km == NULL (MB_F_NO_KALLOC) is libc malloc, which can fail: keep every
+		 * pair, as without an ALT hit, rather than dereference NULL. */
+		if (g == 0 || t == 0) { kfree(km, g); kfree(km, t); goto skip_grp_dedup; }
 		for (i = 0; i < n_pp; ++i) {
 			const mb_hit_t *h0 = &hit[0][pp[i].y>>32], *h1 = &hit[1][(uint32_t)pp[i].y];
 			g[i].x = (uint64_t)(uint32_t)mb_hit_grp(h0, a0) << 32 | (uint32_t)mb_hit_grp(h1, a1);
@@ -263,7 +266,7 @@ static void mb_pair_hits(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 		n_pp = n;
 		kfree(km, g);
 	}
-
+skip_grp_dedup:
 	ret->n_pp = n_pp;
 	if (n_pp > 0) {
 		uint64_t max = 0, max2 = 0;
@@ -799,7 +802,7 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 	}
 end_pairing:
 	if (reset_sam_pri) {
-		mb_set_sam_pri(n_hit[0], hit[0], !!(opt->flag & MB_F_PRIMARY5));
-		mb_set_sam_pri(n_hit[1], hit[1], !!(opt->flag & MB_F_PRIMARY5));
+		mb_set_sam_pri_alt(n_hit[0], hit[0], !!(opt->flag & MB_F_PRIMARY5));
+		mb_set_sam_pri_alt(n_hit[1], hit[1], !!(opt->flag & MB_F_PRIMARY5));
 	}
 }

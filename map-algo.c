@@ -254,74 +254,6 @@ int mb_places_colocate(const mb_place_t *a, const mb_place_t *b, int lift_tol)
 	return 0;
 }
 
-/* Primary boundary positions that ALT boundary position `p` (a point between
- * bases, 0..len) of ALT contig `ctg` can correspond to, on `pri_tid` and block
- * strand `blk_rev`, within `tol` bp.  `target` is a primary boundary position;
- * returns 1 iff it is within `tol` of one of:
- *   - the extrapolated lift of `p` through a block whose ALT span lies within
- *     `tol` of `p` (an exact twin, or one clipped a few bases past a block edge);
- *   - the primary interval between two consecutive blocks that `p` falls
- *     between (within `tol`).  This is the gap an .alt indel opens: a deletion
- *     (primary bases with no ALT counterpart) or an insertion hole (ALT bases
- *     with no primary counterpart).  Which side of such a gap the aligner put
- *     the indel on is arbitrary, so a twin may sit anywhere across it. */
-static int mb_alt_bound_near(const l2b_ctg_t *ctg, int64_t p, int64_t pri_tid, int blk_rev, int64_t target, int tol)
-{
-	uint32_t b;
-	for (b = 0; b < ctg->n_lift; ++b) {
-		const l2b_lift_t *x = &ctg->lift[b];
-		if ((int64_t)x->pri_tid != pri_tid || (int)x->rev != blk_rev) continue;
-		if (p >= (int64_t)x->alt_st - tol && p <= (int64_t)x->alt_en + tol) {
-			int64_t pt = !x->rev? (int64_t)x->pri_st + (p - (int64_t)x->alt_st)
-			                    : (int64_t)x->pri_en - (p - (int64_t)x->alt_st);
-			if (target >= pt - tol && target <= pt + tol) return 1;
-		}
-		if (b + 1 < ctg->n_lift) {
-			const l2b_lift_t *y = &ctg->lift[b + 1];
-			int64_t e, t, lo, hi;
-			if ((int64_t)y->pri_tid != pri_tid || (int)y->rev != blk_rev) continue;
-			if (y->alt_st < x->alt_en) continue;   /* overlapping blocks: no gap */
-			if (p < (int64_t)x->alt_en - tol || p > (int64_t)y->alt_st + tol) continue;
-			e = !x->rev? (int64_t)x->pri_en : (int64_t)x->pri_st;  /* x's end boundary */
-			t = !x->rev? (int64_t)y->pri_st : (int64_t)y->pri_en;  /* y's start boundary */
-			lo = e < t? e : t, hi = e < t? t : e;
-			if (target >= lo - tol && target <= hi + tol) return 1;
-		}
-	}
-	return 0;
-}
-
-/* Is ALT hit `h` locally supported, through its own lift blocks, as an
- * alternate placement of the primary footprint `pj` (a non-ALT hit's
- * placement)?  Used to fold an ALT twin onto a primary hit when the exact
- * per-base lift could not co-locate them (mb_reconcile_alt step 2b): an .alt
- * indel next to the twin displaces its lifted start, or the twin sits in an
- * insertion hole and does not lift at all.  Support requires the matching
- * primary strand and one footprint end of `h`, lifted through the blocks at or
- * next to it (mb_alt_bound_near), landing within `tol` of the corresponding end
- * of `pj`.  The whole primary span of the ALT contig is NOT enough: an ALT hit
- * that lifts to P:100 is a competitor of a primary hit at P:1000 even when the
- * ALT contig covers both. */
-static int mb_alt_fold_supported(const l2b_t *l2b, const mb_hit_t *h, const mb_place_t *pj, int tol)
-{
-	const l2b_ctg_t *ctg;
-	int64_t fs, fe;
-	int r;
-	if (h->tid < 0 || h->tid >= (int64_t)l2b->n_ctg) return 0;
-	ctg = &l2b->ctg[h->tid];
-	if (!ctg->is_alt || ctg->n_lift == 0) return 0;
-	mb_hit_footprint(h, &fs, &fe);
-	for (r = 0; r < 2; ++r) {   /* r: .alt block strand */
-		int64_t pst, pen;   /* primary boundaries matched by the ALT start and end */
-		if ((r ^ (int)h->rev) != (int)pj->rev) continue;
-		pst = !r? pj->lifted_st : pj->lifted_en;   /* a reverse block maps ALT start to primary end */
-		pen = !r? pj->lifted_en : pj->lifted_st;
-		if (mb_alt_bound_near(ctg, fs, pj->pri_tid, r, pst, tol)) return 1;
-		if (mb_alt_bound_near(ctg, fe, pj->pri_tid, r, pen, tol)) return 1;
-	}
-	return 0;
-}
-
 void mb_idx_destroy(mb_idx_t *idx)
 {
 	if (idx == 0) return;
@@ -662,6 +594,26 @@ static int mb_place_matches_any(const l2b_t *l2b, const mb_hit_t *r,
 	return 0;
 }
 
+/* Whether hit r would join the liftover group of one of the n_kept placements
+ * in kpl[] (as mb_reconcile_alt() would group them): it co-locates with the
+ * placement, shares query bases with it (kqs/kqe), and at least one of the two
+ * is an ALT hit (kalt).  Such a hit is an alternate placement of a kept hit,
+ * not a distinct locus. */
+static int mb_place_groups_with_any(const l2b_t *l2b, const mb_hit_t *r,
+                                    const mb_place_t *kpl, const uint8_t *kalt,
+                                    const int32_t *kqs, const int32_t *kqe, int n_kept, int lift_tol)
+{
+	mb_place_t pl;
+	int j;
+	if (n_kept == 0) return 0;
+	pl = mb_hit_place(l2b, r);
+	if (!pl.liftable) return 0;
+	for (j = 0; j < n_kept; ++j)
+		if ((r->is_alt || kalt[j]) && r->qs < kqe[j] && kqs[j] < r->qe && mb_places_colocate(&kpl[j], &pl, lift_tol))
+			return 1;
+	return 0;
+}
+
 void mb_select_sub(void *km, float pri_ratio, int min_diff, int best_n, int *n_, mb_hit_t *r,
                    const l2b_t *l2b, int lift_tol)
 {
@@ -674,23 +626,34 @@ void mb_select_sub(void *km, float pri_ratio, int min_diff, int best_n, int *n_,
 		 * higher indices than their ALT twins. */
 		mb_place_t *kept_pl = 0;
 		uint8_t *kept_alt = 0;
+		int32_t *kept_qs = 0, *kept_qe = 0;
 		int n_kept = 0;
 		/* The survival guard below can only fire on an ALT hit, and hit->is_alt is
 		 * copied from l2b->ctg[tid].is_alt -- so with no .alt loaded no hit is ever
 		 * ALT, kept_pl is written but never read, and every mb_hit_place() call is
 		 * wasted. Gating on the contig count keeps that cost off the common path;
 		 * `l2b` itself is the sequence index and is always present. */
-		const int use_lift = l2b && l2b->n_alt_ctg > 0;
+		int use_lift = l2b && l2b->n_alt_ctg > 0;
 		if (use_lift) {
 			kept_pl = Kmalloc(km, mb_place_t, n); /* worst-case: all kept */
 			kept_alt = Kmalloc(km, uint8_t, n);
+			kept_qs = Kmalloc(km, int32_t, n);
+			kept_qe = Kmalloc(km, int32_t, n);
+			/* km == NULL (MB_F_NO_KALLOC) is libc malloc, which can fail:
+			 * select as without a .alt rather than dereference NULL. */
+			if (!kept_pl || !kept_alt || !kept_qs || !kept_qe) {
+				kfree(km, kept_pl); kfree(km, kept_alt); kfree(km, kept_qs); kfree(km, kept_qe);
+				use_lift = 0;
+			}
+		}
+		if (use_lift) {
 			/* Every self-parented hit is kept unconditionally, so record those
 			 * placements first: a twin can sit at a lower index than the
 			 * primary it lifts onto. */
 			for (i = 0; i < n; ++i) {
 				if (r[i].parent == i || r[i].inv) {
 					mb_place_t pl = mb_hit_place(l2b, &r[i]);
-					if (pl.liftable) kept_alt[n_kept] = r[i].is_alt, kept_pl[n_kept++] = pl;
+					if (pl.liftable) kept_alt[n_kept] = r[i].is_alt, kept_qs[n_kept] = r[i].qs, kept_qe[n_kept] = r[i].qe, kept_pl[n_kept++] = pl;
 				}
 			}
 		}
@@ -718,7 +681,7 @@ void mb_select_sub(void *km, float pri_ratio, int min_diff, int best_n, int *n_,
 				 * above).  A non-ALT hit's "lifted" placement is its own position,
 				 * which is exactly the target co-location ALT twins must match. */
 				mb_place_t pl = mb_hit_place(l2b, &r[i]);
-				if (pl.liftable) kept_alt[n_kept] = r[i].is_alt, kept_pl[n_kept++] = pl;
+				if (pl.liftable) kept_alt[n_kept] = r[i].is_alt, kept_qs[n_kept] = r[i].qs, kept_qe[n_kept] = r[i].qe, kept_pl[n_kept++] = pl;
 			}
 		}
 		/* Pass 2 (survival guard): for each not-yet-kept ALT hit, force-keep it
@@ -741,16 +704,20 @@ void mb_select_sub(void *km, float pri_ratio, int min_diff, int best_n, int *n_,
 			 * rebuild them from the surviving groups, so record it on the parent
 			 * for reconciliation to keep.  Without this, -N 0 prunes a distinct
 			 * tied locus, keeps the best hit's ALT twin, and the best hit ends up
-			 * with no competitor at all. */
+			 * with no competitor at all.  Only a pruned hit that reconciliation
+			 * would have grouped with a kept one is not a competitor; sharing a
+			 * position with a kept hit is not enough, since that hit may cover
+			 * other query bases (a split segment) or be another primary-assembly
+			 * hit (a tandem repeat within the tolerance). */
 			for (i = 0; i < n; ++i) {
 				mb_hit_t *rp;
 				if (keep[i] || r[i].parent == i || r[i].parent < 0 || r[i].parent >= n) continue;
-				if (mb_place_matches_any(l2b, &r[i], kept_pl, kept_alt, n_kept, 0, lift_tol)) continue;
+				if (mb_place_groups_with_any(l2b, &r[i], kept_pl, kept_alt, kept_qs, kept_qe, n_kept, lift_tol)) continue;
 				rp = &r[r[i].parent];
 				if (r[i].score > rp->xsub_sc) rp->xsub_sc = r[i].score;
 				if (r[i].p && r[i].p->dp_max > rp->xsub_dp) rp->xsub_dp = r[i].p->dp_max;
 			}
-			kfree(km, kept_pl); kfree(km, kept_alt);
+			kfree(km, kept_pl); kfree(km, kept_alt); kfree(km, kept_qs); kfree(km, kept_qe);
 		}
 		for (i = k = 0; i < n; ++i) {
 			if (keep[i]) r[k++] = r[i];
@@ -784,6 +751,34 @@ static inline int32_t mb_hit_dpscore(const mb_hit_t *h)
 static inline int mb_qspan_overlap(const mb_hit_t *a, const mb_hit_t *b)
 {
 	return a->qs < b->qe && b->qs < a->qe;
+}
+
+/* mb_set_sam_pri() for a read that may have been through mb_reconcile_alt().
+ *
+ * mb_set_sam_pri() takes the first representative in array order, which is the
+ * best one because hits are sorted by score.  Reconciliation breaks that: a
+ * group is reported on its primary-assembly member, which can score below its
+ * ALT twin and so sit after a lower-scoring split segment of the read, and the
+ * split segment would become the SAM primary.  So, without -5, a read with an
+ * ALT hit takes the representative whose group has the best member (the first
+ * one on a tie), as the sort order does for a read without one.  -5 and reads
+ * with no ALT hit go to mb_set_sam_pri() unchanged.  `grp` must have been set
+ * by mb_reconcile_alt(), which runs on every read with an ALT hit. */
+int32_t mb_set_sam_pri_alt(int32_t n, mb_hit_t *r, int32_t is_primary5)
+{
+	int32_t i, k, best = -1, best_sc = 0;
+	if (is_primary5 || !mb_any_alt(n, r)) return mb_set_sam_pri(n, r, is_primary5);
+	for (i = 0; i < n; ++i) {
+		int32_t sc = INT32_MIN;
+		r[i].sam_pri = 0;
+		if (r[i].id != r[i].parent) continue;
+		for (k = 0; k < n; ++k)
+			if (r[k].grp == r[i].grp && mb_hit_dpscore(&r[k]) > sc) sc = mb_hit_dpscore(&r[k]);
+		if (best < 0 || sc > best_sc) best = i, best_sc = sc;
+	}
+	assert(best >= 0);
+	r[best].sam_pri = 1;
+	return best;
 }
 
 /* Post-extension liftover-group reconciliation (the heart of the ALT feature).
@@ -828,6 +823,9 @@ void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int 
 	mb_place_t *pl;
 	int *grp;     /* group id (union-find style, flattened) per hit */
 	int *rep;     /* representative hit index per hit (== own index if rep) */
+	int *opar, *gofs, *gmem;
+	int32_t *gbest;
+	uint8_t *top;
 	int i, j;
 
 	if (n_hit <= 0) return;
@@ -841,10 +839,23 @@ void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int 
 	pl  = Kmalloc(km, mb_place_t, n_hit);
 	grp = Kmalloc(km, int, n_hit);
 	rep = Kmalloc(km, int, n_hit);
+	opar = Kmalloc(km, int, n_hit);
+	gbest = Kmalloc(km, int32_t, n_hit);
+	top = Kcalloc(km, uint8_t, n_hit);
+	gofs = Kcalloc(km, int, n_hit + 1);
+	gmem = Kmalloc(km, int, n_hit);
 	/* Graceful on allocation failure: with km!=NULL the arena aborts on OOM, but
 	 * the km==NULL (MB_F_NO_KALLOC) path falls back to libc malloc which can
-	 * return NULL -- return rather than deref.  kfree() is NULL-safe. */
-	if (!pl || !grp || !rep) { kfree(km, pl); kfree(km, grp); kfree(km, rep); return; }
+	 * return NULL.  Every scratch array is allocated here, before anything is
+	 * changed, so a failure leaves the hits as mb_set_parent() left them, with
+	 * each hit its own group: pairing must not read a `grp` left over from
+	 * another read.  kfree() is NULL-safe. */
+	if (!pl || !grp || !rep || !opar || !gbest || !top || !gofs || !gmem) {
+		for (i = 0; i < n_hit; ++i) hit[i].grp = hit[i].id;
+		kfree(km, pl); kfree(km, grp); kfree(km, rep); kfree(km, opar);
+		kfree(km, gbest); kfree(km, top); kfree(km, gofs); kfree(km, gmem);
+		return;
+	}
 
 	/* 1. lifted placement of every hit. */
 	for (i = 0; i < n_hit; ++i)
@@ -888,13 +899,20 @@ void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int 
 				 * sub-interval co-location requirement preserves paralog safety:
 				 * a breakpoint-spanning ALT hit joins via its matching
 				 * sub-interval, but two distinct primary loci (single, far-apart
-				 * sub-placements) still never share one. */
+				 * sub-placements) still never share one.
+				 *
+				 * A group also holds at most one primary-assembly hit.  The
+				 * tolerance is for an ALT hit's lift; two primary hits are placed
+				 * directly, so two that fall within it (a tandem repeat shorter
+				 * than --alt-lift-tol) are distinct loci, as they are without an
+				 * ALT file, and must keep competing for MAPQ. */
 				int old = grp[i], neu = grp[j], t, u, ok = 1;
 				for (t = 0; t < n_hit && ok; ++t) {
 					if (grp[t] != old) continue;
 					for (u = 0; u < n_hit; ++u) {
 						if (grp[u] != neu) continue;
-						if (!mb_qspan_overlap(&hit[t], &hit[u])
+						if ((!hit[t].is_alt && !hit[u].is_alt)
+						    || !mb_qspan_overlap(&hit[t], &hit[u])
 						    || !mb_places_colocate(&pl[t], &pl[u], lift_tol)) {
 							ok = 0; break;
 						}
@@ -906,57 +924,6 @@ void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int 
 						if (grp[t] == old) grp[t] = neu;
 				}
 			}
-		}
-	}
-
-	/* 2b. ALT-ALTERNATE fold-in (placement-based, via the .alt correspondence).
-	 *
-	 * The per-base lift in step 2 groups an ALT twin with its primary only where
-	 * the lift is EXACT.  It fails when an .alt-internal structural indel
-	 * displaces the ALT twin's lifted placement beyond lift_tol, or drops the ALT
-	 * footprint into an insertion HOLE (unliftable) -- leaving the ALT twin as a
-	 * co-equal group representative that both steals the SAM-primary slot (read
-	 * placed on the ALT contig) and dilutes the primary's MAPQ to 0.  Recognize,
-	 * via the .alt record, that an ALT hit which (a) shares read bases with a
-	 * non-ALT hit -- same fragment, not a chimeric segment -- and (b) whose own
-	 * footprint lifts, through the lift blocks at or next to its ends, to within
-	 * lift_tol of that non-ALT hit's footprint (mb_alt_fold_supported), is an
-	 * ALTERNATE PLACEMENT of that locus.  Fold its whole group into the non-ALT
-	 * hit's group when every member of it shares read bases with that hit.  The
-	 * correspondence must be local: an ALT contig's overall primary span can
-	 * cover a genuinely competing locus far from where this hit lifts.
-	 *
-	 * Applied ONLY to an ALT hit whose group has NO non-ALT member (the exact
-	 * lift already failed to co-locate it).  Paralog-safe: only ALT-vs-non-ALT
-	 * folds; two genuine primary loci are both non-ALT and never merge here, so a
-	 * truly ambiguous multi-mapper keeps MAPQ 0.  This does NOT discard ALT hits
-	 * categorically -- an ALT hit with no overlapping primary (a read genuinely
-	 * from an ALT-only region) stays an independent representative. */
-	{
-		uint8_t *grp_has_pri = Kcalloc(km, uint8_t, n_hit);
-		if (grp_has_pri) {
-			for (i = 0; i < n_hit; ++i)
-				if (!hit[i].is_alt) grp_has_pri[grp[i]] = 1;
-			for (i = 0; i < n_hit; ++i) {
-				if (!hit[i].is_alt) continue;            /* fold ALT hits only */
-				if (grp_has_pri[grp[i]]) continue;        /* already grouped with a primary */
-				for (j = 0; j < n_hit; ++j) {
-					int old, neu, t;
-					if (hit[j].is_alt) continue;          /* into a non-ALT hit */
-					if (grp[j] == grp[i]) continue;
-					if (!mb_qspan_overlap(&hit[i], &hit[j])) continue;
-					if (!mb_alt_fold_supported(l2b, &hit[i], &pl[j], lift_tol))
-						continue;
-					for (t = 0; t < n_hit; ++t)
-						if (grp[t] == grp[i] && !mb_qspan_overlap(&hit[t], &hit[j])) break;
-					if (t < n_hit) continue;              /* a member is a different segment */
-					old = grp[i]; neu = grp[j];
-					for (t = 0; t < n_hit; ++t) if (grp[t] == old) grp[t] = neu;
-					grp_has_pri[grp[i]] = 1;
-					break;
-				}
-			}
-			kfree(km, grp_has_pri);
 		}
 	}
 
@@ -998,9 +965,6 @@ void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int 
 	 * between groups the read is reported on the representative that fits it
 	 * best, and on the primary assembly when that too ties. */
 	{
-		int *opar = Kmalloc(km, int, n_hit);
-		int32_t *gbest = Kmalloc(km, int32_t, n_hit);
-		uint8_t *top = Kcalloc(km, uint8_t, n_hit);
 		for (i = 0; i < n_hit; ++i) {
 			int p = hit[i].parent;
 			/* ids are array indices here (mb_set_parent/mb_sync_hits ran last) */
@@ -1035,7 +999,6 @@ void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int 
 				if (hit[k].parent == hit[t].id) hit[k].parent = hit[b].id;
 			hit[b].parent = hit[b].id;
 		}
-		kfree(km, opar); kfree(km, gbest); kfree(km, top);
 	}
 
 	/* 4b. ZERO the suboptimal fields on every post-grouping representative
@@ -1067,7 +1030,6 @@ void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int 
 		 * group instead of every hit per group: O(R*n_hit) rather than
 		 * O(R^2*n_hit) for R representatives.  With a large -N (best_n) R can
 		 * reach the hundreds on a read with many exact copies. */
-		int *gofs = Kcalloc(km, int, n_hit + 1), *gmem = Kmalloc(km, int, n_hit);
 		for (i = 0; i < n_hit; ++i) ++gofs[grp[i] + 1];
 		for (i = 0; i < n_hit; ++i) gofs[i + 1] += gofs[i];
 		for (i = 0; i < n_hit; ++i) gmem[gofs[grp[i]]++] = i;
@@ -1120,10 +1082,10 @@ void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int 
 				}
 			}
 		}
-		kfree(km, gofs); kfree(km, gmem);
 	}
 
-	kfree(km, pl); kfree(km, grp); kfree(km, rep);
+	kfree(km, pl); kfree(km, grp); kfree(km, rep); kfree(km, opar);
+	kfree(km, gbest); kfree(km, top); kfree(km, gofs); kfree(km, gmem);
 }
 
 void mb_hit_sort(void *km, int *n_regs, mb_hit_t *r)
@@ -1374,7 +1336,7 @@ mb_hit_t *mb_map_sai(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, con
 		 * SAM primary/secondary reflect the new grouping; gated so non-ALT reads pay
 		 * nothing. */
 		if (mb_any_alt(n_hit, hit)) mb_reconcile_alt(b->km, idx->l2b, n_hit, hit, sub_diff, opt->lift_tol);
-		mb_set_sam_pri(n_hit, hit, !!(opt->flag & MB_F_PRIMARY5));
+		mb_set_sam_pri_alt(n_hit, hit, !!(opt->flag & MB_F_PRIMARY5));
 	}
 	for (i = 0; i < n_hit; ++i) {
 		hit[i].frac_high = (int32_t)(255. * hi_cov / qlen);

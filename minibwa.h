@@ -36,11 +36,19 @@
 
 #define MB_CIGAR_STR  "MIDNSHP=XB"
 
+/*
+ * mb_opt_t is part of the library's ABI. Callers allocate it themselves (on the
+ * stack in api-test/ex-*.c) and mb_opt_init() fills it in without checking its
+ * size or version. New fields are to be appended at the end of the struct, but
+ * that still changes its size, so a program that uses the library must be
+ * rebuilt against the matching minibwa.h whenever libminibwa.a changes.
+ */
 typedef struct {
 	uint64_t flag;
 	// seeding options
 	int32_t min_len; // min seed length
-	int32_t max_sub_occ; // look for shorter seed if smem occ below this value
+	int32_t max_sub_occ; // run Pass-2 sub-SMEM reseeding only when SA-interval size <= this value (0 disables Pass-2)
+	int32_t min_sub_occ; // run Pass-2 sub-SMEM reseeding only when SA-interval size >= this value (default 1 = no lower gate)
 	int32_t max_occ; // max interval occurrence
 	// general algorithm options
 	int32_t bw, bw_long; // bandwidth

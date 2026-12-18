@@ -105,6 +105,12 @@ Minibwa provides basic APIs for loading index and aligning reads.
 [api-test/ex-one.c](api-test/ex-one.c) shows an example to align each read
 independently; [api-test/ex-batch.c](api-test/ex-batch.c) aligns multiple reads
 in batch, which is faster and also supports paired-end mapping.
+
+`mb_opt_t` is allocated by the caller and filled in by `mb_opt_init()`, so its
+layout is part of the library's ABI. New fields are to be appended at the end of
+the struct, but any change to it still changes its size: rebuild programs that
+use the library against the matching `minibwa.h` whenever `libminibwa.a` changes.
+
 [dev.md](dev.md) explains how minibwa differs from BWA-MEM and minimap2.
 
 ## License

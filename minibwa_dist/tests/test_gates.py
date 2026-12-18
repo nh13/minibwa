@@ -327,6 +327,23 @@ def test_decoder_suite_runs_when_bucket_feature_drops(tmp_path: Path) -> None:
     assert (repo / feature.tests / "test-decode.sh").is_file()
 
 
+def test_trailing_ambiguity_suite_runs_without_bucket_or_decoder(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    manifest = load_manifest(repo / "minibwa_dist/features.toml")
+    _suite(tmp_path / "test/l2b-trailing-ambi", "test-ambi.sh", exit_code=0)
+
+    results = run_feature_suites(tmp_path, manifest, ("l2b-trailing-ambi",))
+
+    assert [result.name for result in results] == ["tests:l2b-trailing-ambi"]
+    assert results[0].passed
+    feature = next(f for f in manifest.features if f.name == "l2b-trailing-ambi")
+    assert feature.output == "conditional"
+    assert feature.tests == "test/l2b-trailing-ambi"
+    assert (repo / feature.tests / "test-ambi.sh").is_file()
+    assert (repo / feature.tests / "check-ambi.c").is_file()
+    assert (repo / "test/l2b-bucket/Makefile").is_file()
+
+
 def test_a_merged_features_suites_run_and_pass(tmp_path: Path) -> None:
     _suite(tmp_path / "test/x", "test-a.sh", exit_code=0)
     _suite(tmp_path / "test/x", "test-b.sh", exit_code=0)

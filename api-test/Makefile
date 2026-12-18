@@ -17,3 +17,15 @@ mbmap-batch:ex-batch.c ../libminibwa.a
 
 clean:
 	rm -f $(EXE)
+
+# A `make B2=1` libminibwa.a holds cp_occ code that calls into bwa-mem3 (C++
+# libbwa.a and its dependencies, linked only into ../minibwa), so these
+# helpers cannot link against it. Refuse with a clear message rather than fail
+# on undefined mb_b2_* symbols. ../.build-mode records the parent build's mode.
+# Skip the check only when every requested goal is `clean`: a bare `make` (the
+# default goal) and a mixed `make clean all` both still link the examples.
+ifneq ($(filter-out clean,$(or $(MAKECMDGOALS),all)),)
+ifneq ($(filter 1,$(B2))$(filter b2:%,$(shell cat ../.build-mode 2>/dev/null)),)
+$(error the api-test helpers link a native ../libminibwa.a only, and this is a B2=1 (cp_occ) build; run 'make clean && make' in the parent directory first)
+endif
+endif

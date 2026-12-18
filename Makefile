@@ -39,7 +39,7 @@ ifeq ($(ARCH), x86_64)
 endif
 
 .SUFFIXES:.c .o
-.PHONY:all clean depend
+.PHONY:all clean depend test
 
 .c.o:
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) $(INCLUDES) $< -o $@
@@ -54,6 +54,30 @@ libminibwa.a:$(LOBJS)
 
 minibwa:libminibwa.a $(MALLOC_O) $(AOBJS) main.o
 		$(CC) $(CFLAGS) $(LDFLAGS) $(MALLOC_O) $(AOBJS) main.o -o $@ -L. -lminibwa $(LIBS)
+
+# Run the ALT liftover-group suite. Each script builds its own fixtures, but several
+# drive the api-test helpers, which live in their own Makefile and are not part of `all`
+# -- without them those scripts fail on a fresh checkout. Set MB_STOCK to a stock
+# minibwa to enable the no-.alt byte-identity comparisons; they are skipped without it.
+# The scripts also need mawk (the SAM assertions call it by name; another awk will not
+# do) and python3 (the fixture generators). Each script is syntax-checked first:
+# sh runs a script up to a syntax error and can still exit 0.
+test:minibwa
+		@for t in mawk python3; do \
+			command -v $$t >/dev/null 2>&1 || { echo "ERROR: 'make test' needs $$t on PATH" >&2; exit 1; }; \
+		done
+		$(MAKE) -C api-test asan=$(asan)
+		@if [ -z "$$MB_STOCK" ]; then \
+			echo "NOTE: MB_STOCK unset -> the no-.alt byte-identity-vs-stock comparisons are SKIPPED."; \
+			echo "      Set MB_STOCK=<path to a stock minibwa> to exercise that invariant."; \
+		fi
+		@d=$$(mktemp -d) || exit 1; fail=0; \
+		for t in test/altlg/test-*.sh; do \
+			printf '%s: ' "$$t"; \
+			if sh -n "$$t" > "$$d/log" 2>&1 && sh "$$t" > "$$d/log" 2>&1; then echo PASS; \
+			else echo FAIL; cat "$$d/log"; fail=1; fi; \
+			rm -f "$$d/log"; \
+		done; rm -rf "$$d"; exit $$fail
 
 clean:
 		rm -fr *.o a.out $(PROG) *~ *.a *.dSYM
@@ -80,7 +104,7 @@ ksw2_extd2_sse.o: ksw2.h
 ksw2_extz2_sse.o: ksw2.h
 ksw2_ll_sse.o: ksw2.h
 kthread.o: kthread.h
-l2bit.o: kommon.h l2bit.h kseq.h
+l2bit.o: kommon.h l2bit.h md5.h kseq.h
 lchain.o: mbpriv.h minibwa.h l2bit.h bwt.h kommon.h bseq.h kalloc.h ksort.h
 libsais.o: libsais.h
 libsais64.o: libsais.h libsais64.h

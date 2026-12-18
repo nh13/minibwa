@@ -301,6 +301,18 @@ def test_mate_rescue_log_gap_has_a_registered_scoring_suite() -> None:
     assert (directory / "Makefile").is_file()
 
 
+def test_l2b_bucket_has_a_registered_constructor_suite() -> None:
+    repo = Path(__file__).resolve().parents[2]
+    manifest = load_manifest(repo / "minibwa_dist/features.toml")
+    feature = next(f for f in manifest.features if f.name == "l2b-bucket")
+    assert feature.output == "identical"
+    assert feature.tests == "test/l2b-bucket"
+    directory = repo / feature.tests
+    assert [p.name for p in directory.glob("test-*.sh")] == ["test-reference.sh"]
+    assert (directory / "check-reference.c").is_file()
+    assert (directory / "Makefile").is_file()
+
+
 def test_a_merged_features_suites_run_and_pass(tmp_path: Path) -> None:
     _suite(tmp_path / "test/x", "test-a.sh", exit_code=0)
     _suite(tmp_path / "test/x", "test-b.sh", exit_code=0)

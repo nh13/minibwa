@@ -325,6 +325,18 @@ tests = "test/mate-rescue-log-gap"
 summary = "use the rescued read's mode for maximum-segment gap rescoring, matching regular alignment"
 upstream = { status = "unsubmitted" }
 
+# --- reference decoding and lookup slices from lh3/minibwa#79 ---
+# Keep the earlier feature order unchanged; merge these before the l2bit.c/h hub.
+# fork PR nh13/minibwa#64 (supersedes #49, which had no manifest block)
+[[feature]]
+name = "l2b-bucket"
+branch = "perf/p79-l2b-bucket"
+required = false
+output = "identical"
+tests = "test/l2b-bucket"
+summary = "narrow contig and ambiguity lookups with an in-memory 1Mb bucket index; the saved reference format is unchanged"
+upstream = { status = "unsubmitted" }
+
 # --- the hub: touches 9 shared files, merges last, never blocks the build ---
 [[feature]]
 name = "alt-liftgroup"

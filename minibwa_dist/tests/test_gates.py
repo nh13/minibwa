@@ -313,6 +313,20 @@ def test_l2b_bucket_has_a_registered_constructor_suite() -> None:
     assert (directory / "Makefile").is_file()
 
 
+def test_decoder_suite_runs_when_bucket_feature_drops(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    manifest = load_manifest(repo / "minibwa_dist/features.toml")
+    _suite(tmp_path / "test/l2b-decode", "test-decode.sh", exit_code=0)
+
+    results = run_feature_suites(tmp_path, manifest, ("l2b-decode",))
+
+    assert [result.name for result in results] == ["tests:l2b-decode"]
+    assert results[0].passed
+    feature = next(f for f in manifest.features if f.name == "l2b-decode")
+    assert feature.tests == "test/l2b-decode"
+    assert (repo / feature.tests / "test-decode.sh").is_file()
+
+
 def test_a_merged_features_suites_run_and_pass(tmp_path: Path) -> None:
     _suite(tmp_path / "test/x", "test-a.sh", exit_code=0)
     _suite(tmp_path / "test/x", "test-b.sh", exit_code=0)

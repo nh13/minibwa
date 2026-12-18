@@ -36,11 +36,13 @@ void *mb_b2_load(const char *prefix);
 /* Check that the bwa-mem3 index at `prefix` describes the same reference as
  * `l2b` (minibwa's reference layer, which the cp_occ positions are resolved
  * against): the .bwt.2bit.64 length must be 2*l2b->tot_len+1, the .ann contigs
- * must match l2b's names, lengths and offsets, and a sample of .pac bases
- * outside ambiguous runs must match l2b. A stale bwa-mem3 index left at the
- * prefix otherwise leaves every read unmapped without an error. Returns 0 on a
- * match; otherwise prints the first difference to stderr and returns -1. */
-int mb_b2_check_ref(const char *prefix, const l2b_t *l2b);
+ * must match l2b's names, lengths and offsets, and, when `check_bases` is set,
+ * the .amb ambiguous positions and every .pac base outside them must match l2b
+ * (pass 0 when l2b was rebuilt from this .pac/.amb, which cannot differ). A
+ * stale bwa-mem3 index left at the prefix otherwise leaves reads unmapped or
+ * misplaced without an error. Returns 0 on a match; otherwise prints a diagnostic
+ * to stderr and returns -1, including on C++ allocation failure. */
+int mb_b2_check_ref(const char *prefix, const l2b_t *l2b, int check_bases);
 
 /* Free the handle (deletes the FMI_search, which frees cp_occ / sa_*). */
 void  mb_b2_destroy(void *b2);
@@ -64,8 +66,8 @@ void  mb_b2_sa_batch(void *km, void *b2, int64_t n, uint64_t *a);
 
 /* Cheaply read the SA sampling rate of the cp_occ index at `prefix`
  * (<prefix>.bwt.2bit.64) WITHOUT doing a full mb_b2_load. Returns the SA
- * interval (1<<sa_compx, e.g. 8 or 16), or -1 if the file is absent, unreadable
- * or matches neither the tagged nor the legacy 1/8 layout. Used by
+ * interval (1<<sa_compx, e.g. 8 or 16), or -1 if the file is absent, unreadable,
+ * matches neither the tagged nor the legacy 1/8 layout, or allocation fails. Used by
  * regime discovery to label/rank a cp_occ regime without paying the cost of
  * loading it. */
 int mb_b2_peek_sa_intv(const char *prefix);

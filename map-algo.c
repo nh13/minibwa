@@ -78,9 +78,9 @@ end_idx_load_mmap:
  *
  * Reference layer (idx->l2b): prefer minibwa's own <prefix>.l2b when it is
  * present -- loading it is a cheap slurp (~1s on hg38). Only when it is absent
- * fall back to Phase-2 reconstruction, rebuilding the reference in memory from
- * the bwa-mem3 index's own layer (<prefix>.pac/.amb/.ann, via mb_b2_load_bns +
- * l2b_from_bns). Reconstruction is byte-identical to the real .l2b (task-4
+ * (or fails to load) fall back to Phase-2 reconstruction, rebuilding the
+ * reference in memory from the bwa-mem3 index's own layer
+ * (<prefix>.pac/.amb/.ann, via mb_b2_load_bns + l2b_from_bns). Reconstruction is byte-identical to the real .l2b (task-4
  * test/report) but loops over the entire 2N packed reference, which costs ~8.5s
  * on hg38 -- so it is worth avoiding whenever the .l2b already exists (the
  * common case: bwa-mem2/3 indexes are usually built alongside minibwa's). The
@@ -94,26 +94,37 @@ static mb_idx_t *mb_idx_load_b2(const char *prefix, int32_t is_meth)
 	uint8_t *pac;
 	int64_t l_pac;
 	l2b_t *l2b;
-	char fn_l2b[1024];
+	char *fn_l2b;
+	int l2b_from_pac = 0;
 	if (is_meth) return 0; /* not supported by the cp_occ backend yet */
 	b2 = mb_b2_load(prefix);
 	if (!b2) return 0; /* mb_b2_load has said why */
-	snprintf(fn_l2b, sizeof fn_l2b, "%s.l2b", prefix);
+	fn_l2b = (char*)malloc(strlen(prefix) + 5); /* sized to the prefix: no truncation */
+	if (!fn_l2b) { fprintf(stderr, "[ERROR] out of memory loading the cp_occ index\n"); mb_b2_destroy(b2); return 0; }
+	strcat(strcpy(fn_l2b, prefix), ".l2b");
 	l2b = l2b_load(fn_l2b); /* fast path: co-located .l2b present */
-	if (!l2b) { /* .l2b absent -> Phase-2 reconstruction from the cp_occ index's bns/pac */
+	if (!l2b) { /* .l2b absent or unloadable -> Phase-2 reconstruction from the cp_occ index's bns/pac */
 		if (mb_b2_load_bns(prefix, &bns, &pac, &l_pac) != 0) {
-			fprintf(stderr, "[ERROR] no '%s' and the reference could not be rebuilt from the bwa-mem3 index's .pac/.ann/.amb\n", fn_l2b);
+			fprintf(stderr, "[ERROR] no usable '%s' and the reference could not be rebuilt from the bwa-mem3 index's .pac/.ann/.amb\n", fn_l2b);
+			free(fn_l2b);
 			mb_b2_destroy(b2);
 			return 0;
 		}
 		l2b = l2b_from_bns(bns, pac, l_pac);
 		mb_b2_free_bns(bns, pac); /* l2b_from_bns deep-copies; bns/pac not needed anymore */
-		if (!l2b) { mb_b2_destroy(b2); return 0; }
+		if (!l2b) { free(fn_l2b); mb_b2_destroy(b2); return 0; }
+		l2b_from_pac = 1;
 	}
+	free(fn_l2b);
 	/* The cp_occ positions are resolved against l2b, so a stale bwa-mem3 index
 	 * at this prefix would silently leave every read unmapped; refuse it. */
-	if (mb_b2_check_ref(prefix, l2b) != 0) { l2b_destroy(l2b); mb_b2_destroy(b2); return 0; }
+	if (mb_b2_check_ref(prefix, l2b, /*check_bases=*/!l2b_from_pac) != 0) { l2b_destroy(l2b); mb_b2_destroy(b2); return 0; }
 	idx = kom_calloc(mb_idx_t, 1);
+	if (!idx) {
+		fprintf(stderr, "[ERROR] out of memory loading the cp_occ index\n");
+		l2b_destroy(l2b); mb_b2_destroy(b2);
+		return 0;
+	}
 	idx->l2b = l2b; idx->b2 = b2; idx->bwt = 0; idx->is_meth = 0;
 	return idx;
 }

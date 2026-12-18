@@ -458,6 +458,7 @@ int main_map(int argc, char *argv[])
 	const char *forced_regime = 0;
 	uint64_t index_mem_cap = 0;
 	int list_regimes = 0;
+	int is_hic = 0;
 	ketopt_t o = KETOPT_INIT;
 	kstring_t hdr_ins = {0,0,0}, hdr = {0,0,0};
 
@@ -579,6 +580,9 @@ int main_map(int argc, char *argv[])
 			return usage_map(stdout, &mo);
 		}
 	}
+	/* Hi-C is --hic or an explicit -5P; record it before --chain-only adds
+	 * MB_F_NO_PAIRING below, so -5 --chain-only is not mistaken for Hi-C. */
+	is_hic = (mo.flag & (MB_F_PRIMARY5|MB_F_NO_PAIRING)) == (MB_F_PRIMARY5|MB_F_NO_PAIRING);
 	if (mo.flag & MB_F_NO_ALN) mo.flag |= MB_F_NO_PAIRING | MB_F_PAF;
 	// --list-regimes only needs the index prefix; every other mode also needs >=1 read file
 	if (argc - o.ind < (list_regimes? 1 : 2)) {
@@ -588,7 +592,9 @@ int main_map(int argc, char *argv[])
 
 	is_meth = !!(mo.flag & MB_F_METH);
 	{
-		mb_regime_t rgs[16];
+		/* Room for every native regime an incremental -u build can leave (bundled
+		 * plus sidecars) and a co-located cp_occ index, so neither crowds out the other. */
+		mb_regime_t rgs[64];
 		/* Pick the mode bit that the regime's mode_mask must satisfy. cp_occ
 		 * regimes advertise MB_MODE_SRPE only, so anything that is not plain
 		 * short-read/paired-end must map to a non-SRPE bit to exclude them
@@ -600,9 +606,10 @@ int main_map(int argc, char *argv[])
 		uint32_t mode;
 		if (is_meth)                        mode = MB_MODE_METH;
 		else if (mo.flag & MB_F_LONG)       mode = MB_MODE_LR;   /* -x lr / --long */
-		/* --hic sets both bits (-5P); require both so plain -5 stays SR/PE and
-		 * keeps the cp_occ regimes eligible (they advertise MB_MODE_SRPE only). */
-		else if ((mo.flag & (MB_F_PRIMARY5|MB_F_NO_PAIRING)) == (MB_F_PRIMARY5|MB_F_NO_PAIRING))
+		/* --hic sets both bits (-5P); require both so plain -5 (with or without
+		 * --chain-only) stays SR/PE and keeps the cp_occ regimes eligible (they
+		 * advertise MB_MODE_SRPE only). */
+		else if (is_hic)
 			mode = MB_MODE_HIC;  /* --hic (-5P) */
 		else                                mode = MB_MODE_SRPE;
 #ifdef MB_HAVE_B2
@@ -610,7 +617,7 @@ int main_map(int argc, char *argv[])
 #else
 		int b2_available = 0;
 #endif
-		int nrg = mb_regime_discover(argv[o.ind], is_meth, b2_available, rgs, 16);
+		int nrg = mb_regime_discover(argv[o.ind], is_meth, b2_available, rgs, (int)(sizeof rgs / sizeof rgs[0]));
 		if (list_regimes) {
 			if (nrg == 0) {
 				fprintf(stderr, "[ERROR] index not found (missing .l2b/.mbw); build one with 'minibwa index'\n");
@@ -689,6 +696,11 @@ int main_map(int argc, char *argv[])
 			if (hdr_ins.s) free(hdr_ins.s);
 			return 1;
 		}
+		/* The cp_occ loader always reads the index onto the heap, so a --mmap
+		 * request cannot share one mapped copy across processes; say so rather
+		 * than let the run look like a mapped load. */
+		if (use_mmap && rgs[pick].backend == MB_BACKEND_CP_OCC && kom_verbose >= 1)
+			fprintf(stderr, "[WARNING] cp_occ regime '%s' is loaded onto the heap; --mmap is ignored for it\n", rgs[pick].name);
 		if (kom_verbose >= 3)
 			fprintf(stderr, "[M::regime] selected '%s' (est %.1f GB; budget %.1f GB)\n",
 			        rgs[pick].name, rgs[pick].est_ram/1e9, budget/1e9);

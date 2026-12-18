@@ -388,6 +388,9 @@ or with
 or
 .B --meth
 is an error.
+A cp_occ regime is always loaded onto the heap, so
+.B --mmap
+does not apply to it (minibwa warns) and processes do not share its index.
 .TP
 .B --version
 Print version number

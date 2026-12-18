@@ -193,6 +193,33 @@ static int read_u64_at(const char *path, long offset, uint64_t *out){
 	return n == 1 ? 0 : -1;
 }
 
+#ifdef MB_HAVE_B2
+/* Is the .l2b metadata consistent? Check the magic, packed-word count and
+ * contig lengths without reading the sequence (header: magic[4], pad[4],
+ * n_ctg@8, tot_len@16, n_pac@56, then n_ctg u64 lengths at 64).
+ * On success stores the file size in *size. */
+static int l2b_loadable(const char *fn, uint64_t *size){
+	struct stat st;
+	char magic[4];
+	uint64_t n_ctg, tot_len, n_pac, sum = 0, len, i;
+	FILE *fp;
+	if (stat(fn, &st) != 0) return 0;
+	if (read_u64_at(fn, 8, &n_ctg) != 0 || read_u64_at(fn, 16, &tot_len) != 0 || read_u64_at(fn, 56, &n_pac) != 0) return 0;
+	if (n_pac != tot_len / 32 + (tot_len % 32 != 0)) return 0;
+	if (n_ctg > (uint64_t)st.st_size / 8) return 0; /* corrupt count: the lengths alone would not fit */
+	if ((fp = fopen(fn, "rb")) == 0) return 0;
+	if (fread(magic, 1, 4, fp) != 4 || memcmp(magic, L2B_MAGIC, 4) != 0 || fseek(fp, 64, SEEK_SET) != 0) { fclose(fp); return 0; }
+	for (i = 0; i < n_ctg; ++i) {
+		if (fread(&len, 8, 1, fp) != 1) { fclose(fp); return 0; }
+		sum += len;
+	}
+	fclose(fp);
+	if (sum != tot_len) return 0;
+	*size = (uint64_t)st.st_size;
+	return 1;
+}
+#endif
+
 /* Read `len` raw bytes at byte offset `offset` in `path` into `buf`. Returns 0
  * on success, -1 if the file can't be opened, seeked, or is too short. Used to
  * read the sidecar magic for validation (a byte compare, so endianness-safe
@@ -386,16 +413,17 @@ int mb_regime_discover(const char *prefix, int is_meth, int b2_available, mb_reg
 	/* cp_occ regime: a second SA-lookup backend (bwa-mem2/bwa-mem3's
 	 * checkpointed OCC structure) that trades RAM for SMEM/SA-lookup speed.
 	 * Only offered when the caller says the backend is compiled in AND a
-	 * co-located bwa-mem3 index is present for this prefix. */
-	if (b2_available && n < max) {
-		char fn_b2[1152], fn_pac[1152], fn_amb[1152], fn_ann[1152];
+	 * co-located bwa-mem3 index is present for this prefix. Paths are built at
+	 * the prefix's full length, as mb_b2_peek_sa_intv and the loader build
+	 * theirs, so discovery and loading agree on a long prefix. */
+	char *fn_cp = b2_available && n < max? (char*)malloc(strlen(prefix) + 16) : 0; /* + ".bwt.2bit.64" */
+	if (fn_cp) {
 		struct stat st_b2, st_pac, st_amb, st_ann;
-		snprintf(fn_b2,  sizeof fn_b2,  "%s.bwt.2bit.64", prefix);
-		snprintf(fn_pac, sizeof fn_pac, "%s.pac", prefix);
-		snprintf(fn_amb, sizeof fn_amb, "%s.amb", prefix);
-		snprintf(fn_ann, sizeof fn_ann, "%s.ann", prefix);
-		if (stat(fn_b2, &st_b2) == 0 && stat(fn_pac, &st_pac) == 0 &&
-		    stat(fn_amb, &st_amb) == 0 && stat(fn_ann, &st_ann) == 0) {
+		int have_b2 = stat(strcat(strcpy(fn_cp, prefix), ".bwt.2bit.64"), &st_b2) == 0 &&
+			stat(strcat(strcpy(fn_cp, prefix), ".pac"), &st_pac) == 0 &&
+			stat(strcat(strcpy(fn_cp, prefix), ".amb"), &st_amb) == 0 &&
+			stat(strcat(strcpy(fn_cp, prefix), ".ann"), &st_ann) == 0;
+		if (have_b2) {
 			int intv = mb_b2_peek_sa_intv(prefix); /* 8, 16, ... or -1 if absent or malformed */
 			if (intv > 0) {
 				mb_regime_t *g = &out[n];
@@ -414,10 +442,12 @@ int mb_regime_discover(const char *prefix, int is_meth, int b2_available, mb_reg
 				 * is loaded whether or not the native .mbw exists, so stat it
 				 * here rather than reuse the native-only l2b_size. Without one,
 				 * reconstruction holds the slurped .pac and the l2b copy, both
-				 * 2 bits/base, at once: about twice the .pac. */
+				 * 2 bits/base, at once: about twice the .pac. The loader rejects bad
+				 * magic, inconsistent contig lengths and non-exact packed-word counts
+				 * before allocating packed bases; those files take reconstruction too. */
 				{
-					struct stat st_own_l2b;
-					uint64_t ref_ram = stat(fn_l2b, &st_own_l2b) == 0? (uint64_t)st_own_l2b.st_size
+					uint64_t own_l2b_size;
+					uint64_t ref_ram = l2b_loadable(strcat(strcpy(fn_cp, prefix), ".l2b"), &own_l2b_size)? own_l2b_size
 						: 2 * (uint64_t)st_pac.st_size;
 					g->est_ram = (uint64_t)st_b2.st_size + ref_ram + MB_REGIME_MARGIN;
 				}
@@ -441,6 +471,7 @@ int mb_regime_discover(const char *prefix, int is_meth, int b2_available, mb_reg
 				n++;
 			}
 		}
+		free(fn_cp);
 	}
 #else
 	(void)b2_available; /* M3's cp_occ backend isn't compiled in; nothing to discover */

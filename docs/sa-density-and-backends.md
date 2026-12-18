@@ -67,7 +67,8 @@ with an error suggesting `--index-mem`, `--mmap` or a sparser `-u`. An explicit
 bwa-mem3 index sits at the prefix and even under `--mmap`; you get one only by
 naming it, e.g. `-x sr --index-regime sa8-b2`. `--list-regimes` still shows them. A
 prefix with *only* a bwa-mem3 index therefore needs `--index-regime`; without it
-`map` exits with an error saying so.
+`map` exits with an error saying so. A cp_occ regime is always heap-loaded: with
+`--mmap` minibwa warns, and processes do not share its index.
 
 **Mode restriction:** the cp_occ (`-b2`) regimes are **short-read / paired-end
 only** and **require `-x sr`**. Naming one under the default adaptive preset
@@ -110,9 +111,18 @@ minibwa's `-b2` seeding then loads `ref.bwt.2bit.64`/`.pac`/`.amb`/`.ann`. It
 prefers a co-located `ref.l2b` for the reference layer (fast); if none exists it
 reconstructs the reference from the bwa-mem3 index itself, so a bwa-mem3-only
 index still maps. At load it checks that the bwa-mem3 index describes the same
-reference as `ref.l2b` (total length, contig names and lengths, and a sample of
-bases) and refuses a stale one with an error, so rebuild both indexes after a
-reference change.
+reference as `ref.l2b` (total length, contig names and lengths, the ambiguous
+positions, and every base outside them) and refuses a stale one with an error, so
+rebuild both indexes after a reference change. It does not compare the
+`.bwt.2bit.64` content with `.pac`: bwa-mem3 writes them together, so a mismatch
+there means a bwa-mem3 index rebuilt only in part.
+
+This stricter comparison requires the separate terminal-ambiguity importer fix
+`c478d6b116919ec90ac51c05c55d4ac0afb43dd9` before the cp_occ transition is installed.
+Rebuild native `.l2b` indexes made by an older importer if a contig ends in any
+non-ACGT base, including an all-ambiguous contig. Rebuilding with the old importer
+will not repair them. `make test-b2` includes same-FASTA end-to-end checks for this
+prerequisite; the cp_occ branch alone is not expected to pass those checks.
 
 The cp_occ backend is **compile-optional** — it is present only in a
 `make B2=1` build (linked against a bwa-mem3 `libbwa.a`). A stock `make` build

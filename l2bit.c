@@ -363,7 +363,7 @@ l2b_t *l2b_load(const char *fn)
 		l2b->ctg[i].off = off;
 		off += l2b->ctg[i].len;
 	}
-	if (off != l2b->tot_len) goto load_failure;
+	if (off != l2b->tot_len || l2b->n_pac != l2b->tot_len / 32 + (l2b->tot_len % 32 != 0)) goto load_failure;
 	l2b->ambi = kom_malloc(l2b_intv_t, l2b->n_ambi);
 	l2b->mask = kom_malloc(l2b_intv_t, l2b->n_mask);
 	l2b->pac = kom_malloc(uint64_t, l2b->n_pac);
@@ -423,7 +423,7 @@ l2b_t *l2b_load_mmap(const char *fn, int preload)
 		l2b->ctg[i].off = off;
 		off += lens[i];
 	}
-	if (off != l2b->tot_len) goto mmap_failure;
+	if (off != l2b->tot_len || l2b->n_pac != l2b->tot_len / 32 + (l2b->tot_len % 32 != 0)) goto mmap_failure;
 
 	foff = 64 + l2b->n_ctg * 8; // point large arrays into the mapped file
 	l2b->ambi = (l2b_intv_t*)(base + foff); foff += l2b->n_ambi * 16;

@@ -157,7 +157,7 @@ endif
 # ===========================================================================
 
 .SUFFIXES:.c .o
-.PHONY:all clean depend test-b2
+.PHONY:all clean depend test-b2 test-b2-exceptions test-b2-reference
 
 .c.o:
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) $(INCLUDES) $< -o $@
@@ -181,13 +181,36 @@ minibwa:libminibwa.a $(MALLOC_O) $(AOBJS) $(B2OBJS) $(B3_DEPS) main.o
 
 # cp_occ backend tests (test/b2-regime.sh): need a B2 build and the bwa-mem3
 # executable that matches its libbwa.a. Under B2=1 a BWAMEM3_DIR without
-# libbwa.a is already refused when the Makefile is read.
-test-b2:minibwa
+# libbwa.a is already refused when the Makefile is read. The minibwa prerequisite
+# is declared only under B2=1, so a wrong-mode call fails before it can relink
+# minibwa or flip .build-mode.
 ifneq ($(B2),1)
+test-b2 test-b2-exceptions test-b2-reference:
 		@echo "test-b2 needs a cp_occ build: make test-b2 B2=1 BWAMEM3_DIR=<bwa-mem3 checkout>" >&2; exit 1
 else
+test-b2:minibwa test-b2-exceptions test-b2-reference
 		@[ -x "$(BWAMEM3_DIR)/bwa-mem3" ] || { echo "test-b2: no bwa-mem3 executable in BWAMEM3_DIR ($(BWAMEM3_DIR)); build it there first" >&2; exit 1; }
 		MINIBWA=./minibwa BWAMEM3="$(BWAMEM3_DIR)/bwa-mem3" sh test/b2-regime.sh
+
+# Rename only the BNS lifetime calls in the test object, so the helper can
+# verify cleanup after throwing without replacing bwa-mem3's real loader.
+test-b2-exceptions:minibwa
+		@set -eu; work=$$(mktemp -d "$${TMPDIR:-/tmp}/minibwa-b2-exceptions.XXXXXX"); \
+		trap 'rm -rf "$$work"' EXIT; \
+		$(CXX) -c -std=c++14 -O3 -g -Wall $(B3_ARCH_FLAGS) -I$(BWAMEM3_DIR)/src -I. \
+			-Dbns_restore=mb_test_bns_restore -Dbns_destroy=mb_test_bns_destroy b2idx.cpp -o "$$work/b2idx.o"; \
+		$(CXX) -std=c++14 -O3 -g -Wall $(LDFLAGS) -I$(BWAMEM3_DIR)/src -I. test/b2-exceptions.cpp \
+			"$$work/b2idx.o" -L. -lminibwa $(B3_LDLIBS) $(LIBS) -o "$$work/check-exceptions"; \
+		MINIBWA=./minibwa BWAMEM3="$(BWAMEM3_DIR)/bwa-mem3" CHECK_EXCEPTIONS="$$work/check-exceptions" sh test/b2-exceptions.sh
+
+# Generated chunk-boundary, loader and same-FASTA ambiguity checks. The latter
+# require the separate terminal-ambiguity feature and rebuilt native indexes.
+test-b2-reference:minibwa
+		@set -eu; work=$$(mktemp -d "$${TMPDIR:-/tmp}/minibwa-b2-reference-build.XXXXXX"); \
+		trap 'rm -rf "$$work"' EXIT; \
+		$(CXX) -std=c++14 -O3 -g -Wall $(LDFLAGS) -I. test/b2-reference.cpp b2idx.o \
+			-L. -lminibwa $(B3_LDLIBS) $(LIBS) -o "$$work/check-reference"; \
+		MINIBWA=./minibwa BWAMEM3="$(BWAMEM3_DIR)/bwa-mem3" CHECK_REFERENCE="$$work/check-reference" sh test/b2-reference.sh
 endif
 
 clean:

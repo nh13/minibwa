@@ -91,13 +91,15 @@ static void check_window(const l2b_t *l2b, int tid, int64_t st, int64_t en)
 
 static void check_reference(l2b_t *l2b, const char *constructor)
 {
-    int tid, k;
+    int tid, k, phase, len;
     int64_t off = 0, cst;
     int rev;
     uint64_t rng = 71;
     label = constructor;
     require(l2b != 0, "constructor returned a reference");
+#ifndef L2B_TEST_DECODE_ONLY
     require(l2b->bkt_ctg != 0 && l2b->bkt_ambi != 0, "lookup buckets initialized");
+#endif
     require(l2b->n_ctg == 3 && l2b->n_ambi == N_HOLES, "contig and ambiguity counts");
     for (tid = 0; tid < 3; ++tid) {
         char name[32];
@@ -112,6 +114,9 @@ static void check_reference(l2b_t *l2b, const char *constructor)
             if (en > lengths[tid]) en = lengths[tid];
             check_window(l2b, tid, st, en);
         }
+        for (phase = 0; phase < 4; ++phase)
+            for (len = 1; len <= 8; ++len)
+                check_window(l2b, tid, 16 + phase, 16 + phase + len);
         check_window(l2b, tid, 0, lengths[tid] < 32? lengths[tid] : 32);
         check_window(l2b, tid, lengths[tid] - 32, lengths[tid]);
         off += lengths[tid];
@@ -122,7 +127,7 @@ static void check_reference(l2b_t *l2b, const char *constructor)
     check_window(l2b, 0, 16, 40);
     check_window(l2b, 2, BUCKET - 61, BUCKET - 21);
     require(l2b_intv2cid(l2b, lengths[0] - 1, lengths[0] + 1, &cst, &rev) == -1, "reject cross-contig interval");
-    printf("PASS %s: 1811 reference windows, contig/ambiguity lookups and boundaries\n", constructor);
+    printf("PASS %s: 1907 reference windows, contig/ambiguity lookups and boundaries\n", constructor);
 }
 
 #ifdef MB_HAVE_B2

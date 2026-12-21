@@ -337,6 +337,16 @@ tests = "test/l2b-bucket"
 summary = "narrow contig and ambiguity lookups with an in-memory 1Mb bucket index; the saved reference format is unchanged"
 upstream = { status = "unsubmitted" }
 
+# fork PR nh13/minibwa#68 (supersedes #50)
+[[feature]]
+name = "l2b-decode"
+branch = "perf/p79-l2b-decode"
+required = false
+output = "identical"
+tests = "test/l2b-decode"
+summary = "decode four packed reference bases per lookup through a 256-entry table, preserving scalar handling of unaligned ends and ambiguity masking"
+upstream = { status = "unsubmitted" }
+
 # --- the hub: touches 9 shared files, merges last, never blocks the build ---
 [[feature]]
 name = "alt-liftgroup"

@@ -72,10 +72,12 @@ static mb_bwt_t *mb_bwt_libsais(const l2b_t *l2b, int sa_bit, int both_strand, i
 	int use_int32;
 
 #ifdef LIBSAIS_OPENMP
-	// resolve a non-positive count (e.g. `genbwt -t 0`) the way libsais_omp does,
-	// before any num_threads() clause and before the rank builder sizes its buffers
+	// a non-positive count (`index -t 0`, `genbwt -t 0`) means all cores, the way
+	// libsais_omp resolves it; done before any num_threads() clause and before
+	// the rank builder sizes its buffers
 	if (n_thread <= 0) n_thread = omp_get_max_threads();
 	if (n_thread <= 0) n_thread = 1;
+	if (kom_verbose >= 3) fprintf(stderr, "[M::%s] building the BWT with %d thread(s)\n", __func__, n_thread);
 #endif
 	n_fwd = l2b->tot_len;
 	len = n_fwd * (is_meth? 2 : 1) * (both_strand? 2 : 1);
@@ -213,10 +215,9 @@ int main_fa2bit(int argc, char *argv[])
 	if (argc - o.ind < 2) return usage_fa2bit(stderr, seed);
 	l2b = l2b_import(argv[o.ind], seed);
 	kom_assert(l2b, "failed to read the genome FASTA.");
-	if (!mb_check_idx_len(l2b, 0)) {
-		l2b_destroy(l2b);
-		return 1;
-	}
+	// no mb_check_idx_len() here: conversion does not use the 5-byte sort keys, and
+	// both output formats hold longer references. genbwt, index and the index
+	// loaders enforce the mapping limit.
 	if (out_pac)
 		l2b_save_pac(argv[o.ind+1], l2b, both_strand);
 	else
@@ -284,7 +285,7 @@ static int usage_genbwt(FILE *fp, int sa_bit, int n_thread)
 	fprintf(fp, "  -u INT      SA sample rate at 1/(1<<INT) [%d]\n", sa_bit);
 	fprintf(fp, "  -1          forward strand only\n");
 #ifdef LIBSAIS_OPENMP
-	fprintf(fp, "  -t INT      number of threads [%d]\n", n_thread);
+	fprintf(fp, "  -t INT      number of threads; 0 or less for all cores [%d]\n", n_thread);
 #endif
 	fprintf(fp, "  --help      print this help message\n");
 	return fp == stdout? 0 : 1;
@@ -361,7 +362,7 @@ static int usage_index(FILE *fp, uint64_t seed, int sa_bit, int n_thread)
 	fprintf(fp, "  -l        low-memory GPL'd algorithm for BWT construction\n");
 	fprintf(fp, "  -b NUM    block size (effective with -l) [10m]\n");
 #ifdef LIBSAIS_OPENMP
-	fprintf(fp, "  -t INT    number of threads (effective w/o -l) [%d]\n", n_thread);
+	fprintf(fp, "  -t INT    number of threads (effective w/o -l); 0 or less for all cores [%d]\n", n_thread);
 #endif
 	fprintf(fp, "  --meth    build FM-index for BS-seq mapping\n");
 	fprintf(fp, "  --help    print this help message\n");
@@ -516,7 +517,12 @@ int main_index(int argc, char *argv[])
 	mb_bwt_t *bwt = 0;
 
 	while ((c = ketopt(&o, argc, argv, 1, "ls:u:b:t:", long_opts)) >= 0) {
-		if (c == 't') n_thread = atoi(o.arg);
+		if (c == 't') {
+			n_thread = atoi(o.arg);
+#ifdef LIBSAIS_OPENMP
+			if (n_thread <= 0) n_thread = omp_get_max_threads(); // 0 or less: all cores, as for genbwt
+#endif
+		}
 		else if (c == 'l') low_mem = 1;
 		else if (c == 'b') block_size = kom_parse_num(o.arg, 0);
 		else if (c == 'u') {

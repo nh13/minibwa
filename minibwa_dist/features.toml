@@ -347,6 +347,19 @@ tests = "test/l2b-decode"
 summary = "decode four packed reference bases per lookup through a 256-entry table, preserving scalar handling of unaligned ends and ambiguity masking"
 upstream = { status = "unsubmitted" }
 
+# fork PR nh13/minibwa#71; upstream lh3/minibwa#85
+# Existing .l2b files must be rebuilt; their on-disk format is unchanged.
+[[feature]]
+name = "l2b-trailing-ambi"
+branch = "fix/l2b-trailing-ambi"
+required = false
+output = "conditional"
+condition = "a contig ends in ambiguous or soft-masked bases and its .l2b index is rebuilt"
+negative = "align the chrM fixture (no contig-terminal ambiguity or soft masking); SAM must be byte-identical to stock"
+tests = "test/l2b-trailing-ambi"
+summary = "record ambiguous and soft-mask runs through contig ends; rebuild existing .l2b indexes to correct their intervals"
+upstream = { pr = 85, status = "open" }
+
 # --- the hub: touches 9 shared files, merges last, never blocks the build ---
 [[feature]]
 name = "alt-liftgroup"

@@ -253,16 +253,17 @@ void mb_bwt_extend(const mb_bwt_t *bwt, const mb_sai_t *ik, mb_sai_t ok[4], int 
 static int64_t mb_bwt_back(const mb_bwt_t *f, const uint8_t *q, int64_t st, int64_t pos, int64_t min_occ, mb_sai_t *p)
 {
 	int64_t i = pos - 1;
+	int use_pre = f->pre && pos - st >= f->pre_len;
 	mb_sai_t ok[4];
 	assert(q[pos] < 4); // the backward pass never involves N
-	if (f->pre && pos - st >= f->pre_len) { // then use precomputed k-mer index instead of base-by-base extension
+	if (use_pre) { // then use precomputed k-mer index instead of base-by-base extension
 		uint64_t z = 0, l = 0;
 		for (i = pos; l < f->pre_len; --i, ++l) // get the k-mer
 			z = z << 2 | q[i];                  // NB: this loop doesn't check N
 		assert(z < 1<<f->pre_len*2);
 		*p = f->pre[z];
-	} else p->size = 0;
-	if (p->size < min_occ) { // then we need to use the standard procedure
+	}
+	if (!use_pre || p->size < min_occ) { // no k-mer loaded (even with min_occ==0) or its interval is too small: use the standard procedure
 		mb_bwt_set_intv(f, q[pos], p);
 		i = pos - 1;
 	}
@@ -583,7 +584,7 @@ void mb_bwt_cache(mb_bwt_t *bwt, int32_t len)
 	if (bwt->pre) free(bwt->pre);
 	bwt->pre_len = len;
 	bwt->pre = kom_calloc(mb_sai_t, 1 << len*2);
-	mb_bwt_count_kmer(bwt, len, bwt->pre);
+	if (bwt->pre) mb_bwt_count_kmer(bwt, len, bwt->pre); // if calloc() fails, SMEM finding goes base by base
 }
 
 /*************************

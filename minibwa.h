@@ -148,9 +148,11 @@ void mb_idx_destroy(mb_idx_t *idx);
  * No index loader (mb_idx_load(), mb_idx_load_mmap() or any other) reads an
  * .alt, and none looks for one beside the index: ALT mode is on only when the
  * caller names the file here, so an .alt left over from another build of the
- * reference cannot switch it on.  The file must match the index (see
- * l2b_set_alt() for the checks); one made against a different reference is
- * refused.
+ * reference cannot switch it on.  The file must have been made against this
+ * index, which is the caller's responsibility: contig names and lengths are
+ * always checked, but the sequence only where an @SQ line carries M5, and a
+ * differing M5 on a contig with ambiguous bases is only a warning (see
+ * l2b_set_alt()).
  *
  * Returns the number of ALT records loaded, -1 if the file cannot be read or
  * memory runs out, -2 if it does not match the index, or -3 if it is not a

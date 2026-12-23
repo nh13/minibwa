@@ -331,20 +331,19 @@ the MD5 of the upper-cased contig sequence as in the SAM specification, it must
 also match the MD5 of that contig in the index; lines without
 .B M5
 are checked on name and length alone. The index stores every ambiguous base as
-N and does not keep a run of them at the end of a contig, so it cannot
-reproduce the
+N, so it cannot reproduce the
 .B M5
-of a contig with IUPAC codes other than N, or one that ends in ambiguous bases.
+of a contig with IUPAC codes other than N.
 A differing
 .B M5
 on a contig with ambiguous bases recorded in the index is therefore reported
-with a warning and not checked; on any other contig it is a mismatch, including
-a contig whose only ambiguous bases are a run at its end, which the index does
-not record. For such a contig, once the reference is confirmed to match, remove
+with a warning and not checked; on any other contig it is a mismatch. An index
+built by an older version of minibwa does not record a run of ambiguous bases at
+the end of a contig, so a correct
 .B M5
-from its
-.B @SQ
-line. Minibwa refuses a file that fails these checks and exits with an error.
+can be a mismatch or go unchecked there; rebuild the index with
+.BR "minibwa index" .
+Minibwa refuses a file that fails these checks and exits with an error.
 Malformed records, including those with a clip between aligned blocks, are
 skipped with a warning.
 .TP

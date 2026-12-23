@@ -46,7 +46,7 @@ class MissingBranch(AssemblyError):
 
 
 class MergeFailed(AssemblyError):
-    """`git merge` refused to start. Not a conflict, and not something to commit."""
+    """`git merge` refused to start or died. Not a conflict, and not something to commit."""
 
 
 class UnknownStopTarget(AssemblyError):
@@ -152,6 +152,15 @@ def _try_merge(repo: Path, feature: Feature, ref: str) -> tuple[bool, tuple[str,
             )
         git(repo, "-c", "commit.gpgsign=false", "commit", "--no-edit")
         return True, ()
+    if merge.returncode != 1:
+        # 1 is a conflict; anything else is git dying, possibly after it wrote the
+        # conflict but before rerere could replay a resolution. That is no verdict
+        # on the feature, so fail rather than record a drop.
+        git(repo, "merge", "--abort", check=False)
+        raise MergeFailed(
+            f"merging '{ref}' for feature '{feature.name}' failed with status "
+            f"{merge.returncode}: {merge.stderr.strip() or merge.stdout.strip()}"
+        )
 
     return False, conflicts
 
@@ -172,9 +181,10 @@ def assemble(
 
     Merges run in manifest order: disjoint features first, the hub last. An
     optional feature that will not merge is dropped and recorded; a required one
-    raises. The starting branch is always restored -- on success, on abort, and
-    on any unexpected git failure -- with the single deliberate exception of
-    `stop_at` below.
+    raises. A merge that git refuses to start, or that dies leaving unmerged paths,
+    raises `MergeFailed` for any feature: it is no verdict on that feature.
+    The starting branch is always restored -- on success, on abort, and on any
+    unexpected git failure -- with the single deliberate exception of `stop_at` below.
 
     `stop_at` is training mode: stop at that feature and LEAVE its conflicted
     merge in the worktree, so a human resolves it at the exact intermediate state

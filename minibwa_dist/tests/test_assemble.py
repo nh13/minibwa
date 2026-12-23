@@ -1,5 +1,6 @@
 """Tests for the merge-assembly engine."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -277,6 +278,42 @@ def test_a_detached_head_is_restored_to_its_commit(repo: Path) -> None:
     assert run(repo, "rev-parse", "HEAD") == start
     assert run(repo, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD", "must still be detached"
     assert not (repo / "a.c").exists(), "the assembled tree must not be left in the worktree"
+
+
+def test_assembly_starts_no_background_maintenance(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A detached `rerere gc` holds MERGE_RR.lock, which the next merge needs."""
+    branch_touching(repo, "feat/a", "a.c", "a\n")
+    manifest = Manifest(features=(_feature("a", "feat/a"),), withdrawn=())
+    run(repo, "config", "maintenance.auto", "true")
+    trace = tmp_path / "trace"
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+
+    assemble(repo, manifest, "master", "dist-next", remote="fork")
+
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    commands = [e["argv"][1:] for e in events if e["event"] == "start"]
+    assert any("merge" in argv for argv in commands), "the trace did not record the merge"
+    assert not [argv for argv in commands if "maintenance" in argv or "gc" in argv]
+
+
+@pytest.mark.parametrize("stop_at", [None, "x"])
+def test_a_merge_killed_by_a_held_rerere_lock_fails_instead_of_dropping(
+    repo: Path, stop_at: str | None
+) -> None:
+    """git dies before replaying the resolution; that says nothing about the feature."""
+    conflicting_branch(repo, "feat/x")
+    manifest = Manifest(features=(_feature("x", "feat/x"),), withdrawn=())
+    run(repo, "config", "rerere.enabled", "true")
+    lock = repo / ".git" / "MERGE_RR.lock"
+    lock.touch()
+
+    with pytest.raises(MergeFailed, match="MERGE_RR.lock"):
+        assemble(repo, manifest, "master", "dist-next", remote="fork", stop_at=stop_at)
+
+    assert run(repo, "rev-parse", "--abbrev-ref", "HEAD") == "master"
+    assert run(repo, "status", "--porcelain", "--untracked-files=no") == ""
 
 
 def test_a_merge_that_never_started_is_not_read_as_a_rerere_hit(repo: Path) -> None:

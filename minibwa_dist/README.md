@@ -133,7 +133,7 @@ what `--stop-at` gives you:
 
 ```sh
 cd ~/work/git/minibwa/ops-distro
-git fetch nh13 '+refs/heads/*:refs/remotes/nh13/*' --prune
+git -c maintenance.auto=false fetch nh13 '+refs/heads/*:refs/remotes/nh13/*' --prune
 git config rerere.enabled true && git config rerere.autoUpdate true
 
 pixi exec -s python=3.12 python -m minibwa_dist.cli sync --repo . --base master \
@@ -142,12 +142,13 @@ pixi exec -s python=3.12 python -m minibwa_dist.cli sync --repo . --base master 
 git diff --name-only --diff-filter=U     # resolve every one of these
 make -j8                                  # MUST build before you record anything
 git add -- <resolved paths>               # explicit paths only
-git -c commit.gpgsign=false commit --no-edit
+git -c commit.gpgsign=false -c maintenance.auto=false commit --no-edit
 git reset --hard HEAD~1                   # discard the merge; rerere keeps the resolution
 ```
 
-You should see `Recorded resolution for '<file>'`. Re-run the plain sync; the feature should now
-merge. Then publish the cache:
+`maintenance.auto=false` keeps git from leaving a background `rerere gc` that holds the lock the next
+merge needs. You should see `Recorded resolution for '<file>'`. Re-run the plain sync; the feature
+should now merge. Then publish the cache:
 
 ```sh
 git push nh13 rerere-cache

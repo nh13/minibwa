@@ -817,7 +817,8 @@ int main_map(int argc, char *argv[])
 				return 1;
 			}
 		}
-		/* A named cp_occ regime requires -x sr. The adaptive mode (the default
+		/* A named cp_occ regime requires a non-adaptive short-read mode (-x sr,
+		 * or --adap=no). The adaptive mode (the default
 		 * "adap" preset, or --adap=yes) maps reads longer than max_sr_len in
 		 * long-read mode but would still seed them on cp_occ, which is validated
 		 * on short reads only. --long/-x lr, --hic and --meth are excluded by
@@ -827,7 +828,7 @@ int main_map(int argc, char *argv[])
 			for (i = 0; i < nrg; ++i)
 				if (rgs[i].backend == MB_BACKEND_CP_OCC && strcmp(rgs[i].name, forced_regime) == 0) break;
 			if (i < nrg) {
-				fprintf(stderr, "[ERROR] cp_occ regime '%s' requires -x sr; the adaptive mode (default preset, or --adap=yes) would seed reads longer than -l on it\n", forced_regime);
+				fprintf(stderr, "[ERROR] cp_occ regime '%s' requires a non-adaptive short-read mode (-x sr, or --adap=no); the adaptive mode (default preset, or --adap=yes) would seed reads longer than -l on it\n", forced_regime);
 				if (hdr_ins.s) free(hdr_ins.s);
 				return 1;
 			}

@@ -147,7 +147,7 @@ static mb_idx_t *mb_idx_load_b2(const char *prefix, int32_t is_meth)
 	free(fn_l2b);
 	/* The cp_occ positions are resolved against l2b, so a stale bwa-mem3 index
 	 * at this prefix would silently leave every read unmapped; refuse it. */
-	if (mb_b2_check_ref(prefix, l2b, /*check_bases=*/!l2b_from_pac) != 0) { l2b_destroy(l2b); mb_b2_destroy(b2); return 0; }
+	if (mb_b2_check_ref(prefix, l2b, /*check_bases=*/!l2b_from_pac) != 0 || mb_b2_probe_ref(b2, l2b, prefix) != 0) { l2b_destroy(l2b); mb_b2_destroy(b2); return 0; }
 	idx = kom_calloc(mb_idx_t, 1);
 	if (!idx) {
 		fprintf(stderr, "[ERROR] out of memory loading the cp_occ index\n");

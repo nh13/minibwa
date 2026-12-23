@@ -1133,7 +1133,7 @@ int main_mem(int argc, char *argv[])
 	mb_opt_t mo;
 	char *fn_out = 0, *rg_line = 0;
 	const char *alt_fn = 0;
-	int32_t no_alt = 0;
+	int32_t no_alt = 0, info = 0;
 	kstring_t hdr_ins = {0,0,0}, hdr = {0,0,0};
 	mb_idx_t *idx;
 
@@ -1182,8 +1182,7 @@ int main_mem(int argc, char *argv[])
 			else kom_dbg_flag |= MB_DBG_NO_ALT_SURVIVE;                // --dbg-no-alt-survive
 		}
 		else if (c == 318) { if (mb_parse_lift_tol(o.arg, &mo.lift_tol) != 0) return 1; } // --alt-lift-tol
-		else if (c == 901) { puts(MB_VERSION); return 0; }
-		else if (c == 902) return usage_mem(stdout, &mo);
+		else if (c == 901 || c == 902) { if (info == 0) info = c; } // --version or --help; see below
 		/* Stock `mem` ignores a switch it does not know, or one missing its
 		 * argument, and so does this one: without --alt, `mem` stays a drop-in
 		 * replacement. Refuse only a misuse of its own long options -- --alt or
@@ -1203,7 +1202,18 @@ int main_mem(int argc, char *argv[])
 				fprintf(stderr, "[ERROR] ambiguous option \"%s\"\n", argv[o.erri]);
 				return 1;
 			}
+			if (l == 0) { /* "--=x": ketopt calls it ambiguous and returns early; finish its bookkeeping */
+				ketopt_permute(argv, o.erri, o.n_args);
+				o.pos = 0, o.ind = o.i - o.n_args;
+			}
 		}
+	}
+	/* Stock `mem` has neither --version nor --help and ignores both, so they act
+	 * only when there is nothing to map: no operand at all. */
+	if (info != 0 && argc == o.ind) {
+		if (info == 902) return usage_mem(stdout, &mo);
+		puts(MB_VERSION);
+		return 0;
 	}
 	if (argc - o.ind < 2) return usage_mem(stderr, &mo);
 

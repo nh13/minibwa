@@ -24,7 +24,7 @@ fewer SA entries (less RAM) but needs more BWT steps per lookup; denser sampling
 is the reverse.
 
 - `-u 4` → 1/16 (**the default** when `minibwa index` gets no `-u`; smallest RAM)
-- `-u 3` → 1/8 — ~5–6% faster mapping for ~+3 GB RAM
+- `-u 3` → 1/8 — ~12% faster mapping for ~+3 GB RAM
 - `-u 2` → 1/4 (denser still; rarely worth it)
 
 The rate is stored in the `.mbw` header, so **existing indexes keep working** —
@@ -60,8 +60,11 @@ Regime names encode the density fraction and backend:
 picks the fastest native regime that fits the memory budget. The budget is
 `min(host RAM, cgroup limit, --index-mem)`. If no preferred regime fits, it takes
 the smallest-footprint regime that does fit; if nothing fits at all, `map` exits
-with an error suggesting `--index-mem`, `--mmap` or a sparser `-u`. An explicit
-`--index-regime NAME` always wins over auto.
+with an error suggesting `--index-mem`, `--mmap` or a sparser `-u`. With `--mmap`,
+the native regime whose SA is bundled in `ref.mbw` counts as fitting whatever its
+size, because it is paged in on demand; a regime that reads an `.sa.uN` sidecar is
+loaded into memory and must still fit. An explicit `--index-regime NAME` always
+wins over auto.
 
 **cp_occ is opt-in.** Auto-selection never picks a `-b2` regime, even when a
 bwa-mem3 index sits at the prefix and even under `--mmap`; you get one only by
@@ -91,10 +94,13 @@ minibwa index -u 3 ref.fa ref            # 1/8 (faster, ~+3 GB)
 minibwa index -u 3,4 ref.fa ref          # BOTH densities in one pass
 ```
 
-`-u 3,4` builds the BWT **once** and writes the densest sampling into `ref.mbw`
-plus a `ref.sa.u4` sidecar for the other density — so a single build gives you
-both `sa8` and `sa16` regimes to choose between at map time, with no duplicated
-BWT work.
+On a fresh index, `-u 3,4` builds the BWT **once** and writes the densest sampling
+into `ref.mbw` plus a `ref.sa.u4` sidecar for the other density — so a single build
+gives you both `sa8` and `sa16` regimes to choose between at map time, with no
+duplicated BWT work. If a `ref.mbw` built from the same reference already exists,
+it is reused with the density it has, and any other density goes to a sidecar:
+after `-u 4`, `-u 3,4` adds `sa8` as `ref.sa.u3`. The regimes are the same, but
+under `--mmap` only the bundled one is memory-mapped.
 
 ### cp_occ backend index (optional)
 
@@ -130,19 +136,22 @@ the reference at evenly spaced offsets, skipping any that touch an ambiguous
 base, and requires each to occur in the FM index, at its own offset when it
 occurs once. An unrelated reference fails at once, and so does a rotated or
 reverse-complemented copy unless every probed 32-mer occurs more than once in the
-FM index, since a repeated 32-mer is checked for presence only. The probe is a
-sample: on a reference much longer than
-4096 × 32 bp, an edit of a few bases that no probed window covers goes
-undetected, so still rebuild both indexes together. On hg38 the probe takes
+FM index, since a repeated 32-mer is checked for presence only. A reference with
+no 32-mer clear of ambiguous bases, such as one shorter than 32 bp, is not probed
+at all. The probe is a sample: on a reference much longer than 4096 × 32 bp, an
+edit of a few bases that no probed window covers goes undetected, so still
+rebuild both indexes together. On hg38 the probe takes
 about 20 ms (Apple M3 Ultra; 7-9 ms when repeated warm), against about 1 s to
 load the FM index from a warm page cache.
 
-The ambiguity comparison is strict, and minibwa's importer currently drops an
+The ambiguity comparison is strict. An importer without the terminal-run fix
+(part of the distribution build as the `l2b-trailing-ambi` feature) drops an
 ambiguous (non-ACGT) run at the very end of a contig, which bwa-mem3's `.amb`
-records. A co-located `ref.l2b` for such a reference (hg38 among them: chr1
-ends in N) is therefore refused. Until the importer records that run, move
-`ref.l2b` aside for cp_occ mapping; the loader then rebuilds the reference from
-the bwa-mem3 files, at the cost of a slower load.
+records. A `ref.l2b` that such an importer wrote for a reference like hg38,
+where chr1 ends in N, is therefore refused. Rebuild it with `minibwa index`
+from a build that has the fix. Otherwise move `ref.l2b` aside for cp_occ
+mapping; the loader then rebuilds the reference from the bwa-mem3 files, at the
+cost of a slower load.
 
 If memory runs out in cp_occ seeding while reads are being mapped, `map` prints
 `[ERROR] out of memory while mapping with the bwa-mem3 index; the output is
@@ -159,7 +168,9 @@ cp_occ index` and aborts instead.) A `make B2=1` build
 inspects a bwa-mem3 index at the prefix even when no `-b2` regime is named, so
 such a run ends the same way if memory runs out during that brief check. (Reading
 a usable `ref.l2b` is the exception: that loader is shared with the native regimes
-and does not report running out of memory, so `map` may crash there.)
+and never prints this message. With its allocation checks, which the distribution
+build has through the `l2b-bucket` feature, it treats the file as unusable, and the
+reference is rebuilt from the bwa-mem3 files. Without them `map` may crash there.)
 
 An index file that is missing, is not a regular file, or fails the checks made
 during discovery (the header, size and trailer of `.bwt.2bit.64`), by contrast, only
@@ -253,8 +264,9 @@ minibwa index -u 3,4 ref.fa ref
 minibwa map -t 16 --index-mem 10G ref reads_1.fq reads_2.fq > out.sam   # picks sa16
 
 # Fastest short-read PE (needs a `make B2=1` binary; cp_occ must be named, with `-x sr`):
-minibwa index ref.fa ref            # ref.l2b speeds the cp_occ load (but see section 3 if a contig ends in N)
+minibwa index ref.fa ref            # ref.l2b speeds the cp_occ load (see section 3 if a contig ends in N)
 bwa-mem3 index -p ref ref.fa
-minibwa map --list-regimes ref      # note the -b2 name: sa8-b2 for a 1/8 bwa-mem3 build
+minibwa map --list-regimes ref      # note the -b2 name it lists, and pass that name below
+# sa8-b2 is a 1/8 bwa-mem3 build; replace it if yours is listed under another name:
 minibwa map -t 16 -x sr --index-regime sa8-b2 ref reads_1.fq reads_2.fq > out.sam
 ```

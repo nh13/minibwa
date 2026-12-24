@@ -1,14 +1,52 @@
+#define _DEFAULT_SOURCE // expose fileno() under -std=c99 (glibc)
 #include <zlib.h>
 #include <stdio.h>
 #include <assert.h>
+#include <sys/stat.h>
 #include "kommon.h"
 #include "l2bit.h"
 #include "kseq.h"
 KSEQ_INIT(gzFile, gzread)
 
+#define L2B_BKT_SHIFT 20
+
+static inline int l2b_take(uint64_t *rest, uint64_t n, uint64_t size) // consume n records of size bytes from rest; 0 if they do not fit
+{
+	if (n > *rest / size) return 0;
+	*rest -= n * size;
+	return 1;
+}
+
+static char *l2b_take_str(char **p, uint64_t *rest) // return the string at *p and step past it; NULL if it does not end within rest bytes
+{
+	char *s = *p, *e = *rest? (char*)memchr(s, 0, *rest) : 0;
+	if (e == 0) return 0;
+	*rest -= e - s + 1;
+	*p = e + 1;
+	return s;
+}
+
+static int l2b_build_bkt(l2b_t *l2b) // index ctg[] and ambi[], both sorted and non-overlapping, by 1Mb buckets; 0 if out of memory
+{
+	uint64_t b, i, j, n = (l2b->tot_len >> L2B_BKT_SHIFT) + 2;
+	if (l2b->tot_len == 0) return 1; // every lookup on an empty reference returns before it reads a bucket
+	l2b->bkt_ctg = kom_malloc(uint64_t, n);
+	l2b->bkt_ambi = kom_malloc(uint64_t, n);
+	if (l2b->bkt_ctg == 0 || l2b->bkt_ambi == 0) return 0; // l2b_destroy frees the other one
+	for (b = i = j = 0; b < n; ++b) {
+		uint64_t p = b << L2B_BKT_SHIFT;
+		while (i + 1 < l2b->n_ctg && l2b->ctg[i].off + l2b->ctg[i].len <= p) ++i;
+		while (j < l2b->n_ambi && l2b->ambi[j].en <= p) ++j;
+		l2b->bkt_ctg[b] = i, l2b->bkt_ambi[b] = j;
+	}
+	return 1;
+}
+
 static int64_t l2b_pos2cid(const l2b_t *l2b, int64_t s, int64_t len, int64_t *cst)
 {
-	int64_t lo = 0, hi = l2b->n_ctg, mid;
+	int64_t lo, hi, mid;
+	if (s < 0 || (uint64_t)s >= l2b->tot_len) return -1; // s is in no contig
+	lo = l2b->bkt_ctg[s >> L2B_BKT_SHIFT], hi = l2b->bkt_ctg[(s >> L2B_BKT_SHIFT) + 1] + 1;
 	while (lo < hi) {
 		const l2b_ctg_t *ctg;
 		mid = (lo + hi) / 2;
@@ -99,21 +137,14 @@ int64_t l2b_getambi(const l2b_t *l2b, int64_t tid, int64_t st, int64_t en, int32
 	g_beg = l2b->ctg[tid].off + st;
 	g_end = l2b->ctg[tid].off + en;
 
-	lo = 0, hi = l2b->n_ambi;
+	lo = l2b->bkt_ambi[g_beg >> L2B_BKT_SHIFT], hi = l2b->bkt_ambi[(g_beg >> L2B_BKT_SHIFT) + 1];
 	while (lo < hi) {
 		mid = (lo + hi) / 2;
 		if (l2b->ambi[mid].en > g_beg) hi = mid;
 		else lo = mid + 1;
 	}
 	i_st = lo;
-
-	lo = i_st, hi = l2b->n_ambi;
-	while (lo < hi) {
-		mid = (lo + hi) / 2;
-		if (l2b->ambi[mid].st >= g_end) hi = mid;
-		else lo = mid + 1;
-	}
-	i_en = lo;
+	for (i_en = i_st; i_en < l2b->n_ambi && l2b->ambi[i_en].st < g_end; ++i_en) {} // linear: the caller walks these intervals anyway
 
 	*n_ambi = i_en - i_st;
 	if (*n_ambi == 0) return -1;
@@ -177,11 +208,12 @@ static void l2b_add_seq(l2b_t *l2b, uint64_t len, const char *seq, const char *n
 	}
 }
 
-static void l2b_collate_str(l2b_t *l2b)
+static void l2b_collate_str(l2b_t *l2b) // if out of memory, leaves cat_name/cat_comm NULL and every ctg[] string as it was
 {
 	uint64_t i, tot_name = 0, tot_comm = 0;
 	char *p_name, *p_comm;
 	if (l2b->cat_name || l2b->cat_comm) return;
+	if (!l2b_build_bkt(l2b)) return; // import and reference reconstruction both end here; first, so that a failure leaves the strings alone
 	for (i = 0; i < l2b->n_ctg; ++i) {
 		l2b_ctg_t *ctg = &l2b->ctg[i];
 		tot_name += strlen(ctg->name) + 1;
@@ -189,6 +221,11 @@ static void l2b_collate_str(l2b_t *l2b)
 	}
 	p_name = l2b->cat_name = kom_calloc(char, tot_name);
 	p_comm = l2b->cat_comm = kom_calloc(char, tot_comm);
+	if (tot_name && (p_name == 0 || p_comm == 0)) { // tot_comm is 0 only when tot_name is
+		free(p_name); free(p_comm);
+		l2b->cat_name = l2b->cat_comm = 0;
+		return;
+	}
 	for (i = 0; i < l2b->n_ctg; ++i) {
 		l2b_ctg_t *ctg = &l2b->ctg[i];
 		uint64_t len;
@@ -205,6 +242,13 @@ static void l2b_collate_str(l2b_t *l2b)
 		} else len = 0;
 		p_comm += len + 1;
 	}
+}
+
+static void l2b_destroy_uncollated(l2b_t *l2b) // l2b_destroy for an l2b whose ctg[] strings are still individually allocated
+{
+	uint64_t i;
+	for (i = 0; l2b->ctg && i < l2b->n_ctg; ++i) { free(l2b->ctg[i].name); free(l2b->ctg[i].comm); }
+	l2b_destroy(l2b);
 }
 
 l2b_t *l2b_import(const char *fn, uint64_t seed)
@@ -225,11 +269,13 @@ l2b_t *l2b_import(const char *fn, uint64_t seed)
 	kseq_destroy(ks);
 	gzclose(fp);
 	l2b_collate_str(l2b);
+	if (l2b->n_ctg && l2b->cat_name == 0) { l2b_destroy_uncollated(l2b); return 0; }
 	return l2b;
 }
 
 void l2b_destroy(l2b_t *l2b)
 {
+	free(l2b->bkt_ctg); free(l2b->bkt_ambi);
 	if (l2b->mmap) { // ambi/mask/pac/cat_name/cat_comm point into the mapped file
 		free(l2b->ctg); // ctg[] is always heap-allocated
 		kom_munmap(l2b->mmap, l2b->mmap_len);
@@ -277,50 +323,56 @@ l2b_t *l2b_load(const char *fn)
 	FILE *fp;
 	char magic[4], *p_name, *p_comm;
 	uint32_t dummy;
-	uint64_t off, i, len_name, len_comm;
+	uint64_t off, i, len_name, len_comm, rest;
+	struct stat st;
 	l2b_t *l2b;
 	fp = fn == 0 || strcmp(fn, "-") == 0? stdin : fopen(fn, "rb");
 	if (fp == 0) return 0;
-	fread(magic, 1, 4, fp);
-	if (strncmp(magic, L2B_MAGIC, 4) != 0) {
+	if (fread(magic, 1, 4, fp) != 4 || strncmp(magic, L2B_MAGIC, 4) != 0) {
 		if (fp != stdin) fclose(fp);
 		return 0;
 	}
 	l2b = kom_calloc(l2b_t, 1);
-	fread(&dummy, 4, 1, fp);
-	fread(&l2b->n_ctg, 8, 1, fp);
-	fread(&l2b->tot_len, 8, 1, fp);
-	fread(&l2b->n_ambi, 8, 1, fp);
-	fread(&l2b->n_mask, 8, 1, fp);
-	fread(&len_name, 8, 1, fp);
-	fread(&len_comm, 8, 1, fp);
-	fread(&l2b->n_pac, 8, 1, fp);
+	if (l2b == 0) {
+		if (fp != stdin) fclose(fp);
+		return 0;
+	}
+	if (fread(&dummy, 4, 1, fp) != 1 || fread(&l2b->n_ctg, 8, 1, fp) != 1 || fread(&l2b->tot_len, 8, 1, fp) != 1
+		|| fread(&l2b->n_ambi, 8, 1, fp) != 1 || fread(&l2b->n_mask, 8, 1, fp) != 1 || fread(&len_name, 8, 1, fp) != 1
+		|| fread(&len_comm, 8, 1, fp) != 1 || fread(&l2b->n_pac, 8, 1, fp) != 1)
+		goto load_failure;
+	rest = fp != stdin && fstat(fileno(fp), &st) == 0 && S_ISREG(st.st_mode)? (st.st_size > 64? st.st_size - 64 : 0) : UINT64_MAX; // bytes after the header
+	if (!l2b_take(&rest, l2b->n_ctg, 8) || !l2b_take(&rest, l2b->n_ambi, 16) || !l2b_take(&rest, l2b->n_mask, 16)
+		|| !l2b_take(&rest, l2b->n_pac, 8) || !l2b_take(&rest, len_name, 1) || !l2b_take(&rest, len_comm, 1))
+		goto load_failure;
 	l2b->ctg = kom_calloc(l2b_ctg_t, l2b->n_ctg);
+	if (l2b->n_ctg && l2b->ctg == 0) goto load_failure;
 	for (i = 0, off = 0; i < l2b->n_ctg; ++i) { // read contig lengths
-		fread(&l2b->ctg[i].len, 8, 1, fp);
+		if (fread(&l2b->ctg[i].len, 8, 1, fp) != 1) goto load_failure;
+		if (l2b->ctg[i].len > l2b->tot_len - off) goto load_failure; // checked one by one because the sum can wrap
 		l2b->ctg[i].off = off;
 		off += l2b->ctg[i].len;
 	}
-	if (off != l2b->tot_len) goto load_failure;
+	if (off != l2b->tot_len || l2b->n_pac != l2b->tot_len / 32 + (l2b->tot_len % 32 != 0)) goto load_failure;
 	l2b->ambi = kom_malloc(l2b_intv_t, l2b->n_ambi);
 	l2b->mask = kom_malloc(l2b_intv_t, l2b->n_mask);
 	l2b->pac = kom_malloc(uint64_t, l2b->n_pac);
 	l2b->cat_name = kom_malloc(char, len_name);
 	l2b->cat_comm = kom_malloc(char, len_comm);
-	fread(l2b->ambi, 16, l2b->n_ambi, fp);
-	fread(l2b->mask, 16, l2b->n_mask, fp);
-	fread(l2b->pac, 8, l2b->n_pac, fp);
-	fread(l2b->cat_name, 1, len_name, fp);
-	fread(l2b->cat_comm, 1, len_comm, fp);
+	if ((l2b->n_ambi && l2b->ambi == 0) || (l2b->n_mask && l2b->mask == 0) || (l2b->n_pac && l2b->pac == 0)
+		|| (len_name && l2b->cat_name == 0) || (len_comm && l2b->cat_comm == 0))
+		goto load_failure;
+	if (fread(l2b->ambi, 16, l2b->n_ambi, fp) != l2b->n_ambi || fread(l2b->mask, 16, l2b->n_mask, fp) != l2b->n_mask
+		|| fread(l2b->pac, 8, l2b->n_pac, fp) != l2b->n_pac || fread(l2b->cat_name, 1, len_name, fp) != len_name
+		|| fread(l2b->cat_comm, 1, len_comm, fp) != len_comm)
+		goto load_failure;
 	p_name = l2b->cat_name, p_comm = l2b->cat_comm;
 	for (i = 0; i < l2b->n_ctg; ++i) { // synchronize contig names and comments
 		l2b_ctg_t *ctg = &l2b->ctg[i];
-		ctg->name = p_name;
-		p_name += strlen(p_name) + 1;
-		ctg->comm = *p_comm? p_comm : 0;
-		p_comm += *p_comm? strlen(p_comm) + 1 : 1;
+		if ((ctg->name = l2b_take_str(&p_name, &len_name)) == 0 || (ctg->comm = l2b_take_str(&p_comm, &len_comm)) == 0) goto load_failure;
+		if (*ctg->comm == 0) ctg->comm = 0;
 	}
-	if (p_name - l2b->cat_name != len_name || p_comm - l2b->cat_comm != len_comm) goto load_failure;
+	if (len_name != 0 || len_comm != 0 || !l2b_build_bkt(l2b)) goto load_failure;
 	if (fp != stdin) fclose(fp);
 	return l2b;
 load_failure:
@@ -333,7 +385,7 @@ l2b_t *l2b_load_mmap(const char *fn, int preload)
 {
 	uint8_t *base;
 	const uint64_t *hdr, *lens;
-	uint64_t off, i, len_name, len_comm, foff;
+	uint64_t off, i, len_name, len_comm, foff, rest;
 	size_t map_len;
 	char *p_name, *p_comm;
 	l2b_t *l2b;
@@ -343,6 +395,7 @@ l2b_t *l2b_load_mmap(const char *fn, int preload)
 	if (map_len < 64 || strncmp((const char*)base, L2B_MAGIC, 4) != 0) { kom_munmap(base, map_len); return 0; }
 
 	l2b = kom_calloc(l2b_t, 1);
+	if (l2b == 0) { kom_munmap(base, map_len); return 0; }
 	l2b->mmap = base;
 	l2b->mmap_len = map_len;
 	hdr = (const uint64_t*)base; // hdr[0] is magic+dummy; fields start at hdr[1]
@@ -353,33 +406,36 @@ l2b_t *l2b_load_mmap(const char *fn, int preload)
 	len_name     = hdr[5];
 	len_comm     = hdr[6];
 	l2b->n_pac   = hdr[7];
+	rest = map_len - 64; // bytes after the header; bound every count before it is multiplied
+	if (!l2b_take(&rest, l2b->n_ctg, 8) || !l2b_take(&rest, l2b->n_ambi, 16) || !l2b_take(&rest, l2b->n_mask, 16)
+		|| !l2b_take(&rest, l2b->n_pac, 8) || !l2b_take(&rest, len_name, 1) || !l2b_take(&rest, len_comm, 1) || rest != 0)
+		goto mmap_failure;
 
 	l2b->ctg = kom_calloc(l2b_ctg_t, l2b->n_ctg); // ctg[] is not stored in the file
+	if (l2b->n_ctg && l2b->ctg == 0) goto mmap_failure;
 	lens = &hdr[8]; // contig lengths follow the 64-byte header
 	for (i = 0, off = 0; i < l2b->n_ctg; ++i) {
+		if (lens[i] > l2b->tot_len - off) goto mmap_failure; // checked one by one because the sum can wrap
 		l2b->ctg[i].len = lens[i];
 		l2b->ctg[i].off = off;
 		off += lens[i];
 	}
-	if (off != l2b->tot_len) goto mmap_failure;
+	if (off != l2b->tot_len || l2b->n_pac != l2b->tot_len / 32 + (l2b->tot_len % 32 != 0)) goto mmap_failure;
 
 	foff = 64 + l2b->n_ctg * 8; // point large arrays into the mapped file
 	l2b->ambi = (l2b_intv_t*)(base + foff); foff += l2b->n_ambi * 16;
 	l2b->mask = (l2b_intv_t*)(base + foff); foff += l2b->n_mask * 16;
 	l2b->pac  = (uint64_t*)  (base + foff); foff += l2b->n_pac  * 8;
 	l2b->cat_name = (char*)(base + foff);   foff += len_name;
-	l2b->cat_comm = (char*)(base + foff);   foff += len_comm;
-	if (foff != map_len) goto mmap_failure;
+	l2b->cat_comm = (char*)(base + foff);
 
 	p_name = l2b->cat_name, p_comm = l2b->cat_comm;
 	for (i = 0; i < l2b->n_ctg; ++i) { // synchronize contig names and comments
 		l2b_ctg_t *ctg = &l2b->ctg[i];
-		ctg->name = p_name;
-		p_name += strlen(p_name) + 1;
-		ctg->comm = *p_comm? p_comm : 0;
-		p_comm += *p_comm? strlen(p_comm) + 1 : 1;
+		if ((ctg->name = l2b_take_str(&p_name, &len_name)) == 0 || (ctg->comm = l2b_take_str(&p_comm, &len_comm)) == 0) goto mmap_failure;
+		if (*ctg->comm == 0) ctg->comm = 0;
 	}
-	if (p_name - l2b->cat_name != len_name || p_comm - l2b->cat_comm != len_comm) goto mmap_failure;
+	if (len_name != 0 || len_comm != 0 || !l2b_build_bkt(l2b)) goto mmap_failure;
 	return l2b;
 mmap_failure:
 	l2b_destroy(l2b);

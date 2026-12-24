@@ -29,6 +29,7 @@ typedef struct {
 	char *cat_name, *cat_comm;
 	void *mmap; // mmap pointer
 	size_t mmap_len; // mmap length (for munmap)
+	uint64_t *bkt_ctg, *bkt_ambi; // per 1Mb bucket: first contig (at most n_ctg-1) and ambiguous interval ending after the bucket start
 } l2b_t;
 
 #ifdef __cplusplus

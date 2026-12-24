@@ -61,6 +61,10 @@
 #      rescue-only mate fits only beside the paralog.  Each liftover group gets
 #      an attempt before any twin gets a second one, so the mate is rescued
 #      there; spending the attempts in score order leaves it unmapped.
+#  (RESCUE-DUP) two anchors rescue the mate to the same placement, and only the
+#      second rescue window holds a weaker copy of the mate's locus.  The second
+#      rescue is dropped as a duplicate, but its second peak must be kept on the
+#      first: losing it reports the mate as more certain than it is (md tag).
 #  (BASELINE) chrM PE with NO .alt: every hook is gated (mb_any_alt false / no ALT
 #      hits), so output is byte-identical across runs.
 #
@@ -79,6 +83,7 @@ MK_RESC="$MDIR/test/altlg/mkfixture-pe-rescue.sh"
 MK_APAIR="$MDIR/test/altlg/mkfixture-pe-altpair.sh"
 MK_RTIE="$MDIR/test/altlg/mkfixture-pe-rescuetie.sh"
 MK_RCROWD="$MDIR/test/altlg/mkfixture-pe-rescuecrowd.sh"
+MK_RDUP="$MDIR/test/altlg/mkfixture-pe-rescuedup.sh"
 MK_ADEEP="$MDIR/test/altlg/mkfixture-pe-altdeep.sh"
 MK_ABETTER="$MDIR/test/altlg/mkfixture-pe-altbetter.sh"
 MK_ATIE="$MDIR/test/altlg/mkfixture-pe-alttie.sh"
@@ -348,6 +353,20 @@ for want in 64:5081 128:5441; do
     [ "$at" = "1 chrP:${want#*:}" ] || fail "(RESCUE-CROWD) mate $mb primary is '${at:-none}' (proper-pair bit, place), expected '1 chrP:${want#*:}' -- ALT twins used up the rescue attempts"
 done
 ok "(RESCUE-CROWD) the mate is rescued beside the paralog despite $n_twin ALT twin hits"
+
+# =========================================================================
+echo "[test-pe] (RESCUE-DUP) building fixture ..."
+TD="$TMPD/rdup"; /bin/sh "$MK_RDUP" "$TD" 2>/dev/null
+run_pe "$TD" "$TMPD/rdup.sam"
+got=$(awk '$1=="r-dup"{f=int($2); if(int(f/128)%2==1 && int(f/256)%2==0 && int(f/2048)%2==0){
+    for(i=12;i<=NF;i++){ if(substr($i,1,5)=="AS:i:") as=substr($i,6); if(substr($i,1,5)=="md:i:") md=substr($i,6) }
+    print $3":"$4, as, md; exit}}' "$TMPD/rdup.sam")
+set -- $got
+[ "${1:-}" = "chrP:3501" ] || fail "(RESCUE-DUP) rescued mate is at '${1:-none}', expected chrP:3501"
+# The weaker copy has 6 extra mismatches, 10 points each at most (2 for the lost
+# match, 8 for the mismatch), so the margin to it is under 60.
+[ "${3:-999}" -lt 60 ] || fail "(RESCUE-DUP) margin to the second-best placement (md) is ${3:-missing} with AS ${2:-missing}, expected under 60 -- the dropped duplicate's second peak was lost"
+ok "(RESCUE-DUP) the duplicate rescue's second peak is kept (AS $2, md $3)"
 
 echo "[test-pe] (BASELINE) chrM PE, no .alt: byte-identical to stock ..."
 chrm_baseline "(BASELINE) chrM PE" pe --outn=5

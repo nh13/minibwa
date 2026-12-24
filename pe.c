@@ -479,21 +479,28 @@ static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t
 				 * unpaired (proper_pair == 0) can have a twin whose rescue lands
 				 * exactly on a hit the seeder already found -- without this guard
 				 * that yields two identical secondary SAM records.  An identical-coordinate
-				 * duplicate carries no new information, so dropping it would be safe
+				 * duplicate carries no new information once its competitor scores
+				 * are merged below (two windows can reach the same alignment but
+				 * hold different second peaks), so dropping it would be safe
 				 * on the non-ALT path too -- but "safe" is not "byte-identical", and
 				 * the manifest promises byte-identity without a .alt.  The duplicate
 				 * only arises from ALT twins, so gate
 				 * on ALT being involved and leave the baseline path untouched.  If
 				 * this is worth having generally it belongs upstream on its own. */
 				if (mb_any_alt(h1->n, h1->a) || ht.is_alt) {
-					int32_t e; int dup = 0;
+					int32_t e; mb_hit_t *dup = 0;
 					for (e = 0; e < h1->n; ++e) {
-						const mb_hit_t *he = &h1->a[e];
+						mb_hit_t *he = &h1->a[e];
 						if (he->tid == ht.tid && he->rev == ht.rev &&
 						    he->ts == ht.ts && he->te == ht.te &&
-						    he->qs == ht.qs && he->qe == ht.qe) { dup = 1; break; }
+						    he->qs == ht.qs && he->qe == ht.qe) { dup = he; break; }
 					}
-					if (dup) { free(ht.p); kfree(km, ref); continue; }
+					if (dup) {
+						if (ht.xsub_sc > dup->xsub_sc) dup->xsub_sc = ht.xsub_sc;
+						if (ht.xsub_dp > dup->xsub_dp) dup->xsub_dp = ht.xsub_dp;
+						free(ht.p); kfree(km, ref);
+						continue;
+					}
 				}
 				if (h1->n == h1->m) kom_grow(mb_hit_t, h1->a, h1->n, h1->m);
 				h1->a[h1->n++] = ht;

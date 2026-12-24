@@ -1,0 +1,5 @@
+# Split out of lh3/minibwa#79. Fork PR #64.
+output = "identical"
+summary = "narrow contig and ambiguity lookups with an in-memory 1Mb bucket index; the saved reference format is unchanged"
+tests = ["test/l2b-bucket/test-*.sh", "test/l2b-load/test-*.sh"]
+upstream = { status = "unsubmitted" }

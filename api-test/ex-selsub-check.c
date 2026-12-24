@@ -44,6 +44,14 @@
  * (20bp apart, tolerance 10), so reconciliation could not add it to the group
  * of A100 and S90: its score must be kept on hit 0.
  *
+ * "bridge" mode is "survivor" with a fourth hit:
+ *
+ *   3  A105      chrQ_alt:[105,405)  query [0,300)  score 200, self-parented
+ *
+ * A105 pairs with P110 and A100 but not with S90, so P110 fits a group of A105
+ * and A100, but not one of S90 and A100, which reconciliation may form instead.
+ * P110's score must be kept on hit 0.
+ *
  * "split" and "disjoint" modes, on chrQ and chrQ_alt:
  *
  *   0  best      chrQ:[300,600)      query [0,300)    score 300, self-parented
@@ -84,14 +92,15 @@ int main(int argc, char **argv)
 {
 	char buf[1024];
 	l2b_t *l2b;
-	mb_hit_t h[3];
+	mb_hit_t h[4];
 	int64_t tid, alt_tid;
 	int i, n = 3, tandem = argc == 4 && strcmp(argv[2], "tandem") == 0;
-	int survivor = argc == 3 && strcmp(argv[2], "survivor") == 0, duplicate = argc == 3 && strcmp(argv[2], "duplicate") == 0;
+	int bridge = argc == 3 && strcmp(argv[2], "bridge") == 0;
+	int survivor = bridge || (argc == 3 && strcmp(argv[2], "survivor") == 0), duplicate = argc == 3 && strcmp(argv[2], "duplicate") == 0;
 	int dpsplit = argc == 3 && strcmp(argv[2], "dpsplit") == 0;
 	int split = dpsplit || (argc == 3 && strcmp(argv[2], "split") == 0), disjoint = argc == 3 && strcmp(argv[2], "disjoint") == 0;
 	if (argc < 2 || (argc > 2 && !tandem && !survivor && !duplicate && !split && !disjoint)) {
-		fprintf(stderr, "usage: ex-selsub-check <idxprefix> [tandem <lift_tol>|survivor|split|disjoint|dpsplit|duplicate]\n");
+		fprintf(stderr, "usage: ex-selsub-check <idxprefix> [tandem <lift_tol>|survivor|bridge|split|disjoint|dpsplit|duplicate]\n");
 		return 2;
 	}
 	snprintf(buf, sizeof buf, "%s.l2b", argv[1]);
@@ -100,7 +109,7 @@ int main(int argc, char **argv)
 	if (l2b_set_alt(l2b, buf) <= 0) { fprintf(stderr, "no usable ALT records in %s\n", buf); l2b_destroy(l2b); return 1; }
 	if ((tid = find_ctg(l2b, "chrP")) < 0) { fprintf(stderr, "no chrP\n"); l2b_destroy(l2b); return 2; }
 	memset(h, 0, sizeof h);
-	for (i = 0; i < 3; ++i) h[i].tid = tid, h[i].id = i, h[i].hash = i + 1, h[i].grp = i;
+	for (i = 0; i < 4; ++i) h[i].tid = tid, h[i].id = i, h[i].hash = i + 1, h[i].grp = i;
 	if (tandem) {
 		if ((alt_tid = find_ctg(l2b, "chrP_alt")) < 0 || !l2b->ctg[alt_tid].is_alt) { fprintf(stderr, "no ALT chrP_alt\n"); l2b_destroy(l2b); return 2; }
 		for (i = 0; i < 3; ++i) h[i].qs = 0, h[i].qe = 130, h[i].score = 130, h[i].parent = 0;
@@ -115,11 +124,13 @@ int main(int argc, char **argv)
 	if (survivor) {
 		tid = find_ctg(l2b, "chrQ"), alt_tid = find_ctg(l2b, "chrQ_alt");
 		if (tid < 0 || alt_tid < 0 || !l2b->ctg[alt_tid].is_alt) { fprintf(stderr, "no chrQ or ALT chrQ_alt\n"); l2b_destroy(l2b); return 2; }
-		for (i = 0; i < 3; ++i) h[i].tid = alt_tid, h[i].is_alt = 1, h[i].qs = 0, h[i].qe = 300, h[i].score = i == 0? 300 : 200, h[i].parent = 0;
+		if (bridge) n = 4;
+		for (i = 0; i < 4; ++i) h[i].tid = alt_tid, h[i].is_alt = 1, h[i].qs = 0, h[i].qe = 300, h[i].score = i == 0? 300 : 200, h[i].parent = 0;
 		h[1].tid = tid, h[1].is_alt = 0;
 		h[0].ts = 100, h[0].te = 400;
 		h[1].ts = 110, h[1].te = 410;
 		h[2].ts = 90,  h[2].te = 390;
+		h[3].ts = 105, h[3].te = 405, h[3].parent = 3;
 		mb_select_sub(0, 0.8f, 60, 0, &n, h, l2b, MB_LIFT_TOL);
 		printf("n=%d xsub_sc=%d\n", n, h[0].xsub_sc);
 		l2b_destroy(l2b);

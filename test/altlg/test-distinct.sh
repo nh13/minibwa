@@ -24,7 +24,8 @@
 #   4. Pruned hit beside a force-kept ALT hit (ex-selsub-check survivor).  The
 #      pruned primary hit co-locates with the best ALT hit but not with a second
 #      ALT hit that the survival guard keeps, so reconciliation could not group
-#      all three and the pruned hit's score must be kept.
+#      all three and the pruned hit's score must be kept.  The same holds when
+#      another kept ALT hit fits both of them (bridge).
 #   5. Pruned hit that would join a weaker competing group (ex-selsub-check split,
 #      disjoint and dpsplit).  A kept ALT split segment lifts to where the pruned hit
 #      starts, but scores less, or does not overlap the best hit's query bases.
@@ -101,6 +102,11 @@ out=$("$EX_SELSUB" "$TMPD/ref2.fa" survivor) || fail "ex-selsub-check survivor f
 [ "$out" = "n=2 xsub_sc=200" ] \
     || fail "ex-selsub-check survivor printed '$out', expected 'n=2 xsub_sc=200' -- the check for the pruned hit's group ignored the force-kept ALT hit"
 ok "the pruned hit's score is kept when a force-kept ALT hit bars it from the group ($out)"
+
+out=$("$EX_SELSUB" "$TMPD/ref2.fa" bridge) || fail "ex-selsub-check bridge failed: $out"
+[ "$out" = "n=3 xsub_sc=200" ] \
+    || fail "ex-selsub-check bridge printed '$out', expected 'n=3 xsub_sc=200' -- the pruned hit was dropped because it fits one of two groups its parent could join"
+ok "the pruned hit's score is kept when its parent may be grouped with a hit it does not fit ($out)"
 
 # ============================================================
 # 5. A pruned hit whose group competes for less than it does

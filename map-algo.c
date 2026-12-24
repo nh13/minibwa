@@ -590,45 +590,37 @@ static inline int mb_place_pair_groups(const mb_place_t *a, int a_alt, int32_t a
 	return (a_alt || b_alt) && a_qs < b_qe && b_qs < a_qe && mb_places_colocate(a, b, lift_tol);
 }
 
-/* Whether hit r would join the liftover group that holds its parent, through one
- * of the n_kept placements in kpl[] (as mb_reconcile_alt() would group them).
+/* Whether pruned hit r is an alternate placement of its parent's locus: r pairs
+ * with the parent and with every other kept placement that pairs with it.
  * mb_reconcile_alt() unites groups only if every cross pair could share a group,
- * so r must pair with a kept placement j and also with every other kept
- * placement that pairs with j: an ALT hit lifting onto one primary copy of a
- * tandem repeat does not make the other copy, within the tolerance, part of the
- * same locus.  Placements
- * [n_kept,n_all) are hits the survival guard force-kept: they can bar r from a
- * group, but r is not dropped for pairing with one, which may score lower.
+ * and whichever of those placements end up in the parent's group, r then fits
+ * all of them.  An ALT hit lifting onto one primary copy of a tandem repeat does
+ * not make the other copy, within the tolerance, part of the same locus.
  *
- * Only the parent's own group makes r an alternate placement of the parent's
- * locus rather than a competitor.  Joining another kept group does not: that
- * group may compete for less than r does, for example through a split segment
- * that lifts to where r starts but has a lower DP score or barely overlaps the
- * parent's query bases.  When it competes for as much, recording r's score as
- * well changes nothing, since reconciliation takes the maximum.  ki[j] is the
- * hit index of kept placement j. */
+ * Only pairing with the parent itself counts.  A kept group that r could join
+ * without its parent may compete for less than r does, for example through a
+ * split segment that lifts to where r starts but has a lower DP score or barely
+ * overlaps the parent's query bases.  When it competes for as much, recording
+ * r's score as well changes nothing, since reconciliation takes the maximum.
+ *
+ * The kept placements are kpl[0,n_kept); ki[j] is the hit index of placement j.
+ * The parent is self-parented, so it is among them if it is liftable. */
 static int mb_place_groups_with_parent(const l2b_t *l2b, const mb_hit_t *r,
                                        const mb_place_t *kpl, const uint8_t *kalt,
-                                       const int32_t *kqs, const int32_t *kqe, const int32_t *ki, int n_kept, int n_all, int lift_tol)
+                                       const int32_t *kqs, const int32_t *kqe, const int32_t *ki, int n_kept, int lift_tol)
 {
 	mb_place_t pl;
 	int j, k;
-	if (n_kept == 0) return 0;
+	for (j = 0; j < n_kept && ki[j] != r->parent; ++j) {}
+	if (j == n_kept) return 0;
 	pl = mb_hit_place(l2b, r);
 	if (!pl.liftable) return 0;
-	for (j = 0; j < n_kept; ++j) {
-		int own = 0; /* the group holds r's parent */
-		if (!mb_place_pair_groups(&pl, r->is_alt, r->qs, r->qe, &kpl[j], kalt[j], kqs[j], kqe[j], lift_tol)) continue;
-		for (k = 0; k < n_all; ++k) {
-			if (k != j) {
-				if (!mb_place_pair_groups(&kpl[j], kalt[j], kqs[j], kqe[j], &kpl[k], kalt[k], kqs[k], kqe[k], lift_tol)) continue;
-				if (!mb_place_pair_groups(&pl, r->is_alt, r->qs, r->qe, &kpl[k], kalt[k], kqs[k], kqe[k], lift_tol)) break;
-			}
-			if (ki[k] == r->parent) own = 1;
-		}
-		if (k == n_all && own) return 1;
+	if (!mb_place_pair_groups(&pl, r->is_alt, r->qs, r->qe, &kpl[j], kalt[j], kqs[j], kqe[j], lift_tol)) return 0;
+	for (k = 0; k < n_kept; ++k) {
+		if (k == j || !mb_place_pair_groups(&kpl[j], kalt[j], kqs[j], kqe[j], &kpl[k], kalt[k], kqs[k], kqe[k], lift_tol)) continue;
+		if (!mb_place_pair_groups(&pl, r->is_alt, r->qs, r->qe, &kpl[k], kalt[k], kqs[k], kqe[k], lift_tol)) return 0;
 	}
-	return 0;
+	return 1;
 }
 
 void mb_select_sub(void *km, float pri_ratio, int min_diff, int best_n, int *n_, mb_hit_t *r,
@@ -731,7 +723,7 @@ void mb_select_sub(void *km, float pri_ratio, int min_diff, int best_n, int *n_,
 			for (i = 0; i < n; ++i) {
 				mb_hit_t *rp;
 				if (keep[i] || r[i].parent == i || r[i].parent < 0 || r[i].parent >= n) continue;
-				if (mb_place_groups_with_parent(l2b, &r[i], kept_pl, kept_alt, kept_qs, kept_qe, kept_i, n_kept, n_all, lift_tol)) continue;
+				if (mb_place_groups_with_parent(l2b, &r[i], kept_pl, kept_alt, kept_qs, kept_qe, kept_i, n_all, lift_tol)) continue;
 				rp = &r[r[i].parent];
 				if (r[i].score > rp->xsub_sc) rp->xsub_sc = r[i].score;
 				/* as in update_sub(), the same alignment reached twice is not a competitor by DP score */
@@ -835,7 +827,8 @@ void mb_alt_oom(const char *func)
  * representative and recompute them for representatives ONLY, scoring each
  * OTHER group by its best member whose query span overlaps this rep:
  *   - dp_max2 = the best such group score
- *   - subsc   = that competing score
+ *   - subsc   = the best such group's chain score (stock's unit for subsc, which
+ *               mb_set_mapq compares with score0; dp_max2 is a DP score)
  *   - n_sub   = count of other groups whose score is within sub_diff of this rep
  * Intra-group members contribute nothing as competitors, but each member that
  * overlaps the rep passes on the competitors it recorded that are not in the
@@ -1048,7 +1041,9 @@ void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int 
 	 *     own group by its best overlapping member (`own`), each competitor
 	 *     likewise.  MAPQ reads the rep's own dp_max, so the competing score is
 	 *     stored shifted by the rep's deficit to its own group's best (`lead`):
-	 *     dp_max - dp_max2 is then the gap between the two groups.  Each group
+	 *     dp_max - dp_max2 is then the gap between the two groups.  Chain
+	 *     scores go to subsc by the same rule, with their own deficit (`cown`,
+	 *     `clead`): they are on another scale than DP scores.  Each group
 	 *     counts once toward n_sub however many of its members overlap, and
 	 *     intra-group members are not competitors (but see xsub below). */
 	{
@@ -1064,16 +1059,17 @@ void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int 
 		gofs[0] = 0;
 		for (i = 0; i < n_hit; ++i) {
 			mb_hit_t *ri = &hit[i];
-			int32_t own, lead, k, m;
+			int32_t own, lead, cown, clead, k, m;
 			if (rep[grp[i]] != i) continue;            /* ri is a representative */
-			for (m = gofs[grp[i]], own = mb_hit_dpscore(ri); m < gofs[grp[i] + 1]; ++m) {
+			for (m = gofs[grp[i]], own = mb_hit_dpscore(ri), cown = ri->score; m < gofs[grp[i] + 1]; ++m) {
 				k = gmem[m];
-				if (mb_qspan_overlap(ri, &hit[k]) && mb_hit_dpscore(&hit[k]) > own)
-					own = mb_hit_dpscore(&hit[k]);
+				if (!mb_qspan_overlap(ri, &hit[k])) continue;
+				if (mb_hit_dpscore(&hit[k]) > own) own = mb_hit_dpscore(&hit[k]);
+				if (hit[k].score > cown) cown = hit[k].score;
 			}
-			lead = own - mb_hit_dpscore(ri);
+			lead = own - mb_hit_dpscore(ri), clead = cown - ri->score;
 			for (j = 0; j < n_hit; ++j) {
-				int32_t sj = 0, found = 0, s2;
+				int32_t sj = 0, cj = 0, found = 0, s2;
 				if (rep[grp[j]] != j) continue;        /* j stands for its group */
 				if (grp[j] == grp[i]) continue;        /* same group: not a competitor */
 				for (m = gofs[grp[j]]; m < gofs[grp[j] + 1]; ++m) {
@@ -1081,13 +1077,16 @@ void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int 
 					k = gmem[m];
 					if (!mb_qspan_overlap(ri, &hit[k])) continue;
 					sk = mb_hit_dpscore(&hit[k]);
-					if (!found || sk > sj) sj = sk, found = 1;
+					if (!found || sk > sj) sj = sk;
+					if (!found || hit[k].score > cj) cj = hit[k].score;
+					found = 1;
 				}
 				if (!found) continue;                  /* no member overlaps ri */
 				/* competitor relative to this rep's own score; keep it positive so
 				 * a present competitor is never mistaken for "none" (dp_max2 == 0) */
 				s2 = sj - lead > 0? sj - lead : 1;
-				if (s2 > ri->subsc) ri->subsc = s2;
+				cj = cj - clead > 0? cj - clead : 1;
+				if (cj > ri->subsc) ri->subsc = cj;
 				if (ri->p && s2 > ri->p->dp_max2) ri->p->dp_max2 = s2;
 				/* n_sub counts near-tied competing groups: the competitor is within
 				 * sub_diff of this group's best (mirrors the dp_max-dp_max <=
@@ -1096,13 +1095,15 @@ void mb_reconcile_alt(void *km, const l2b_t *l2b, int n_hit, mb_hit_t *hit, int 
 			}
 			/* Competitors that are not in the hit list: a distinct locus
 			 * mb_select_sub() pruned, or a mate-rescue window's second peak
-			 * (xsub_sc/xsub_dp, recorded on the group's members).  Their DP score
-			 * is absolute, so shift it by `lead` like any other competitor; the
-			 * chain score feeds subsc unshifted, as mb_set_parent() would. */
+			 * (xsub_sc/xsub_dp, recorded on the group's members).  Their scores
+			 * are absolute, so shift them like any other competitor's. */
 			for (m = gofs[grp[i]]; m < gofs[grp[i] + 1]; ++m) {
 				const mb_hit_t *hk = &hit[gmem[m]];
 				if (!mb_qspan_overlap(ri, hk)) continue;
-				if (hk->xsub_sc > ri->subsc) ri->subsc = hk->xsub_sc;
+				if (hk->xsub_sc > 0) {
+					int32_t c2 = hk->xsub_sc - clead > 0? hk->xsub_sc - clead : 1;
+					if (c2 > ri->subsc) ri->subsc = c2;
+				}
 				if (ri->p && hk->xsub_dp > 0) {
 					int32_t s2 = hk->xsub_dp - lead > 0? hk->xsub_dp - lead : 1;
 					if (s2 > ri->p->dp_max2) ri->p->dp_max2 = s2;

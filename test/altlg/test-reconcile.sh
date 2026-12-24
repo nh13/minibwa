@@ -40,6 +40,8 @@
 #      locus with many ALT haplotypes cannot prune a distinct near-tied locus.
 #  (i) running out of memory while grouping ends the run with an error and exit
 #      status 1; it never reports the hits ungrouped.
+#  (j) a competing group's chain score, not its DP score, feeds the s2 tag and
+#      the long-read MAPQ: an exact ALT copy changes neither.
 #  Baseline: chrM (no .alt) — mb_any_alt gate => pass never runs => byte-identical.
 #
 # Usage: test/altlg/test-reconcile.sh [<minibwa-dir>]
@@ -424,6 +426,38 @@ oom_case "survival guard" select mb_select_sub "$OD/se/ref.fa" "$OD/se/reads.fq"
 oom_case "single-end" calloc mb_reconcile_alt "$OD/se/ref.fa" "$OD/se/reads.fq"
 oom_case "paired-end, after mate rescue" calloc mb_reconcile_alt "$OD/resc/ref.fa" "$OD/resc/r1.fq" "$OD/resc/r2.fq"
 oom_case "paired-end, pair de-duplication" malloc mb_pair_hits "$OD/happy/ref.fa" "$OD/happy/r1.fq" "$OD/happy/r2.fq"
+
+# --- case (j): chain-score competitor of a long read ---
+# DP scores are about twice chain scores, so a DP score in subsc makes a distinct
+# paralog look like a better chain than the read's own and floors the MAPQ.
+echo "== case (j): a competitor is counted in chain-score units =="
+MK_LSUB="$MDIR/test/altlg/mkfixture-longsub.sh"
+for m in twin notwin better; do
+    /bin/sh "$MK_LSUB" "$TMPD/lsub-$m" "$m" 2>/dev/null
+    "$MINIBWA" index "$TMPD/lsub-$m/ref.fa" 2>/dev/null
+done
+"$MINIBWA" map -f -x lr --outn=5 --alt "$TMPD/lsub-twin/ref.fa.alt" "$TMPD/lsub-twin/ref.fa" "$TMPD/lsub-twin/reads.fq" \
+    2>/dev/null > "$TMPD/lsub-twin.paf" || fail "(j) minibwa map failed with the .alt"
+"$MINIBWA" map -f -x lr --outn=5 "$TMPD/lsub-notwin/ref.fa" "$TMPD/lsub-notwin/reads.fq" \
+    2>/dev/null > "$TMPD/lsub-notwin.paf" || fail "(j) minibwa map failed without the .alt"
+grep -q 'chrP_altL' "$TMPD/lsub-twin.paf" || fail "(j) the ALT copy was not hit; the case is vacuous"
+best_s2() { awk '{t=s="";for(i=13;i<=NF;i++){if($i=="tp:A:P")t=1;if(substr($i,1,5)=="s2:i:")s=substr($i,6)} if(t){print $6":"$8,"mapq="$12,"s2="s;exit}}' "$1"; }
+lt=$(best_s2 "$TMPD/lsub-twin.paf"); ln=$(best_s2 "$TMPD/lsub-notwin.paf")
+case "$ln" in *" s2=0"|*" s2="|"") fail "(j) the control has no competitor ('$ln'); the case is vacuous";; esac
+[ "$lt" = "$ln" ] || fail "(j) with an exact ALT copy: '$lt', without: '$ln' -- expected the same"
+ok "(j) same placement, MAPQ and s2 with and without the ALT copy ($lt)"
+# When the ALT copy chains better than chrP, the group competes with the ALT
+# copy's score, so chrP's s2 is the paralog's chain score less the ALT copy's lead.
+"$MINIBWA" map -f -x lr --outn=5 --alt "$TMPD/lsub-better/ref.fa.alt" "$TMPD/lsub-better/ref.fa" "$TMPD/lsub-better/reads.fq" \
+    2>/dev/null > "$TMPD/lsub-better.paf" || fail "(j) minibwa map failed with the better ALT copy"
+got=$(awk '{s1=s2="";for(i=13;i<=NF;i++){if(substr($i,1,5)=="s1:i:")s1=substr($i,6);if(substr($i,1,5)=="s2:i:")s2=substr($i,6)}
+    if($6=="chrP_altL")a=s1; else if($8<5000){p=s1;c=s2;q=$12} else o=s1}
+    END{if(a!=""&&p!=""&&o!="") print a-p, c, o-(a-p), q}' "$TMPD/lsub-better.paf")
+set -- $got
+[ "${1:-0}" -gt 0 ] || fail "(j) the ALT copy does not chain better than chrP ('$got'); the case is vacuous"
+[ "$2" = "$3" ] || fail "(j) s2 of chrP is $2, expected $3: the ALT copy's lead of $1 was not subtracted"
+[ "$4" = 60 ] || fail "(j) MAPQ of chrP is $4 with a better ALT copy, expected 60"
+ok "(j) s2 allows for an ALT copy that chains better (lead $1, s2 $2)"
 
 # =========================================================================
 # --- baseline: chrM (no .alt) — mb_any_alt gate => byte-identical ---

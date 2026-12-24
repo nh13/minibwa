@@ -23,8 +23,9 @@ The suffix array is sampled at a rate of `1/(1<<u)`. Sparser sampling stores
 fewer SA entries (less RAM) but needs more BWT steps per lookup; denser sampling
 is the reverse.
 
-- `-u 4` → 1/16 (**the default** when `minibwa index` gets no `-u`; smallest RAM)
-- `-u 3` → 1/8 — ~5–6% faster mapping for ~+3 GB RAM
+- `-u 4` → 1/16 (upstream's default; smallest RAM)
+- `-u 3` → 1/8 (**the default** when `minibwa index` gets no `-u`) — ~12% faster
+  mapping than 1/16 for ~+3 GB RAM
 - `-u 2` → 1/4 (denser still; rarely worth it)
 
 The rate is stored in the `.mbw` header, so **existing indexes keep working** —
@@ -51,8 +52,8 @@ Regime names encode the density fraction and backend:
 
 | Name | Backend | Sampling | Notes |
 |------|---------|----------|-------|
-| `sa16` | native BWT | 1/16 | smallest RAM; the default density |
-| `sa8`  | native BWT | 1/8  | built with `-u 3` |
+| `sa16` | native BWT | 1/16 | smallest RAM; built with `-u 4` |
+| `sa8`  | native BWT | 1/8  | the default density |
 | `sa16-b2` | cp_occ | 1/16 | needs a co-located bwa-mem3 index; opt-in; `-x sr` only |
 | `sa8-b2`  | cp_occ | 1/8  | needs a co-located bwa-mem3 index; opt-in; `-x sr` only |
 
@@ -89,8 +90,8 @@ not on read length.
 ### Native minibwa index
 
 ```
-minibwa index ref.fa ref                 # default 1/16 (same as -u 4)
-minibwa index -u 3 ref.fa ref            # 1/8 (faster, ~+3 GB)
+minibwa index ref.fa ref                 # default 1/8 (same as -u 3)
+minibwa index -u 4 ref.fa ref            # 1/16 (~3 GB smaller, slower)
 minibwa index -u 3,4 ref.fa ref          # BOTH densities in one pass
 ```
 
@@ -220,9 +221,9 @@ almost nothing (they are included here for completeness, not as recommendations)
 
 Rules of thumb:
 
-- **Most users: native 1/8 (`-u 3`, `sa8`).** ~1.12× over the 1/16 default for
-  ~+3 GB, needs only a `minibwa index -u 3`, works in a stock build.
-- **Save memory:** the default 1/16 (`-u 4`, `sa16`; or `--index-mem` to cap
+- **Most users: the default, native 1/8 (`sa8`).** ~1.12× over 1/16 for ~+3 GB. Stock
+  minibwa can build it too, with `minibwa index -u 3`.
+- **Save memory:** 1/16 (`-u 4`, `sa16`; or `--index-mem` to cap
   auto-selection) — ~9 GB for hg38, ~10% slower than 1/8.
 - **A bit more speed at similar RAM:** `sa4` (native 1/4, ~18 GB) is ~1.19×; past
   that the curve is flat, so denser native sampling is not worth the memory.
@@ -251,13 +252,13 @@ regime with `--index-regime` if you want one of them.
 ## Quick recipes
 
 ```
-# Default, simplest — native 1/16:
+# Default, simplest — native 1/8:
 minibwa index ref.fa ref
 minibwa map -t 16 ref reads_1.fq reads_2.fq > out.sam
 
-# A bit faster for ~+3 GB — native 1/8:
-minibwa index -u 3 ref.fa ref
-minibwa map -t 16 ref reads_1.fq reads_2.fq > out.sam
+# Saves ~3 GB but maps ~10% slower — native 1/16:
+minibwa index -u 4 ref.fa ref
+minibwa map -t 16 --index-regime sa16 ref reads_1.fq reads_2.fq > out.sam
 
 # Both densities from one build, then let RAM decide at map time:
 minibwa index -u 3,4 ref.fa ref

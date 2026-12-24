@@ -8,9 +8,23 @@
 
 typedef enum { L2B_METH_NONE=0, L2B_METH_C2T, L2B_METH_G2A } l2b_meth_t;
 
+/* One aligned block from the .alt CIGAR (one M/=/X run).
+ * Maps ALT positions [alt_st, alt_en) to primary positions [pri_st, pri_st+len)
+ * (forward) or [pri_en-len, pri_en) traversed in reverse (rev). */
+typedef struct {
+	uint64_t alt_st, alt_en;   /* half-open interval on ALT contig */
+	int64_t  pri_tid;           /* primary contig index */
+	uint64_t pri_st, pri_en;   /* half-open interval on primary contig */
+	uint8_t  rev;               /* 1 = ALT is RC-aligned to primary */
+	uint64_t max_en;            /* max alt_en over lift[0..this]; set by l2b_set_alt() after sorting */
+} l2b_lift_t;
+
 typedef struct {
 	char *name, *comm;
 	uint64_t len, off;
+	uint8_t  is_alt;            /* 1 if this contig appears as QNAME in the .alt file */
+	uint32_t n_lift;            /* number of lift blocks */
+	l2b_lift_t *lift;           /* sorted by alt_st; NULL when n_lift==0 */
 } l2b_ctg_t;
 
 typedef struct {
@@ -20,6 +34,7 @@ typedef struct {
 typedef struct {
 	uint64_t tot_len;
 	uint64_t n_ctg, m_ctg;
+	uint32_t n_alt_ctg;         /* contigs with is_alt set; 0 when no .alt was loaded */
 	l2b_ctg_t *ctg;
 	uint64_t n_pac, m_pac;
 	uint64_t n_ambi, m_ambi;
@@ -43,6 +58,41 @@ int64_t l2b_intv2cid_meth(const l2b_t *l2b, uint64_t st, uint64_t en, l2b_meth_t
 int64_t l2b_getseq(const l2b_t *l2b, int64_t tid, int64_t st, int64_t en, uint8_t *seq);
 int64_t l2b_getambi(const l2b_t *l2b, int64_t tid, int64_t st, int64_t en, int32_t *n_ambi);
 void l2b_meth_convert(l2b_meth_t mt, int64_t len, uint8_t *seq);
+
+/* Load an ALT file (SAM), set l2b_ctg_t.is_alt and populate lift[] blocks for each
+ * ALT contig.  Safe to call multiple times (re-entrant: frees old lift[] first).
+ *
+ * The file must have been made against this reference.  Its contig names and
+ * lengths are checked against the index: every mapped record's QNAME and RNAME
+ * must be index contigs, its CIGAR query length (M/I/S/=/X/H) must equal the
+ * ALT contig's length, its reference span must fit the primary contig, and each
+ * @SQ header line, if any, must carry SN and LN (and no tag of SN, LN or M5
+ * twice) and give an index contig with its length.  An @SQ line with M5 must also give that contig's MD5 in the
+ * index, except that a contig in which the index records ambiguous bases is
+ * only warned about (the index keeps them all as N, so it cannot reproduce the
+ * FASTA's MD5 when they are other IUPAC codes).  The index does not record a
+ * run of ambiguous bases at the very end of a contig, so a contig whose only
+ * ambiguous bases are such a run is checked as if it had none, and its M5 is
+ * refused even when it came from the same FASTA; once the reference is
+ * confirmed to match, drop M5 from that contig's @SQ line.  The MD5 is computed
+ * only for lines with M5, on up to 8 threads.  Every lift must end on a primary
+ * (non-ALT) contig.  A file that fails any of these is refused whole.  A record
+ * that is merely malformed (bad FLAG, POS or CIGAR syntax, a clip between
+ * aligned blocks, or no aligned block) is skipped.
+ *
+ * Returns the number of ALT records loaded (a contig may carry several; the
+ * contig count is l2b->n_alt_ctg), -1 on a file error or when out of memory, -2
+ * if the file does not match the index, or -3 if it is not a valid ALT file (an
+ * @SQ line without SN or LN or with a repeated SN, LN or M5, or a lift onto an
+ * ALT contig); the reason is
+ * printed to stderr.  On a negative return no ALT table is left loaded. */
+int l2b_set_alt(l2b_t *l2b, const char *fn);
+
+/* Map (alt_tid, alt_pos) to (pri_tid, pri_pos).  alt_pos is 0-based.
+ * Returns 1 if liftable (fills *pri_tid, *pri_pos, *rev),
+ * 0 if in a hole (ALT-only insertion; pri_tid, pri_pos, rev left unchanged). */
+int l2b_lift(const l2b_t *l2b, int64_t alt_tid, uint64_t alt_pos,
+             int64_t *pri_tid, uint64_t *pri_pos, uint8_t *rev);
 
 l2b_t *l2b_import(const char *fn, uint64_t seed);
 int l2b_save(const char *fn, const l2b_t *l2b);

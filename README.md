@@ -44,8 +44,13 @@ structural changes anyway.
 
 Minibwa is designed for mapping short reads and accurate long reads. It does
 not support spliced alignment and has not been tuned for aligning long contigs.
-For now, minibwa does not properly work with alternate contigs in the reference
-genome. Please use a version of the reference without such contigs.
+Alternate contigs are supported: pass the bwa-style ALT file with `--alt
+<idx>.alt` and ALT hits are reconciled with their primary counterparts, so an
+ALT copy of a locus no longer collapses the primary's mapping quality. ALT-aware
+mapping is off unless `--alt` is given; a `<idx>.alt` beside the index is not
+loaded on its own. The file must have been made against the index in use, and
+minibwa refuses one whose contig names or lengths do not match, or whose `@SQ`
+`M5` tag (when present) differs from the MD5 of that contig in the index.
 
 ### Installation
 
@@ -130,7 +135,6 @@ include GPL'd source code.
 
 * Minibwa does not work with noisy long reads or spliced RNA-seq reads.
 * Minibwa does not support undirectional bisulfite sequencing data.
-* Minibwa does not recognize alternate haplotypes.
 
 [apache2]: https://github.com/lh3/minibwa/tree/Apache2
 [zlib]: https://zlib.net/

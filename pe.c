@@ -16,6 +16,55 @@ static inline int mb_insert_dir(const mb_hit_t *h0, const mb_hit_t *h1, int64_t 
 	return ((int32_t)h0->rev << 1 | (int32_t)h1->rev) ^ (p0 < p1? 0 : 3);
 }
 
+/* ALT liftover-group (cross-group guard): true iff two hits are DISTINCT lifted groups --
+ * both liftable, but sharing NO lifted sub-interval within lift_tol (different
+ * primary contigs, opposite lifted strands, or all sub-placement pairs > lift_tol
+ * apart -- i.e. real paralogs).  Used to STOP the chimeric demotion from
+ * collapsing two distinct primary loci that merely overlap in query span.  A
+ * breakpoint-spanning ALT hit that shares a sub-interval with its primary twin is
+ * NOT distinct (same locus).  An UNLIFTABLE hit is NOT a protected distinct group:
+ * it returns 0 here so it falls through to normal demotion (preserving baseline
+ * behavior and not shielding spurious hits). */
+/* As mb_distinct_lifted_group() but with b's placement precomputed, so a caller
+ * that tests many `a` against a fixed `b` (the pair-chosen endpoint) does not
+ * recompute mb_hit_place(b) on every iteration. */
+static inline int mb_distinct_lifted_group_pb(const l2b_t *l2b, const mb_hit_t *a, const mb_place_t *pb, int lift_tol)
+{
+	mb_place_t pa = mb_hit_place(l2b, a);
+	if (!pa.liftable || !pb->liftable) return 0;         /* unliftable -> NOT a protected distinct group */
+	/* Distinct (protected) iff they do NOT co-locate: no shared lifted
+	 * sub-interval (different pri_tid, opposite strand, or all sub-placements
+	 * > lift_tol apart).  A breakpoint-spanning ALT hit that shares a
+	 * sub-interval with its primary twin is NOT distinct (same locus -> may be
+	 * demoted), while two genuine paralog loci stay protected. */
+	return !mb_places_colocate(&pa, pb, lift_tol);
+}
+
+/* Liftover-group key of a hit: its group representative's id when the read has
+ * an ALT hit (mb_reconcile_alt set `grp`), otherwise the hit itself. */
+static inline int32_t mb_hit_grp(const mb_hit_t *h, int any_alt)
+{
+	return any_alt? h->grp : h->id;
+}
+
+/* Whether pair endpoint h (of a read with n_hit hits) is a placement other than
+ * the one the read would be reported on unpaired, so that pairing it trades
+ * the best unpaired placement for another locus.  Without an ALT hit that is
+ * any non-self-parented hit, as in stock.  Under ALT liftover groups an ALT
+ * twin of the read's top hit is secondary to it but is the same locus, so
+ * compare groups: walk to the self-parented top hit and ask whether h belongs
+ * to its group. */
+static int mb_pe_other_locus(int32_t n_hit, const mb_hit_t *hit, const mb_hit_t *h)
+{
+	const mb_hit_t *t = h;
+	int32_t i;
+	if (h->id == h->parent) return 0;
+	if (!mb_any_alt(n_hit, hit)) return 1;
+	for (i = 0; t->parent != t->id && i < n_hit; ++i)
+		t = &hit[t->parent];
+	return t->grp != h->grp;
+}
+
 static inline double mb_pair_score(const mb_hit_t *h0, const mb_hit_t *h1, const mb_pestat_t pes[4], int32_t match_sc)
 {
 	const double MB_SQRT1_2 = 0.707106781186547524401;
@@ -192,6 +241,55 @@ static void mb_pair_hits(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 		y[pi->y&3] = i;
 	}
 
+	/* ALT liftover groups: every physical pair was enumerated above, so an ALT
+	 * endpoint whose mate exists only on the ALT contig still pairs.  Now keep
+	 * one pair per (R1 group, R2 group): a primary pair and its ALT-twin pair
+	 * are the same locus pair, and counting both would make the twin the
+	 * second-best pair and collapse mapq_pe.  sub_sc then measures the gap to
+	 * the second-best GROUP pair.  As in mb_reconcile_alt, the group pair is
+	 * reported on its representatives (the primary-assembly copies) whatever
+	 * the ALT pair scores, and scored by its best physical pair: the survivor
+	 * is the pair with the most representative endpoints (then the higher
+	 * score, then the hash), carrying the group pair's best score.  Between
+	 * group pairs that tie on score, mb_pair_hits' choice falls to the low 32
+	 * bits; their top two bits are replaced by the number of primary-assembly
+	 * endpoints, so a tie is reported on the primary assembly before an ALT
+	 * contig, as mb_reconcile_alt breaks single-end ties.  `grp` is
+	 * set by the SE-path reconcile and, on rescued reads, by the post-rescue
+	 * regroup before the second call here. */
+	if (n_pp > 1 && (mb_any_alt(n_hit[0], hit[0]) || mb_any_alt(n_hit[1], hit[1]))) {
+		int32_t a0 = mb_any_alt(n_hit[0], hit[0]), a1 = mb_any_alt(n_hit[1], hit[1]), n, best;
+		uint64_t gsc = 0;   /* best pair score within the current group pair */
+		mb128_t *g = Kmalloc(km, mb128_t, n_pp), *t = Kmalloc(km, mb128_t, n_pp);
+		/* km == NULL (MB_F_NO_KALLOC) is libc malloc, which can fail.  Keeping
+		 * every pair would count an ALT twin as the second-best pair, so this is
+		 * fatal, as in mb_reconcile_alt(). */
+		if (g == 0 || t == 0) mb_alt_oom(__func__);
+		for (i = 0; i < n_pp; ++i) {
+			const mb_hit_t *h0 = &hit[0][pp[i].y>>32], *h1 = &hit[1][(uint32_t)pp[i].y];
+			g[i].x = (uint64_t)(uint32_t)mb_hit_grp(h0, a0) << 32 | (uint32_t)mb_hit_grp(h1, a1);
+			g[i].y = (uint64_t)((h0->grp == h0->id || !a0) + (h1->grp == h1->id || !a1)) << 32 | (uint32_t)i;
+		}
+		radix_sort_mb128x(g, g + n_pp);
+		for (i = n = 0, best = -1; i < n_pp; ++i) {
+			int32_t c = (uint32_t)g[i].y;
+			if (best < 0 || pp[c].x>>32 > gsc) gsc = pp[c].x>>32;
+			/* order: representative endpoints, then pair score (and hash) */
+			if (best < 0 || g[i].y>>32 > g[k].y>>32 || (g[i].y>>32 == g[k].y>>32 && pp[c].x > pp[best].x))
+				best = c, k = i;
+			if (i == n_pp - 1 || g[i+1].x != g[i].x) { /* end of this group pair */
+				const mb_hit_t *e0 = &hit[0][pp[best].y>>32], *e1 = &hit[1][(uint32_t)pp[best].y];
+				uint32_t n_pri = !e0->is_alt + !e1->is_alt;
+				t[n] = pp[best], best = -1;
+				t[n].x = gsc << 32 | (uint64_t)n_pri << 30 | (t[n].x & 0x3fffffffULL);
+				++n;
+			}
+		}
+		memcpy(pp, t, n * sizeof(mb128_t));
+		kfree(km, t);
+		n_pp = n;
+		kfree(km, g);
+	}
 	ret->n_pp = n_pp;
 	if (n_pp > 0) {
 		uint64_t max = 0, max2 = 0;
@@ -303,6 +401,9 @@ static void mb_matesw_align(void *km, const mb_opt_t *opt, int32_t qlen, uint8_t
 			if (h->p->dp_max2 < 0) h->p->dp_max2 = 0;
 			h->score = h->score0 = rst.score;
 			h->subsc = rst.score2;
+			/* The window's second peak is a competitor that never becomes a hit;
+			 * keep a copy for mb_reconcile_alt(), which rebuilds subsc/dp_max2. */
+			h->xsub_sc = h->subsc, h->xsub_dp = h->p->dp_max2;
 			h->cnt = 0, h->as = -1;
 			h->parent = MB_PARENT_UNSET;
 			if (kom_dbg_flag & MB_DBG_ALN_PE) {
@@ -364,6 +465,12 @@ static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t
 				mb_matesw_align(km, opt, len, seq[is_rev], te2 - ts2, &ref[ts2 - ts], &ht, min_sc, mt, ez);
 			if (ht.p) { // a good hit found
 				ht.tid = h0->tid;
+				/* Stamp is_alt from the contig: mb_matesw_align memset(h,0) cleared
+				 * it, and a mate rescued onto an ALT contig must be visible to the
+				 * liftover-group reconciliation (post-rescue regroup), else grouping is blind to
+				 * exactly the reads mate rescue exists to recover.  Mirrors the stamp
+				 * mb_gen_hit applies to seeded hits. */
+				ht.is_alt = l2b->ctg[ht.tid].is_alt;
 				ht.ts += ts2, ht.te += ts2;
 				ht.rev = is_rev;
 				if (is_rev) {
@@ -372,6 +479,34 @@ static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t
 					ht.qe = len - qt;
 				}
 				//fprintf(stderr, "X\t%s\tsc0=%d\tnew_sc=%d\tnew_ts=%ld\tn_cigar=%d\tcigar[0]=%d\n", l2b->ctg[ht.tid].name, h0->p->dp_max, ht.p->dp_max, (long)ht.ts, ht.p->n_cigar, ht.p->cigar[0]>>4);
+				/* Skip a rescued hit that exactly duplicates one the seeder already
+				 * found (same contig/strand/coords).  With ALT twins, a hit left
+				 * unpaired (proper_pair == 0) can have a twin whose rescue lands
+				 * exactly on a hit the seeder already found -- without this guard
+				 * that yields two identical secondary SAM records.  An identical-coordinate
+				 * duplicate carries no new information once its competitor scores
+				 * are merged below (two windows can reach the same alignment but
+				 * hold different second peaks), so dropping it would be safe
+				 * on the non-ALT path too -- but "safe" is not "byte-identical", and
+				 * the manifest promises byte-identity without a .alt.  The duplicate
+				 * only arises from ALT twins, so gate
+				 * on ALT being involved and leave the baseline path untouched.  If
+				 * this is worth having generally it belongs upstream on its own. */
+				if (mb_any_alt(h1->n, h1->a) || ht.is_alt) {
+					int32_t e; mb_hit_t *dup = 0;
+					for (e = 0; e < h1->n; ++e) {
+						mb_hit_t *he = &h1->a[e];
+						if (he->tid == ht.tid && he->rev == ht.rev &&
+						    he->ts == ht.ts && he->te == ht.te &&
+						    he->qs == ht.qs && he->qe == ht.qe) { dup = he; break; }
+					}
+					if (dup) {
+						if (ht.xsub_sc > dup->xsub_sc) dup->xsub_sc = ht.xsub_sc;
+						if (ht.xsub_dp > dup->xsub_dp) dup->xsub_dp = ht.xsub_dp;
+						free(ht.p); kfree(km, ref);
+						continue;
+					}
+				}
 				if (h1->n == h1->m) kom_grow(mb_hit_t, h1->a, h1->n, h1->m);
 				h1->a[h1->n++] = ht;
 				ret = &h1->a[h1->n - 1];
@@ -382,32 +517,64 @@ static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t
 	return ret;
 }
 
-static int32_t mb_matesw(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], mb_hit_t *hit[2], const mb_pestat_t pes[4], const mb_pairaux_t *paux0,
-	int32_t qlen[2], char *const qseq[2], int32_t is_meth)
+/* Choose which hits of an ALT read are tried as mate-rescue anchors: at most
+ * max_rescue of the unpaired hits near the best score, as without an ALT hit,
+ * but the best one of each liftover group first.  The ALT twins of one locus are
+ * kept outside the -N budget, so there can be more of them than max_rescue (HLA),
+ * and in plain score order they would use up every attempt and leave a distinct
+ * locus untried.  Twins fill the attempts that remain, since a mate may exist
+ * only beside an ALT copy.  Sets pick[i] for each chosen hit; the count chosen
+ * is the same as in score order. */
+static void mb_rescue_pick_alt(const mb_opt_t *opt, int32_t n, const mb_hit_t *h, uint8_t *pick)
 {
-	int32_t i, r, n_add, n_res, max[2], max2[2], skip[2], min_sc[2];
+	int32_t i, k, m = 0, twin;
+	for (twin = 0; twin < 2; ++twin) {
+		for (i = 0; i < n && m < opt->max_rescue; ++i) {
+			if (pick[i] || h[i].proper_pair || h[i].p->dp_max < h[0].p->dp_max - opt->pen_unpair * opt->a) continue;
+			if (!twin) {
+				for (k = 0; k < i; ++k)
+					if (pick[k] && h[k].grp == h[i].grp) break;
+				if (k < i) continue; /* its group already has an attempt */
+			}
+			pick[i] = 1, ++m;
+		}
+	}
+}
+
+static int32_t mb_matesw(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], mb_hit_t *hit[2], const mb_pestat_t pes[4], const mb_pairaux_t *paux0,
+	int32_t qlen[2], char *const qseq[2], int32_t is_meth, int32_t rescue_tie[2])
+{
+	int32_t i, r, n_add, n_res, max[2], max2[2], skip[2], min_sc[2], any_alt[2], max_g[2];
 	mb_hit_v ha[2];
 	ksw_extz_t ez;
 	mb128_t *a;
-	uint8_t *qs[2][2];
+	uint8_t *qs[2][2], *pick[2] = {0, 0};
 	if (opt->max_rescue == 0) return 0;
+	for (r = 0; r < 2; ++r) {
+		if (!(any_alt[r] = mb_any_alt(n_hit[r], hit[r]))) continue;
+		if ((pick[r] = Kcalloc(km, uint8_t, n_hit[r])) == 0) mb_alt_oom(__func__); /* km may be NULL (MB_F_NO_KALLOC) */
+		mb_rescue_pick_alt(opt, n_hit[r], hit[r], pick[r]);
+	}
 	// precalculate the number of rescue candidates
 	for (r = 0, n_res = 0; r < 2; ++r) {
 		const mb_hit_t *h0 = hit[r];
 		int32_t m, n = n_hit[r];
 		for (i = 0, m = 0; i < n && m < opt->max_rescue; ++i)
-			if (h0[i].proper_pair == 0 && h0[i].p->dp_max >= h0[0].p->dp_max - opt->pen_unpair * opt->a)
+			if (pick[r]? pick[r][i] : h0[i].proper_pair == 0 && h0[i].p->dp_max >= h0[0].p->dp_max - opt->pen_unpair * opt->a)
 				++m;
 		n_res += m;
 	}
-	if (n_res == 0) return 0;
+	if (n_res == 0) {
+		kfree(km, pick[0]); kfree(km, pick[1]);
+		return 0;
+	}
 	// collect rescue candidates; MUST match the loop above
 	a = Kcalloc(km, mb128_t, n_res);
 	for (r = 0, n_res = 0; r < 2; ++r) {
 		const mb_hit_t *h0 = hit[r];
 		int32_t m, n = n_hit[r];
 		for (i = 0, m = 0; i < n && m < opt->max_rescue; ++i) {
-			if (h0[i].proper_pair == 0 && h0[i].p->dp_max >= h0[0].p->dp_max - opt->pen_unpair * opt->a) {
+			if (pick[r]? pick[r][i] : h0[i].proper_pair == 0 && h0[i].p->dp_max >= h0[0].p->dp_max - opt->pen_unpair * opt->a) {
 				mb128_t *p = &a[n_res++];
 				p->x = (uint64_t)h0[i].p->dp_max << 32 | h0[i].hash;
 				p->y = i << 1 | r;
@@ -416,6 +583,7 @@ static int32_t mb_matesw(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 		}
 	}
 	radix_sort_mb128x(a, a + n_res);
+	kfree(km, pick[0]); kfree(km, pick[1]);
 
 	// prepare sequences for alignment
 	qs[0][0] = Kcalloc(km, uint8_t, (qlen[0] + qlen[1]) * 2);
@@ -437,6 +605,14 @@ static int32_t mb_matesw(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 	// do alignment
 	max[0] = paux0->score, max2[0] = paux0->sub_sc, skip[0] = 0;
 	max[1] = paux0->score, max2[1] = paux0->sub_sc, skip[1] = 0;
+	/* ALT liftover groups: a primary anchor and its ALT twin rescue the same
+	 * mate at the same locus pair, so two equal rescues from ONE group are not a
+	 * tie.  Track the group of the anchor behind max[r] (the best existing pair's
+	 * endpoint to start with) and do not let a rescue from that same group count
+	 * as the second-best.  Without an ALT hit every anchor is its own group and
+	 * this is inert. */
+	for (r = 0; r < 2; ++r)
+		max_g[r] = any_alt[r] && paux0->n_pp > 0? mb_hit_grp(&hit[r][paux0->i[r]], 1) : -1;
 	memset(&ez, 0, sizeof(ez));
 	ez.m_cigar = 16;
 	ez.cigar = Kmalloc(km, uint32_t, ez.m_cigar);
@@ -447,8 +623,10 @@ static int32_t mb_matesw(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 		if (skip[r]) continue;
 		h1 = mb_matesw_core(km, opt, l2b, pes, h0, r, qlen[!r], qs[!r], mt, &ha[!r], min_sc[!r], &ez);
 		if (h1) { // rescue successful
+			int32_t g = any_alt[r]? mb_hit_grp(h0, 1) : -1;
 			sc = mb_pair_score(h0, h1, pes, opt->a);
-			if (sc > max[r]) max2[r] = max[r], max[r] = sc;
+			if (sc > max[r]) max2[r] = max[r], max[r] = sc, max_g[r] = g;
+			else if (sc == max[r] && g >= 0 && g == max_g[r]) {} // same group as the best: not a competitor
 			else if (sc > max2[r]) max2[r] = sc;
 			if (max[r] == max2[r]) skip[r] = 1;
 		}
@@ -457,6 +635,11 @@ static int32_t mb_matesw(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 	kfree(km, ez.cigar);
 	kfree(km, qs[0][0]);
 	kfree(km, a);
+	/* Surface the rescue-tie signal: skip[r] is set iff, while using read r's copies
+	 * as rescue anchors, two equal-scoring rescued pairs were found from distinct
+	 * liftover groups -- i.e. the mate fits EQUALLY beside >=2 of r's loci.  mb_pair
+	 * uses this to recognise a coin-flip pair (see the MAPQ damp below). */
+	rescue_tie[0] = skip[0], rescue_tie[1] = skip[1];
 	n_add = (ha[0].n - n_hit[0]) + (ha[1].n - n_hit[1]);
 	for (r = 0; r < 2; ++r)
 		n_hit[r] = ha[r].n, hit[r] = ha[r].a;
@@ -469,6 +652,7 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 	int32_t r, i, dp_max_se[2], score_se, dp_max_se2[2], score_se2, do_matesw, is_meth = !!(opt->flag & MB_F_METH), reset_sam_pri = 1;
 	mb_pairaux_t paux;
 	int32_t seed_ratio[2], min_seed_ratio;
+	int32_t rescue_tie[2] = {0, 0}; /* per-read: set when mate rescue found >=2 equal pairs from this read's anchors */
 
 	if (n_hit[0] == 0 && n_hit[1] == 0) return;
 	seed_ratio[0] = n_hit[0] > 0? hit[0][0].seed_ratio : 255;
@@ -478,7 +662,7 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 	do_matesw = paux.n_pp > 0 && paux.score == paux.sub_sc? 0 : 1; // skip mate rescue if we see two equally best pairs
 	if (do_matesw && opt->max_rescue > 0) {
 		int32_t sub_diff = opt->a + opt->b > opt->q + opt->e? opt->a + opt->b : opt->q + opt->e;
-		if (mb_matesw(km, opt, l2b, n_hit, hit, pes, &paux, qlen, qseq, is_meth) > 0) {
+		if (mb_matesw(km, opt, l2b, n_hit, hit, pes, &paux, qlen, qseq, is_meth, rescue_tie) > 0) {
 			for (r = 0; r < 2; ++r) {
 				for (i = 0; i < n_hit[r]; ++i) {
 					mb_hit_t *h = &hit[r][i];
@@ -487,6 +671,15 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 				}
 				mb_hit_sort(km, &n_hit[r], hit[r]);
 				mb_set_parent(km, opt->mask_level, opt->mask_len, n_hit[r], hit[r], sub_diff, 0);
+				/* post-rescue regroup (ALT liftover-group): mate rescue zeroed the suboptimal
+				 * fields (:481) and mb_set_parent re-derived `parent` with no group
+				 * knowledge, wiping the SE-path reconciliation for THIS read.  Re-
+				 * impose liftover groups before mb_set_mapq consumes the group-scoped
+				 * subsc/dp_max2/n_sub, and before the second mb_pair_hits so the
+				 * group-pair de-duplication sees the correct grp.  Only runs on rescued reads (this block is
+				 * rescue-conditional); the no-rescue majority keeps the SE reconcile. */
+				if (mb_any_alt(n_hit[r], hit[r]))
+					mb_reconcile_alt(km, l2b, n_hit[r], hit[r], sub_diff, opt->lift_tol);
 				mb_set_mapq(km, qlen[r], n_hit[r], hit[r], opt->min_chain_score, opt->a, mb_is_sr_mode(opt, qlen[r]), opt->max_sr_len);
 			}
 			mb_pair_hits(km, opt, l2b, n_hit, hit, pes, &paux); // pair again if new hits rescued
@@ -495,11 +688,21 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 	if (paux.n_pp == 0) goto end_pairing; // skip the rest if there are no properly paired hits
 
 	for (r = 0; r < 2; ++r) {
+		int32_t best = -1;
 		for (dp_max_se[r] = dp_max_se2[r] = 0, i = 0; i < n_hit[r]; ++i) {
 			if (dp_max_se[r] < hit[r][i].p->dp_max)
-				dp_max_se2[r] = dp_max_se[r], dp_max_se[r] = hit[r][i].p->dp_max;
+				dp_max_se2[r] = dp_max_se[r], dp_max_se[r] = hit[r][i].p->dp_max, best = i;
 			else if (dp_max_se2[r] < hit[r][i].p->dp_max)
 				dp_max_se2[r] = hit[r][i].p->dp_max;
+		}
+		/* ALT liftover groups: an ALT twin of the best hit is the same locus,
+		 * not a second-best single-end placement, so take the second-best score
+		 * from the other groups only (each scored by its best member).  Without
+		 * an ALT hit every hit is its own group and this is skipped. */
+		if (best >= 0 && mb_any_alt(n_hit[r], hit[r])) {
+			for (dp_max_se2[r] = 0, i = 0; i < n_hit[r]; ++i)
+				if (hit[r][i].grp != hit[r][best].grp && dp_max_se2[r] < hit[r][i].p->dp_max)
+					dp_max_se2[r] = hit[r][i].p->dp_max;
 		}
 	}
 	score_se = dp_max_se[0] + dp_max_se[1];
@@ -510,15 +713,21 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 	for (r = 0; r < 2; ++r) // clear 0x2 as these will be re-evaluated and set in the following
 		for (i = 0; i < n_hit[r]; ++i)
 			hit[r][i].proper_pair = 0;
+	mb_hit_t *h[2];
+	h[0] = &hit[0][paux.i[0]];
+	h[1] = &hit[1][paux.i[1]];
+	/* A chosen endpoint can be a non-representative group member -- an ALT twin
+	 * whose mate exists only on the ALT contig, or a competing placement that
+	 * mb_reconcile_alt classified as secondary.  The re-rooting below promotes
+	 * it to primary as it does any secondary endpoint. */
 	if (paux.score >= score_se - opt->pen_unpair * opt->a) { // choose the paired hits
 		int32_t mapq_pe, score2 = paux.sub_sc, diff;
 		double identity;
-		mb_hit_t *h[2];
-		h[0] = &hit[0][paux.i[0]];
-		h[1] = &hit[1][paux.i[1]];
 		assert(n_hit[0] > 0 && n_hit[1] > 0);
 		identity = (double)(h[0]->mlen + h[1]->mlen) / (h[0]->blen + h[1]->blen);
-		if ((h[0]->id != h[0]->parent || h[1]->id != h[1]->parent) && score2 < score_se - opt->pen_unpair * opt->a)
+		/* Pairing away from the best unpaired placement puts that placement up
+		 * as the alternative; an ALT twin of it is the same locus and does not. */
+		if ((mb_pe_other_locus(n_hit[0], hit[0], h[0]) || mb_pe_other_locus(n_hit[1], hit[1], h[1])) && score2 < score_se - opt->pen_unpair * opt->a)
 			score2 = score_se - opt->pen_unpair * opt->a;
 		diff = paux.score - score2;
 		if (diff > paux.score + pe_bonus * opt->a - score_se2) // inspired by dragmap
@@ -527,25 +736,107 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 		if (mapq_pe < 0) mapq_pe = 0;
 		mapq_pe = (int)(mapq_pe * (1. - .5 * (h[0]->frac_high / 255. + h[1]->frac_high / 255.)) + .499);
 		if (min_seed_ratio < 50) mapq_pe *= (double)min_seed_ratio * min_seed_ratio / 2500.0;
+		/* Coin-flip damp.  A proper pair is a coin-flip -- arbitrary among several
+		 * equivalent placements -- when ALL of:
+		 *   (a) one endpoint was placed ONLY by mate rescue (the other anchored it),
+		 *   (b) mate rescue found >=2 equal-scoring pairs from the anchor's copies
+		 *       (rescue_tie: the mate fits >=2 of them equally), and
+		 *   (c) the anchor end really has >=2 co-optimal liftover groups (a member of
+		 *       each scores within one match score of its best).
+		 * The surviving single pair is then an arbitrary pick of one tied copy, so the
+		 * high pair-based mapq overstates confidence -- damp it to ~0 (bwa-mem stays
+		 * cautious here too).  Conditions (a)+(b) keep this off genuine recoveries,
+		 * where the mate fits exactly one copy.  Reuses already-computed fields.
+		 *
+		 * Gated on an ALT hit actually being present.  This block used to carry an
+		 * ARGUMENT that it was a no-op without a .alt rather than a check, and the
+		 * argument was wrong: two genuine paralogs both surviving as representatives
+		 * with dp_max within opt->a, plus a rescue tie, satisfies (a)-(c) with no ALT
+		 * anywhere.  Measured on 100k HG002 WGS pairs against an index with no .alt,
+		 * the SAM differed from stock.  The chrM fixture is too small to reach here,
+		 * so the distribution's byte-identity gate passed throughout. */
+		{	int rr;
+			for (rr = 0; rr < 2; ++rr) {
+				int32_t j, n_coopt = 0;
+				if (!mb_any_alt(n_hit[rr], hit[rr])) continue;
+				if (!h[!rr]->rescued || h[rr]->rescued || !rescue_tie[rr]) continue;
+				/* count distinct liftover groups with a co-optimal member: a
+				 * primary hit and its ALT twin are one copy, not two */
+				for (j = 0; j < n_hit[rr]; ++j) {
+					const mb_hit_t *hj = &hit[rr][j];
+					int32_t k;
+					if (!hj->p || hj->p->dp_max < dp_max_se[rr] - opt->a) continue;
+					for (k = 0; k < j; ++k) {
+						const mb_hit_t *hk = &hit[rr][k];
+						if (hk->p && hk->p->dp_max >= dp_max_se[rr] - opt->a && hk->grp == hj->grp) break;
+					}
+					if (k == j) ++n_coopt;
+				}
+				if (n_coopt >= 2) { mapq_pe = 0; break; }
+			}
+		}
 		if (mapq_pe > 60) mapq_pe = 60;
 		if (mapq_pe <= 0 && paux.score > score2) mapq_pe = 1;
 		for (r = 0; r < 2; ++r) {
-			if (n_hit[r] == 1) // if this read only has one hit, take max(mapq_se,mapq_pe)
+			/* Under ALT liftover groups a read whose hits are all one locus -- a
+			 * hit and its ALT copies -- counts as having one hit. */
+			int32_t one_locus = n_hit[r] == 1;
+			if (!one_locus && mb_any_alt(n_hit[r], hit[r])) {
+				for (i = 0; i < n_hit[r] && hit[r][i].grp == h[r]->grp; ++i) {}
+				one_locus = i == n_hit[r];
+			}
+			if (one_locus) // if this read only has one hit, take max(mapq_se,mapq_pe)
 				h[r]->mapq = h[r]->mapq > mapq_pe? h[r]->mapq : mapq_pe;
 			else // if this read has multiple hits, cap mapq and penalize if mapq_se is small
 				h[r]->mapq = h[r]->mapq > mapq_pe? mapq_pe : (int32_t)(.2 * h[r]->mapq + .8 * mapq_pe + .499);
 			if (h[r]->id != h[r]->parent) { // then lift the paired hit to primary and update parent
 				mb_hit_t *p = &hit[r][h[r]->parent];
+				/* Under ALT liftover groups the endpoint can sit two levels down: an
+				 * ALT member whose group representative is itself a competing
+				 * placement, secondary to the read's top hit.  Re-root at the top
+				 * (without ALT, mb_set_parent parents only to self-parented hits,
+				 * so this loop never runs). */
+				for (i = 0; p->parent != p->id && i < n_hit[r]; ++i)
+					p = &hit[r][p->parent];
 				for (i = 0; i < n_hit[r]; ++i)
-					if (hit[r][i].parent == p->id) // h[r]->parent is always set to h[r]->id
+					if (hit[r][i].parent == p->id)
 						hit[r][i].parent = h[r]->id;
+				h[r]->parent = h[r]->id; // already set above unless h[r] was two levels down
 				p->mapq = 0;
 			}
+			/* cross-group guard gate (ALT liftover-group): only consult lifted placement when
+			 * this mate actually has ALT hits, so a reference with no .alt loaded is
+			 * byte-identical (mb_any_alt is false => no behavior change). */
+			int r_any_alt = mb_any_alt(n_hit[r], hit[r]);
+			/* q == h[r] is invariant across the loop, so lift its placement once
+			 * rather than recomputing it (a CIGAR walk + lift searches) per hit. */
+			mb_place_t pq;
+			if (r_any_alt) pq = mb_hit_place(l2b, h[r]);
 			for (i = 0; i < n_hit[r]; ++i) { // handle other chimeric hits
 				const mb_hit_t *q = h[r];
 				mb_hit_t *p = &hit[r][i];
 				if (q != p && p->id == p->parent) { // p is a chimeric hit that is not h[r]
 					int32_t j, ol = p->qe <= q->qs || p->qs >= q->qe? 0 : (p->qe < q->qe? p->qe : q->qe) - (p->qs > q->qs? p->qs : q->qs);
+					/* cross-group guard (ALT liftover-group): the demotion below collapses `p`
+					 * under the pair-hit `q` by QUERY overlap alone.  When `p` and `q`
+					 * are co-located copies (same lifted group) the demotion is
+					 * correct -- the ALT twin SHOULD become secondary.  But when they
+					 * are DIFFERENT lifted groups (distinct primary loci / paralogs)
+					 * the demotion would wrongly merge two genuine competing loci and
+					 * inflate MAPQ, undoing the Task-4 paralog guard for PE.  Skip the
+					 * demotion across distinct groups.  Gated on r_any_alt so the
+					 * no-.alt baseline is unchanged.
+					 *
+					 * A hit the guard spares stays top-level, but it is not the pair
+					 * endpoint and did not form the pair, so it must not get 0x2.
+					 * Only a hit the overlap test would demote counts as spared: a
+					 * query-disjoint split segment keeps 0x2, as in stock.  The mark
+					 * borrows proper_pair, which the "clear 0x2" loop above left 0
+					 * on every hit, until the flag pass below. */
+					if (r_any_alt && mb_distinct_lifted_group_pb(l2b, p, &pq, opt->lift_tol)) {
+						if (ol > opt->mask_level * (p->qe - p->qs)) p->proper_pair = 1;
+						continue;
+					}
 					if (ol > opt->mask_level * (p->qe - p->qs)) { // if p overlaps with h[r] a lot, make it a secondary hit
 						for (j = 0; j < n_hit[r]; ++j) // FIXME: quadratic time complexity, but almost never an issue on real data
 							if (hit[r][j].parent == p->id)
@@ -556,14 +847,17 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 			}
 			for (i = 0; i < n_hit[r]; ++i) {
 				mb_hit_t *p = &hit[r][i];
+				int32_t spared = p->proper_pair;
 				p->sam_pri = p->proper_pair = 0;
-				if (p->id == p->parent)
+				if (p->id == p->parent && !spared)
 					p->proper_pair = 1;
 			}
 			h[r]->sam_pri = 1;
 		}
 		if (opt->flag & MB_F_PRIMARY5) {
 			int32_t pri[2];
+			/* -1: this block asks what the 5-prime rule alone would pick, so the
+			 * pair-chosen endpoint must not override it or the test below is vacuous. */
 			pri[0] = mb_set_sam_pri(n_hit[0], hit[0], 1);
 			pri[1] = mb_set_sam_pri(n_hit[1], hit[1], 1);
 			if (&hit[0][pri[0]] != h[0] || &hit[1][pri[1]] != h[1]) // if sam_pri is changed, clear flag 0x2
@@ -581,7 +875,7 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 	}
 end_pairing:
 	if (reset_sam_pri) {
-		mb_set_sam_pri(n_hit[0], hit[0], !!(opt->flag & MB_F_PRIMARY5));
-		mb_set_sam_pri(n_hit[1], hit[1], !!(opt->flag & MB_F_PRIMARY5));
+		mb_set_sam_pri_alt(n_hit[0], hit[0], !!(opt->flag & MB_F_PRIMARY5));
+		mb_set_sam_pri_alt(n_hit[1], hit[1], !!(opt->flag & MB_F_PRIMARY5));
 	}
 }

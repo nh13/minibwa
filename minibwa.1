@@ -299,6 +299,79 @@ If missing,
 and
 .IR INT4 =min( INT1 - INT2 *4,1).
 
+.SS Alternate Contig Options
+.TP 10
+.BI --alt \ FILE
+Turn on ALT-aware mapping with the ALT file
+.IR FILE ,
+a SAM file that aligns each alternate contig of the index to the primary
+assembly (the
+.B .alt
+file of bwa). ALT hits are grouped with the primary hits they lift onto, so an
+ALT copy of a locus does not lower the mapping quality of its primary
+alignment, and the read is reported on the primary assembly. An ALT hit joins
+a group only where the per-base lift puts it at the primary hit's position.
+ALT-aware mapping is off by default:
+.B <idx>.alt
+beside the index is not loaded unless it is named here, and without this
+option the output is that of a reference with no ALT file.
+.I FILE
+must have been made against the index in use: every mapped record's contigs
+must be in the index, its CIGAR must span the whole alternate contig and fit
+inside the primary contig, and each
+.B @SQ
+header line, if any, must carry SN and LN, with no SN, LN or M5 tag given twice,
+and match a contig's name and length.
+Every record must lift onto a primary contig, not onto another alternate
+contig. If an
+.B @SQ
+line carries
+.BR M5 ,
+the MD5 of the upper-cased contig sequence as in the SAM specification, it must
+also match the MD5 of that contig in the index; lines without
+.B M5
+are checked on name and length alone. The index stores every ambiguous base as
+N and does not keep a run of them at the end of a contig, so it cannot
+reproduce the
+.B M5
+of a contig with IUPAC codes other than N, or one that ends in ambiguous bases.
+A differing
+.B M5
+on a contig with ambiguous bases recorded in the index is therefore reported
+with a warning and not checked; on any other contig it is a mismatch, including
+a contig whose only ambiguous bases are a run at its end, which the index does
+not record. For such a contig, once the reference is confirmed to match, remove
+.B M5
+from its
+.B @SQ
+line. Minibwa refuses a file that fails these checks and exits with an error.
+Malformed records, including those with a clip between aligned blocks, are
+skipped with a warning.
+.TP
+.B --no-alt
+Ignore
+.BR --alt ,
+whichever comes first, and align as if no ALT file were given.
+.TP
+.B --alt-records
+Output every retained alignment to an alternate contig, whatever
+.B --outn
+and
+.B --outs
+would allow. In SAM output these records carry the full read sequence; PAF
+has no sequence column. These records do not count toward
+.BR --outn .
+.TP
+.BI --alt-lift-tol \ INT
+Group an ALT hit with a primary hit when their lifted positions on the primary
+assembly differ by at most
+.I INT
+bp [10]. Raise it for ALT files whose CIGARs carry larger indels, so that an
+ALT hit whose lifted position lands farther from its primary twin is still
+grouped. It cannot group an ALT hit that lies wholly inside an insertion in the
+ALT contig: such a hit has no lifted position at all. It applies only to ALT
+hits: two primary-assembly hits are never grouped, however close.
+
 .SS Input/Output Options
 .TP 10
 .BI -o \ FILE
@@ -422,6 +495,3 @@ Minibwa does not work with noisy long reads or spliced RNA-seq reads.
 .TP
 *
 Minibwa does not support undirectional bisulfite sequencing data.
-.TP
-*
-Minibwa does not recognize alternate haplotypes.

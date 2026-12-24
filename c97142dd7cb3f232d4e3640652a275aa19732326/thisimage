@@ -737,46 +737,43 @@ static inline int mb_place_pair_groups(const mb_place_t *a, int a_alt, int32_t a
 	return (a_alt || b_alt) && a_qs < b_qe && b_qs < a_qe && mb_places_colocate(a, b, lift_tol);
 }
 
-/* Whether hit r would join the liftover group of one of the n_kept placements
- * in kpl[] (as mb_reconcile_alt() would group them).  mb_reconcile_alt() unites
- * groups only if every cross pair could share a group, so r must pair with a
- * kept placement j and also with every other kept placement that pairs with j:
- * an ALT hit lifting onto one primary copy of a tandem repeat does not make
- * the other copy, within the tolerance, part of the same locus.  Such a hit is
- * an alternate placement of a kept hit, not a distinct locus.  Placements
+/* Whether hit r would join the liftover group that holds its parent, through one
+ * of the n_kept placements in kpl[] (as mb_reconcile_alt() would group them).
+ * mb_reconcile_alt() unites groups only if every cross pair could share a group,
+ * so r must pair with a kept placement j and also with every other kept
+ * placement that pairs with j: an ALT hit lifting onto one primary copy of a
+ * tandem repeat does not make the other copy, within the tolerance, part of the
+ * same locus.  Placements
  * [n_kept,n_all) are hits the survival guard force-kept: they can bar r from a
  * group, but r is not dropped for pairing with one, which may score lower.
  *
- * Nor is r dropped for joining a group that competes with its parent for less
- * than r does.  A kept split segment can lift to where r starts while barely
- * overlapping the parent's query bases, or not at all; reconciliation scores the
- * group by its best member that overlaps the parent, so r's own score would be
- * lost.  So a member that overlaps the parent must score at least as high as r,
- * unless the parent is itself in the group: r is then a placement of the
- * parent's own locus and never its competitor.  hits[ki[j]] is kept placement
- * j's hit. */
-static int mb_place_groups_with_any(const l2b_t *l2b, const mb_hit_t *hits, const mb_hit_t *r,
-                                    const mb_place_t *kpl, const uint8_t *kalt,
-                                    const int32_t *kqs, const int32_t *kqe, const int32_t *ki, int n_kept, int n_all, int lift_tol)
+ * Only the parent's own group makes r an alternate placement of the parent's
+ * locus rather than a competitor.  Joining another kept group does not: that
+ * group may compete for less than r does, for example through a split segment
+ * that lifts to where r starts but has a lower DP score or barely overlaps the
+ * parent's query bases.  When it competes for as much, recording r's score as
+ * well changes nothing, since reconciliation takes the maximum.  ki[j] is the
+ * hit index of kept placement j. */
+static int mb_place_groups_with_parent(const l2b_t *l2b, const mb_hit_t *r,
+                                       const mb_place_t *kpl, const uint8_t *kalt,
+                                       const int32_t *kqs, const int32_t *kqe, const int32_t *ki, int n_kept, int n_all, int lift_tol)
 {
-	const mb_hit_t *rp = &hits[r->parent];
 	mb_place_t pl;
 	int j, k;
 	if (n_kept == 0) return 0;
 	pl = mb_hit_place(l2b, r);
 	if (!pl.liftable) return 0;
 	for (j = 0; j < n_kept; ++j) {
-		int covered = 0; /* the group holds r's parent, or competes with it for at least r's score */
+		int own = 0; /* the group holds r's parent */
 		if (!mb_place_pair_groups(&pl, r->is_alt, r->qs, r->qe, &kpl[j], kalt[j], kqs[j], kqe[j], lift_tol)) continue;
 		for (k = 0; k < n_all; ++k) {
-			const mb_hit_t *hk = &hits[ki[k]];
 			if (k != j) {
 				if (!mb_place_pair_groups(&kpl[j], kalt[j], kqs[j], kqe[j], &kpl[k], kalt[k], kqs[k], kqe[k], lift_tol)) continue;
 				if (!mb_place_pair_groups(&pl, r->is_alt, r->qs, r->qe, &kpl[k], kalt[k], kqs[k], kqe[k], lift_tol)) break;
 			}
-			if (hk == rp || (hk->score >= r->score && hk->qs < rp->qe && rp->qs < hk->qe)) covered = 1;
+			if (ki[k] == r->parent) own = 1;
 		}
-		if (k == n_all && covered) return 1;
+		if (k == n_all && own) return 1;
 	}
 	return 0;
 }
@@ -874,15 +871,14 @@ void mb_select_sub(void *km, float pri_ratio, int min_diff, int best_n, int *n_,
 			 * for reconciliation to keep.  Without this, -N 0 prunes a distinct
 			 * tied locus, keeps the best hit's ALT twin, and the best hit ends up
 			 * with no competitor at all.  Only a pruned hit that reconciliation
-			 * would have grouped with a kept one, in a group that already carries
-			 * its score, is not a competitor; sharing a
+			 * would have grouped with its parent is not a competitor; sharing a
 			 * position with a kept hit is not enough, since that hit may cover
 			 * other query bases (a split segment) or be another primary-assembly
 			 * hit (a tandem repeat within the tolerance). */
 			for (i = 0; i < n; ++i) {
 				mb_hit_t *rp;
 				if (keep[i] || r[i].parent == i || r[i].parent < 0 || r[i].parent >= n) continue;
-				if (mb_place_groups_with_any(l2b, r, &r[i], kept_pl, kept_alt, kept_qs, kept_qe, kept_i, n_kept, n_all, lift_tol)) continue;
+				if (mb_place_groups_with_parent(l2b, &r[i], kept_pl, kept_alt, kept_qs, kept_qe, kept_i, n_kept, n_all, lift_tol)) continue;
 				rp = &r[r[i].parent];
 				if (r[i].score > rp->xsub_sc) rp->xsub_sc = r[i].score;
 				/* as in update_sub(), the same alignment reached twice is not a competitor by DP score */

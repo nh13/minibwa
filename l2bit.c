@@ -567,7 +567,11 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 			if (q) { *q = '\0'; p = q + 1; }
 			else { ++nf; break; }
 		}
-		if (nf < 6) continue; /* need QNAME, FLAG, RNAME, POS, MAPQ, CIGAR */
+		if (nf < 6) { /* need QNAME, FLAG, RNAME, POS, MAPQ, CIGAR */
+			if (line[0] != '\0' && kom_verbose >= 2) /* a blank line is not a record */
+				fprintf(stderr, "[W::%s] QNAME '%s' has fewer than 6 fields, skipping\n", __func__, fields[0]);
+			continue;
+		}
 
 		/* FLAG must be a plain decimal number in the SAM range: atol() would read
 		 * "abc" as 0 (a forward, mapped record) and "16x" as 16. */

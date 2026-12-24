@@ -203,6 +203,17 @@ pos=$(mapq_with 'chrP_alt	16	chrP	0	60	150M	*	0	0	*	*
 [ "$pos" = "$none" ] \
     || fail "POS=0 record: primary MAPQ is '$pos', expected '$none'"
 ok "POS < 1 is skipped (MAPQ $pos)"
+# A truncated record is reported like any other malformed one; a blank line is
+# not a record.
+short=$(mapq_with 'chrP_alt	16	chrP	101	60
+')
+[ "$short" = "$none" ] || fail "5-field record: primary MAPQ is '$short', expected '$none'"
+printf 'chrP_alt\t16\tchrP\t101\t60\n\nchrP_alt\t16\tchrP\t101\t60\t150M\t*\t0\t0\t*\t*\n' > "$TMPD/short.alt"
+"$MINIBWA" map --alt "$TMPD/short.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>"$TMPD/short.err" >/dev/null \
+    || fail "minibwa map failed on a file with a 5-field record"
+n=$(grep -c 'fewer than 6 fields' "$TMPD/short.err" || true)
+[ "$n" = 1 ] || fail "5-field record and a blank line: $n short-record warnings, expected 1 (stderr: $(cat "$TMPD/short.err"))"
+ok "a record with fewer than 6 fields is skipped with a warning"
 
 rejected_alone() {
     printf '%s' "$1" > "$TMPD/explicit.alt"

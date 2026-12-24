@@ -165,8 +165,8 @@ static void l2b_add_seq(l2b_t *l2b, uint64_t len, const char *seq, const char *n
 	if (m_pac_old < l2b->m_pac) // zero out newly allocated part
 		memset(&l2b->pac[m_pac_old], 0, (l2b->m_pac - m_pac_old) * 8);
 
-	for (i = 0, ambi_len = mask_len = 0; i < len; ++i) {
-		uint64_t c = (uint8_t)seq[i], x = off + i;
+	for (i = 0, ambi_len = mask_len = 0; i <= len; ++i) { // i == len closes runs at the contig end
+		uint64_t c = i < len? (uint8_t)seq[i] : 0, x = off + i;
 		if (c & 1<<3) { // soft-masked base
 			++mask_len;
 		} else if (mask_len > 0) {
@@ -185,7 +185,7 @@ static void l2b_add_seq(l2b_t *l2b, uint64_t len, const char *seq, const char *n
 			l2b->n_ambi++;
 			ambi_len = 0;
 		}
-		l2b->pac[x>>5] |= (c&3) << (x&0x1f)*2;
+		if (i < len) l2b->pac[x>>5] |= (c&3) << (x&0x1f)*2;
 	}
 }
 
@@ -321,14 +321,14 @@ static int64_t l2b_ctg_id(const l2b_t *l2b, const char *name)
 }
 
 /* MD5 of contig tid as the index holds it: the M5 of the SAM spec (uppercase,
- * no whitespace) for a contig of A, C, G, T and interior runs of N.  It differs
- * from the FASTA's M5 where the index does not keep the FASTA's bases: every
- * ambiguous base becomes N, so other IUPAC codes are lost, and a run of
- * ambiguous bases at the very end of a contig is not recorded at all (the
- * index holds random bases there).  Sets *has_ambi to whether the index records
- * any ambiguous base in the contig.  The sequence is decoded a chunk at a time,
- * so this needs no contig-sized buffer.  Returns 0, or -1 if the chunk buffer
- * cannot be allocated (hex is then left unset). */
+ * no whitespace) for a contig of A, C, G, T and N.  It differs from the FASTA's
+ * M5 where the contig has other IUPAC codes, since the index keeps every
+ * ambiguous base as N.  An index built before l2b_add_seq() closed runs at contig
+ * ends also lacks a run of ambiguous bases at the very end of a contig and holds
+ * random bases there.  Sets *has_ambi to whether the index records any ambiguous
+ * base in the contig.  The sequence is decoded a chunk at a time, so this needs
+ * no contig-sized buffer.  Returns 0, or -1 if the chunk buffer cannot be
+ * allocated (hex is then left unset). */
 static int l2b_ctg_md5(const l2b_t *l2b, int64_t tid, char hex[33], int *has_ambi)
 {
 	enum { CHUNK = 1 << 16 };
@@ -432,12 +432,13 @@ static int l2b_alt_check_m5(const l2b_t *l2b, const char *fn, l2b_m5_t *a, int n
 		} else if (a[i].has_ambi) {
 			++n_unk;
 			if (kom_verbose >= 2)
-				fprintf(stderr, "[W::%s] %s: M5 of @SQ '%s' is not checked: the index does not keep its ambiguous bases "
-					"as they are in the FASTA, and its MD5 there is %s\n", __func__, fn, name, a[i].hex);
+				fprintf(stderr, "[W::%s] %s: M5 of @SQ '%s' cannot be checked: it differs from the MD5 in the index, %s, "
+					"but the index keeps IUPAC codes as N, and one built by an older minibwa lacks those at the end of a contig, "
+					"so the sequence may still be the same\n", __func__, fn, name, a[i].hex);
 		} else {
 			fprintf(stderr, "[E::%s] %s: @SQ '%s' has M5:%s, but '%s' has MD5 %s in the index "
-				"(the index does not keep a run of N or other IUPAC codes at the end of a contig; "
-				"if '%s' ends in one, drop M5 from its @SQ line)\n", __func__, fn, name, a[i].m5, name, a[i].hex, name);
+				"(an index built by an older minibwa lacks a run of N or other IUPAC codes at the end of a contig; "
+				"if '%s' ends in one, rebuild the index)\n", __func__, fn, name, a[i].m5, name, a[i].hex, name);
 			ret = -1;
 		}
 	}

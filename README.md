@@ -48,9 +48,11 @@ Alternate contigs are supported: pass the bwa-style ALT file with `--alt
 <idx>.alt` and ALT hits are reconciled with their primary counterparts, so an
 ALT copy of a locus no longer collapses the primary's mapping quality. ALT-aware
 mapping is off unless `--alt` is given; a `<idx>.alt` beside the index is not
-loaded on its own. The file must have been made against the index in use, and
-minibwa refuses one whose contig names or lengths do not match, or whose `@SQ`
-`M5` tag (when present) differs from the MD5 of that contig in the index.
+loaded on its own. Use a file made against the index in use. Minibwa refuses one
+whose contig names or lengths do not match, or whose `@SQ` `M5` tag differs from
+the MD5 of that contig in the index; on a contig with ambiguous bases, a differing
+`M5` is only a warning. A file without `M5` tags is not checked for sequence, so
+one made against a different reference with the same names and lengths loads.
 
 ### Installation
 

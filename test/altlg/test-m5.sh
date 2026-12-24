@@ -9,10 +9,9 @@
 # refuses a file whose M5 differs.  Lines without M5 are checked on name and
 # length alone, as before, so .alt files that carry no M5 keep loading.
 #
-# The index keeps every ambiguous base as N (and drops the record of a run of
-# them at the very end of a contig), so it cannot reproduce the FASTA's MD5 for
-# a contig with other IUPAC codes.  A mismatch on a contig with ambiguous bases
-# is therefore a warning, not a refusal.
+# The index keeps every ambiguous base as N, so it cannot reproduce the FASTA's
+# MD5 for a contig with other IUPAC codes.  A mismatch on a contig with ambiguous
+# bases is therefore a warning, not a refusal.
 #
 # Verifies:
 #   1. A matching M5 loads, and the load reports that it was checked; an M5 in
@@ -22,6 +21,8 @@
 #   3. @SQ lines without M5 still load, and nothing is reported as checked.
 #   4. A contig with an IUPAC code: its FASTA M5 cannot match the index, so the
 #      mismatch warns and the file loads; the M5 of its N form matches.
+#   5. A contig that ends in ambiguous bases is no different: the M5 matches if
+#      they are all N, and warns if one is another IUPAC code.
 #
 # Usage: test/altlg/test-m5.sh [<minibwa-dir>]
 set -eu
@@ -44,9 +45,11 @@ md5hex() {
 
 # chrP (400 bp primary), chrP_alt (the reverse complement of chrP[100,250)),
 # chrL (a soft-masked contig: lower case in the FASTA), chrI (a contig with
-# one IUPAC R and an interior run of N) and chrB (70 kb, longer than the 64 kb
-# chunk the index is hashed in, with a run of N across the chunk boundary).  The
-# contigs after chrP_alt do not start on a 4-base boundary of the packed index.
+# one IUPAC R and an interior run of N), chrB (70 kb, longer than the 64 kb
+# chunk the index is hashed in, with a run of N across the chunk boundary), chrR
+# (its only ambiguous base is an R at its end) and chrE (its only ambiguous bases
+# are a run of N at its end, which is also the end of the FASTA).  The contigs
+# after chrP_alt do not start on a 4-base boundary of the packed index.
 PRI=$(gen 7 400)
 ALT=$(rc "$(printf '%s' "$PRI" | cut -c101-250)")
 LOW=$(gen 11 200)
@@ -55,8 +58,10 @@ IUP_FA="$(printf '%s' "$IUP" | cut -c1-60)R$(printf '%s' "$IUP" | cut -c62-100)N
 IUP_N=$(printf '%s' "$IUP_FA" | tr R N)
 BIG=$(gen 17 70000)
 BIG="$(printf '%s' "$BIG" | cut -c1-65530)NNNNNNNNNNNN$(printf '%s' "$BIG" | cut -c65543-70000)"
-printf '>chrP\n%s\n>chrP_alt\n%s\n>chrL\n%s\n>chrI\n%s\n>chrB\n%s\n' \
-    "$PRI" "$ALT" "$(printf '%s' "$LOW" | tr ACGT acgt)" "$IUP_FA" "$BIG" > "$TMPD/ref.fa"
+END_R="$(gen 19 199)R"
+END_N="$(gen 23 190)NNNNNNNNNN"
+printf '>chrP\n%s\n>chrP_alt\n%s\n>chrL\n%s\n>chrI\n%s\n>chrB\n%s\n>chrR\n%s\n>chrE\n%s\n' \
+    "$PRI" "$ALT" "$(printf '%s' "$LOW" | tr ACGT acgt)" "$IUP_FA" "$BIG" "$END_R" "$END_N" > "$TMPD/ref.fa"
 printf '@r1\n%s\n+\n%s\n' \
     "$(printf '%s' "$PRI" | cut -c121-220)" "$(printf '%100s' '' | tr ' ' 'I')" > "$TMPD/reads.fq"
 "$MINIBWA" index "$TMPD/ref.fa" 2>/dev/null || fail "indexing the fixture failed"
@@ -134,9 +139,9 @@ ${GOOD}" "M5 of 1 @SQ contig(s) matches"
 echo "== wrong M5 =="
 refused "@SQ with a wrong M5" "@SQ	SN:chrP	LN:400	M5:$BAD
 ${GOOD}" "@SQ 'chrP' has M5:$BAD, but 'chrP' has MD5 $M5_P in the index"
-grep -q "if 'chrP' ends in one, drop M5 from its @SQ line" "$TMPD/mismatch.err" \
-    || fail "the refusal does not say how to load a contig whose trailing N the index drops (stderr: $(cat "$TMPD/mismatch.err"))"
-ok "the refusal says to drop M5 for a contig that ends in ambiguous bases"
+grep -q "if 'chrP' ends in one, rebuild the index" "$TMPD/mismatch.err" \
+    || fail "the refusal does not say to rebuild an index that lacks a contig's trailing N (stderr: $(cat "$TMPD/mismatch.err"))"
+ok "the refusal says to rebuild an older index for a contig that ends in ambiguous bases"
 refused "@SQ with the M5 of another contig" "@SQ	SN:chrP	LN:400	M5:$M5_P
 @SQ	SN:chrP_alt	LN:150	M5:$M5_P
 ${GOOD}" "@SQ 'chrP_alt' has M5:$M5_P"
@@ -177,10 +182,21 @@ ${GOOD}" ""
 echo "== IUPAC codes =="
 loads "the FASTA M5 of a contig with an IUPAC code" "@SQ	SN:chrI	LN:200	M5:$M5_I
 ${GOOD}" "M5 of 0 @SQ contig(s) matches the index; 1 could not be checked"
-grep -q "M5 of @SQ 'chrI' is not checked" "$TMPD/match.err" \
+grep -q "M5 of @SQ 'chrI' cannot be checked" "$TMPD/match.err" \
     || fail "an unverifiable M5 gave no warning (stderr: $(cat "$TMPD/match.err"))"
 ok "the unverifiable M5 is named in a warning"
 loads "the M5 of that contig with its IUPAC code as N" "@SQ	SN:chrI	LN:200	M5:$M5_IN
+${GOOD}" "M5 of 1 @SQ contig(s) matches the index; 0 could not be checked"
+
+# ============================================================
+# 5. Ambiguous bases at the end of a contig are kept like any others.
+# ============================================================
+echo "== contig ends =="
+loads "the M5 of a contig that ends in N" "@SQ	SN:chrE	LN:200	M5:$(printf '%s' "$END_N" | md5hex)
+${GOOD}" "M5 of 1 @SQ contig(s) matches the index; 0 could not be checked"
+loads "the FASTA M5 of a contig that ends in an IUPAC code" "@SQ	SN:chrR	LN:200	M5:$(printf '%s' "$END_R" | md5hex)
+${GOOD}" "M5 of 0 @SQ contig(s) matches the index; 1 could not be checked"
+loads "the M5 of that contig with its IUPAC code as N" "@SQ	SN:chrR	LN:200	M5:$(printf '%s' "$END_R" | tr R N | md5hex)
 ${GOOD}" "M5 of 1 @SQ contig(s) matches the index; 0 could not be checked"
 
 echo "[test-m5] PASS"

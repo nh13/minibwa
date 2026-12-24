@@ -505,6 +505,30 @@ static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t
 	return ret;
 }
 
+/* Choose which hits of an ALT read are tried as mate-rescue anchors: at most
+ * max_rescue of the unpaired hits near the best score, as without an ALT hit,
+ * but the best one of each liftover group first.  The ALT twins of one locus are
+ * kept outside the -N budget, so there can be more of them than max_rescue (HLA),
+ * and in plain score order they would use up every attempt and leave a distinct
+ * locus untried.  Twins fill the attempts that remain, since a mate may exist
+ * only beside an ALT copy.  Sets pick[i] for each chosen hit; the count chosen
+ * is the same as in score order. */
+static void mb_rescue_pick_alt(const mb_opt_t *opt, int32_t n, const mb_hit_t *h, uint8_t *pick)
+{
+	int32_t i, k, m = 0, twin;
+	for (twin = 0; twin < 2; ++twin) {
+		for (i = 0; i < n && m < opt->max_rescue; ++i) {
+			if (pick[i] || h[i].proper_pair || h[i].p->dp_max < h[0].p->dp_max - opt->pen_unpair * opt->a) continue;
+			if (!twin) {
+				for (k = 0; k < i; ++k)
+					if (pick[k] && h[k].grp == h[i].grp) break;
+				if (k < i) continue; /* its group already has an attempt */
+			}
+			pick[i] = 1, ++m;
+		}
+	}
+}
+
 static int32_t mb_matesw(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], mb_hit_t *hit[2], const mb_pestat_t pes[4], const mb_pairaux_t *paux0,
 	int32_t qlen[2], char *const qseq[2], int32_t is_meth, int32_t rescue_tie[2])
 {
@@ -512,25 +536,33 @@ static int32_t mb_matesw(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 	mb_hit_v ha[2];
 	ksw_extz_t ez;
 	mb128_t *a;
-	uint8_t *qs[2][2];
+	uint8_t *qs[2][2], *pick[2] = {0, 0};
 	if (opt->max_rescue == 0) return 0;
+	for (r = 0; r < 2; ++r) {
+		if (!(any_alt[r] = mb_any_alt(n_hit[r], hit[r]))) continue;
+		if ((pick[r] = Kcalloc(km, uint8_t, n_hit[r])) == 0) mb_alt_oom(__func__); /* km may be NULL (MB_F_NO_KALLOC) */
+		mb_rescue_pick_alt(opt, n_hit[r], hit[r], pick[r]);
+	}
 	// precalculate the number of rescue candidates
 	for (r = 0, n_res = 0; r < 2; ++r) {
 		const mb_hit_t *h0 = hit[r];
 		int32_t m, n = n_hit[r];
 		for (i = 0, m = 0; i < n && m < opt->max_rescue; ++i)
-			if (h0[i].proper_pair == 0 && h0[i].p->dp_max >= h0[0].p->dp_max - opt->pen_unpair * opt->a)
+			if (pick[r]? pick[r][i] : h0[i].proper_pair == 0 && h0[i].p->dp_max >= h0[0].p->dp_max - opt->pen_unpair * opt->a)
 				++m;
 		n_res += m;
 	}
-	if (n_res == 0) return 0;
+	if (n_res == 0) {
+		kfree(km, pick[0]); kfree(km, pick[1]);
+		return 0;
+	}
 	// collect rescue candidates; MUST match the loop above
 	a = Kcalloc(km, mb128_t, n_res);
 	for (r = 0, n_res = 0; r < 2; ++r) {
 		const mb_hit_t *h0 = hit[r];
 		int32_t m, n = n_hit[r];
 		for (i = 0, m = 0; i < n && m < opt->max_rescue; ++i) {
-			if (h0[i].proper_pair == 0 && h0[i].p->dp_max >= h0[0].p->dp_max - opt->pen_unpair * opt->a) {
+			if (pick[r]? pick[r][i] : h0[i].proper_pair == 0 && h0[i].p->dp_max >= h0[0].p->dp_max - opt->pen_unpair * opt->a) {
 				mb128_t *p = &a[n_res++];
 				p->x = (uint64_t)h0[i].p->dp_max << 32 | h0[i].hash;
 				p->y = i << 1 | r;
@@ -539,6 +571,7 @@ static int32_t mb_matesw(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 		}
 	}
 	radix_sort_mb128x(a, a + n_res);
+	kfree(km, pick[0]); kfree(km, pick[1]);
 
 	// prepare sequences for alignment
 	qs[0][0] = Kcalloc(km, uint8_t, (qlen[0] + qlen[1]) * 2);
@@ -566,10 +599,8 @@ static int32_t mb_matesw(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 	 * endpoint to start with) and do not let a rescue from that same group count
 	 * as the second-best.  Without an ALT hit every anchor is its own group and
 	 * this is inert. */
-	for (r = 0; r < 2; ++r) {
-		any_alt[r] = mb_any_alt(n_hit[r], hit[r]);
+	for (r = 0; r < 2; ++r)
 		max_g[r] = any_alt[r] && paux0->n_pp > 0? mb_hit_grp(&hit[r][paux0->i[r]], 1) : -1;
-	}
 	memset(&ez, 0, sizeof(ez));
 	ez.m_cigar = 16;
 	ez.cigar = Kmalloc(km, uint32_t, ez.m_cigar);

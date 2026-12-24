@@ -56,6 +56,11 @@
 #      becomes a hit.  An exact ALT copy adds no competitor, so the pair must be
 #      reported exactly as on the same reference without the ALT contig: same
 #      MAPQ for both mates, and the rescued mate keeps its second peak (md tag).
+#  (RESCUE-CROWD) the anchor read has a locus with more ALT twins than
+#      --rescue allows attempts, and a paralog that fits it slightly worse; the
+#      rescue-only mate fits only beside the paralog.  Each liftover group gets
+#      an attempt before any twin gets a second one, so the mate is rescued
+#      there; spending the attempts in score order leaves it unmapped.
 #  (BASELINE) chrM PE with NO .alt: every hook is gated (mb_any_alt false / no ALT
 #      hits), so output is byte-identical across runs.
 #
@@ -73,6 +78,7 @@ MK_PARA="$MDIR/test/altlg/mkfixture-pe-paralog.sh"
 MK_RESC="$MDIR/test/altlg/mkfixture-pe-rescue.sh"
 MK_APAIR="$MDIR/test/altlg/mkfixture-pe-altpair.sh"
 MK_RTIE="$MDIR/test/altlg/mkfixture-pe-rescuetie.sh"
+MK_RCROWD="$MDIR/test/altlg/mkfixture-pe-rescuecrowd.sh"
 MK_ADEEP="$MDIR/test/altlg/mkfixture-pe-altdeep.sh"
 MK_ABETTER="$MDIR/test/altlg/mkfixture-pe-altbetter.sh"
 MK_ATIE="$MDIR/test/altlg/mkfixture-pe-alttie.sh"
@@ -329,6 +335,19 @@ done
 [ "$(prim_summary "$TMPD/rpeak.sam")" = "$(prim_summary "$TMPD/rpeak-ctl.sam")" ] \
     || fail "(RESCUE-PEAK) primaries differ from the reference without the ALT twin (a lost rescue second peak shows in md; a twin counted as a second hit shows in MAPQ)"
 ok "(RESCUE-PEAK) primaries match the reference without the ALT twin, second peak included"
+
+# =========================================================================
+echo "[test-pe] (RESCUE-CROWD) building fixture ..."
+TD="$TMPD/rcrowd"; /bin/sh "$MK_RCROWD" "$TD" 2>/dev/null
+run_pe "$TD" "$TMPD/rcrowd.sam"
+n_twin=$(awk '$1=="r-crowd" && $3 ~ /^chrP_alt/' "$TMPD/rcrowd.sam" | wc -l)
+[ "$n_twin" -gt 10 ] || fail "(RESCUE-CROWD) only $n_twin ALT twin hits, expected more than the 10 rescue attempts"
+for want in 64:5081 128:5441; do
+    mb=${want%:*}
+    at=$(awk -v mb="$mb" '$1=="r-crowd"{f=int($2); if(int(f/256)%2==0 && int(f/2048)%2==0 && int(f/mb)%2==1){print int(f/2)%2, $3":"$4; exit}}' "$TMPD/rcrowd.sam")
+    [ "$at" = "1 chrP:${want#*:}" ] || fail "(RESCUE-CROWD) mate $mb primary is '${at:-none}' (proper-pair bit, place), expected '1 chrP:${want#*:}' -- ALT twins used up the rescue attempts"
+done
+ok "(RESCUE-CROWD) the mate is rescued beside the paralog despite $n_twin ALT twin hits"
 
 echo "[test-pe] (BASELINE) chrM PE, no .alt: byte-identical to stock ..."
 chrm_baseline "(BASELINE) chrM PE" pe --outn=5

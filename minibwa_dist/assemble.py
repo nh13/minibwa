@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,12 +64,24 @@ class DroppedFeature:
 
 @dataclass(frozen=True)
 class AssemblyResult:
-    """Outcome of one assembly run."""
+    """Outcome of one assembly run.
+
+    `heads` maps every feature the run attempted -- merged and dropped alike --
+    to the full sha of the branch commit it merged, or tried to merge. Each merge
+    reads that sha through a pinned ref, so the record is the build's input. A ship
+    check compares these against the previous build's to see which features
+    changed, and against the branches' current tips to see whether one moved
+    after the sync ran. A dropped feature's sha is kept for the same reason: it
+    names the commit that would not merge, so a push that fixes the drop is
+    visible as a moved head rather than inferred from the drop disappearing.
+    Ordered by the manifest.
+    """
 
     base: str
     head: str
     merged: tuple[str, ...]
     dropped: tuple[DroppedFeature, ...]
+    heads: dict[str, str]
 
 
 def _conflicting_files(repo: Path) -> tuple[str, ...]:
@@ -86,6 +99,13 @@ def _current_ref(repo: Path) -> str:
     """
     branch = git(repo, "symbolic-ref", "-q", "--short", "HEAD", check=False).stdout.strip()
     return branch or stdout(repo, "rev-parse", "HEAD")
+
+
+# Private refs the assembly merges from, one per feature, deleted when it ends.
+# Each run adds its own random component: refs are shared by every worktree of a
+# repository, so a fixed name could be moved or deleted by a concurrent run, and
+# a pin a killed run left behind could clash with a renamed branch.
+_PIN_NAMESPACE = "refs/minibwa-dist/"
 
 
 def _try_merge(repo: Path, feature: Feature, ref: str) -> tuple[bool, tuple[str, ...]]:
@@ -190,14 +210,20 @@ def assemble(
             f"valid names: {', '.join(names) or '(none)'}"
         )
 
-    # Report every missing branch at once. Custody is a property of the whole
-    # manifest, and fixing them one failed run at a time is a slow way to learn
-    # that a prune took three branches, not one.
-    missing = [
-        f"{remote}/{f.branch} (feature '{f.name}')"
-        for f in manifest.features
-        if not git_ok(repo, "rev-parse", "--verify", f"{remote}/{f.branch}^{{commit}}")
-    ]
+    # Resolve every branch to a commit up front, and report every missing one
+    # at once. Custody is a property of the whole manifest, and fixing them one
+    # failed run at a time is a slow way to learn that a prune took three
+    # branches, not one. The resolved shas are what `heads` records.
+    heads: dict[str, str] = {}
+    missing: list[str] = []
+    for f in manifest.features:
+        resolved = git(
+            repo, "rev-parse", "--verify", "-q", f"{remote}/{f.branch}^{{commit}}", check=False
+        )
+        if resolved.returncode == 0:
+            heads[f.name] = resolved.stdout.strip()
+        else:
+            missing.append(f"{remote}/{f.branch} (feature '{f.name}')")
     if missing:
         raise MissingBranch(
             f"missing from the fork: {', '.join(missing)} — "
@@ -214,10 +240,23 @@ def assemble(
 
     merged: list[str] = []
     dropped: list[DroppedFeature] = []
+    pins: list[str] = []
+    run_pins = f"{_PIN_NAMESPACE}{uuid.uuid4().hex}/"
     restore_start_ref = True
     try:
         for feature in manifest.features:
-            ok, conflicts = _try_merge(repo, feature, f"{remote}/{feature.branch}")
+            # Merge the commit `heads` records, through a ref only this run
+            # writes: a fetch or prune that moves or deletes
+            # `{remote}/{branch}` mid-run then cannot change what is built, so
+            # the record names the input by construction. A ref rather than the
+            # bare sha, because the argument is what labels the conflict
+            # markers a human reads during `--stop-at` training; this one still
+            # carries the branch name. A commit HEAD already contains merges as
+            # "Already up to date", which needs nothing special here.
+            pin = f"{run_pins}{remote}/{feature.branch}"
+            git(repo, "update-ref", pin, heads[feature.name])
+            pins.append(pin)
+            ok, conflicts = _try_merge(repo, feature, pin)
             if ok:
                 merged.append(feature.name)
                 continue
@@ -244,10 +283,16 @@ def assemble(
         # fails for any other reason strands the worktree on `out_branch`, where
         # `minibwa_dist/` does not exist, and the caller is left holding a repo it
         # never asked to be moved.
+        # Delete the pins first, so a failed checkout cannot leak them. Training
+        # mode needs none of them: MERGE_HEAD holds the sha, not the pin.
+        for pin in pins:
+            git(repo, "update-ref", "-d", pin, check=False)
         if restore_start_ref:
             git(repo, "checkout", "-q", start_ref)
 
-    return AssemblyResult(base=base, head=head, merged=tuple(merged), dropped=tuple(dropped))
+    return AssemblyResult(
+        base=base, head=head, merged=tuple(merged), dropped=tuple(dropped), heads=heads
+    )
 
 
 def previously_merged(repo: Path, ref: str) -> frozenset[str] | None:

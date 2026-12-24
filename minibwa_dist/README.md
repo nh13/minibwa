@@ -179,6 +179,33 @@ git push --force-with-lease nh13 rerere-cache
 
 Find the offending directory by resolving the conflict correctly by hand and comparing.
 
+## What a build records: `dist-manifest.json`
+
+Every sync commits the assembly's JSON as `dist-manifest.json` on `dist-next`, so every `dist`
+commit carries a record of what it was built from:
+
+| field | holds | consumers (of this file or the run's assembly JSON) |
+|---|---|---|
+| `base` | full sha of the upstream commit the features were merged onto | release lineage guard, arm64 gate |
+| `head` | the tip after the last feature merge, before stamping and re-parenting (not a commit on `dist`) | — |
+| `version` | the dev `MB_VERSION` stamp, e.g. `0.7-r427-nh13.dev+2d3e83b` | sync PR body |
+| `merged` | names of the features that merged, in manifest order | gates (coverage), next sync's regression check |
+| `heads` | `{name: full sha}` of the branch commit each feature was built from, merged **and** dropped | sync PR body, ship checks |
+| `dropped` | `[{name, files}]`, features that would not merge and the files they conflicted in | release notes, drop issue |
+| `regressed` | features that merged in the previous `dist-next` and no longer do | — |
+
+`heads` is what tells a ship check which features changed: diff it between `dist` and the sync PR's
+head, and compare it with each branch's live tip to catch a push made after the sync ran. A dropped
+feature keeps its sha so a push that fixes the drop shows up as a moved head. Builds from before
+`heads` existed lack the field; treat it as unknown rather than empty. The sync's "nothing to ship"
+check ignores `dist-manifest.json`, so a branch push that changes no file content publishes no new
+`dist-next`, and the recorded sha stays behind the live tip until a later sync changes something.
+
+```sh
+diff <(git show nh13/dist:dist-manifest.json | jq -S .heads) \
+     <(git show nh13/dist-next:dist-manifest.json | jq -S .heads)
+```
+
 ## Releases
 
 Upstream publishes `v0.6`; we publish `v0.6-nh13.1`. Re-cutting against the same upstream version
@@ -219,7 +246,7 @@ re-stamps the final version.
 | file | trigger | does |
 |---|---|---|
 | `distro-sync.yml` | daily 06:17 UTC + dispatch | mirror master, assemble `dist-next`, build, gate, open/update the sync PR |
-| `distro-ship.yml` | `ship` label on the sync PR | force-update `dist` to the **reviewed** head sha |
+| `distro-ship.yml` | `ship` label on the sync PR | force-update `dist` to the **reviewed** head sha, if the PR body names it |
 | `distro-release.yml` | dispatch | build, gate, verify, then tag and publish |
 | `distro-reconcile.yml` | weekly Mon 07:31 UTC | correct stale statuses, PR the manifest, nominate unsubmitted work |
 | `distro-test.yml` | push/PR | ruff + the test suite |
@@ -259,6 +286,37 @@ on public repositories (enforced 2026-12-02), which left every ship run in `star
 
 `dist` is advanced in exactly one place — `distro-ship`, on a labelled PR, after the gates passed.
 Nothing else writes it.
+
+### Ship only the candidate the PR body describes
+
+The sync PR body is the review evidence: version, upstream sha, and each feature's short sha. The
+sync pushes `dist-next` *before* it rewrites the body, so between the two (or for good, if the
+edit fails) the PR head is a new candidate under the previous candidate's description. To bind
+the two, the sync ends the body with the candidate it describes, visibly as a short sha and
+machine-readably as
+
+```html
+<!-- candidate: <full dist-next sha> -->
+```
+
+`distro-ship` reads the body and head as they were when the label was added, and refuses to touch
+`dist` unless the body holds exactly one marker equal to the head sha. A refusal names both shas.
+Remove the `ship` label, wait for the next sync to rewrite the body (or dispatch `distro-sync`
+again), check the new body, and label again.
+
+The marker proves that the body describes the head, not that it is the candidate you reviewed: a
+sync that finishes between your review and the label replaces both, consistently, and the ship
+goes through. So reload the PR right before labelling and check that the candidate sha in the body
+is the one you reviewed; if it moved, review again. Do not label while a `distro-sync` run is in
+progress (`gh run list --repo nh13/minibwa --workflow distro-sync.yml -L 1`). A sync landing in the
+seconds between that check and the label remains possible, so compare the sha in the comment that
+`distro-ship` leaves on the PR with the one you reviewed.
+
+Bootstrap: `distro-ship` runs from the PR's merge ref, so the guard is live on the first sync PR
+that carries it, but that PR's body was written by the old `distro-sync` on `dist`, which writes
+no marker, and the ship refuses. Once only, after checking that the body describes the PR head,
+add `<!-- candidate: <full head sha> -->` to the body by hand, then label. From the next sync on,
+the bot writes the marker.
 
 ## CodeRabbit
 

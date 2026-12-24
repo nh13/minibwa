@@ -417,8 +417,10 @@ typedef struct {
 	mb_hit_t *a;
 } mb_hit_v;
 
+/* *rescored is set if a rescue raised the competitor scores of a hit already in
+ * h1, which can happen without a hit being added. */
 static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t *l2b, const mb_pestat_t pes[4], const mb_hit_t *h0, int32_t r0,
-	int32_t len, uint8_t *seq[2], l2b_meth_t mt0, mb_hit_v *h1, int32_t min_sc, ksw_extz_t *ez)
+	int32_t len, uint8_t *seq[2], l2b_meth_t mt0, mb_hit_v *h1, int32_t min_sc, ksw_extz_t *ez, int32_t *rescored)
 {
 	int32_t dir, skip[4];
 	int64_t pos5;
@@ -496,8 +498,8 @@ static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t
 						    he->qs == ht.qs && he->qe == ht.qe) { dup = he; break; }
 					}
 					if (dup) {
-						if (ht.xsub_sc > dup->xsub_sc) dup->xsub_sc = ht.xsub_sc;
-						if (ht.xsub_dp > dup->xsub_dp) dup->xsub_dp = ht.xsub_dp;
+						if (ht.xsub_sc > dup->xsub_sc) dup->xsub_sc = ht.xsub_sc, *rescored = 1;
+						if (ht.xsub_dp > dup->xsub_dp) dup->xsub_dp = ht.xsub_dp, *rescored = 1;
 						free(ht.p); kfree(km, ref);
 						continue;
 					}
@@ -536,8 +538,10 @@ static void mb_rescue_pick_alt(const mb_opt_t *opt, int32_t n, const mb_hit_t *h
 	}
 }
 
+/* Returns the number of hits added.  rescored[r] is set if a hit already in read
+ * r's list had its competitor scores raised (only with an ALT hit). */
 static int32_t mb_matesw(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], mb_hit_t *hit[2], const mb_pestat_t pes[4], const mb_pairaux_t *paux0,
-	int32_t qlen[2], char *const qseq[2], int32_t is_meth, int32_t rescue_tie[2])
+	int32_t qlen[2], char *const qseq[2], int32_t is_meth, int32_t rescue_tie[2], int32_t rescored[2])
 {
 	int32_t i, r, n_add, n_res, max[2], max2[2], skip[2], min_sc[2], any_alt[2], max_g[2];
 	mb_hit_v ha[2];
@@ -616,7 +620,7 @@ static int32_t mb_matesw(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 		const mb_hit_t *h0 = &ha[r].a[j], *h1;
 		l2b_meth_t mt = !is_meth? L2B_METH_NONE : r == 0? L2B_METH_G2A : L2B_METH_C2T; // rescuing mate: r=0 rescues R2(G2A), r=1 rescues R1(C2T)
 		if (skip[r]) continue;
-		h1 = mb_matesw_core(km, opt, l2b, pes, h0, r, qlen[!r], qs[!r], mt, &ha[!r], min_sc[!r], &ez);
+		h1 = mb_matesw_core(km, opt, l2b, pes, h0, r, qlen[!r], qs[!r], mt, &ha[!r], min_sc[!r], &ez, &rescored[!r]);
 		if (h1) { // rescue successful
 			int32_t g = any_alt[r]? mb_hit_grp(h0, 1) : -1;
 			sc = mb_pair_score(h0, h1, pes, opt->a);
@@ -647,6 +651,7 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 	int32_t r, i, dp_max_se[2], score_se, dp_max_se2[2], score_se2, do_matesw, is_meth = !!(opt->flag & MB_F_METH), reset_sam_pri = 1;
 	mb_pairaux_t paux;
 	int32_t seed_ratio[2], min_seed_ratio;
+	int32_t rescored[2] = {0, 0}; /* per-read: mate rescue raised the competitor scores of an existing hit, whether or not it added one */
 	int32_t rescue_tie[2] = {0, 0}; /* per-read: set when mate rescue found >=2 equal pairs from this read's anchors */
 
 	if (n_hit[0] == 0 && n_hit[1] == 0) return;
@@ -657,8 +662,10 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 	do_matesw = paux.n_pp > 0 && paux.score == paux.sub_sc? 0 : 1; // skip mate rescue if we see two equally best pairs
 	if (do_matesw && opt->max_rescue > 0) {
 		int32_t sub_diff = opt->a + opt->b > opt->q + opt->e? opt->a + opt->b : opt->q + opt->e;
-		if (mb_matesw(km, opt, l2b, n_hit, hit, pes, &paux, qlen, qseq, is_meth, rescue_tie) > 0) {
+		int32_t n_add = mb_matesw(km, opt, l2b, n_hit, hit, pes, &paux, qlen, qseq, is_meth, rescue_tie, rescored);
+		if (n_add > 0 || rescored[0] || rescored[1]) {
 			for (r = 0; r < 2; ++r) {
+				if (n_add == 0 && !rescored[r]) continue; /* nothing changed for this read */
 				for (i = 0; i < n_hit[r]; ++i) {
 					mb_hit_t *h = &hit[r][i];
 					if (!h->rescued)

@@ -65,6 +65,9 @@
 #      second rescue window holds a weaker copy of the mate's locus.  The second
 #      rescue is dropped as a duplicate, but its second peak must be kept on the
 #      first: losing it reports the mate as more certain than it is (md tag).
+#  (RESCUE-DUPSEED) rescue finds only a placement that is already in the hit
+#      list, so it adds no hit, but its window holds a second peak: the margin
+#      (md tag) must still be recomputed with it.
 #  (BASELINE) chrM PE with NO .alt: every hook is gated (mb_any_alt false / no ALT
 #      hits), so output is byte-identical across runs.
 #
@@ -84,6 +87,7 @@ MK_APAIR="$MDIR/test/altlg/mkfixture-pe-altpair.sh"
 MK_RTIE="$MDIR/test/altlg/mkfixture-pe-rescuetie.sh"
 MK_RCROWD="$MDIR/test/altlg/mkfixture-pe-rescuecrowd.sh"
 MK_RDUP="$MDIR/test/altlg/mkfixture-pe-rescuedup.sh"
+MK_RDSEED="$MDIR/test/altlg/mkfixture-pe-rescuedupseed.sh"
 MK_ADEEP="$MDIR/test/altlg/mkfixture-pe-altdeep.sh"
 MK_ABETTER="$MDIR/test/altlg/mkfixture-pe-altbetter.sh"
 MK_ATIE="$MDIR/test/altlg/mkfixture-pe-alttie.sh"
@@ -367,6 +371,23 @@ set -- $got
 # match, 8 for the mismatch), so the margin to it is under 60.
 [ "${3:-999}" -lt 60 ] || fail "(RESCUE-DUP) margin to the second-best placement (md) is ${3:-missing} with AS ${2:-missing}, expected under 60 -- the dropped duplicate's second peak was lost"
 ok "(RESCUE-DUP) the duplicate rescue's second peak is kept (AS $2, md $3)"
+
+# =========================================================================
+echo "[test-pe] (RESCUE-DUPSEED) building fixture ..."
+TS="$TMPD/rdupseed"; /bin/sh "$MK_RDSEED" "$TS" 2>/dev/null
+run_pe "$TS" "$TMPD/rdupseed.sam"
+got=$(awk '$1=="r-dupseed"{f=int($2); if(int(f/128)%2==1 && int(f/256)%2==0 && int(f/2048)%2==0){
+    for(i=12;i<=NF;i++){ if(substr($i,1,5)=="AS:i:") as=substr($i,6); if(substr($i,1,5)=="md:i:") md=substr($i,6) }
+    print $3":"$4, int(f/2)%2, as, md, $5; exit}}' "$TMPD/rdupseed.sam")
+set -- $got
+[ "${1:-}" = "chrP:3219" ] || fail "(RESCUE-DUPSEED) the mate is at '${1:-none}', expected chrP:3219"
+[ "${2:-}" = 0 ] || fail "(RESCUE-DUPSEED) the pair is flagged proper, so the mate was not a rescue candidate"
+# The weaker copy has 4 mismatches, 10 points each at most.
+[ "${4:-999}" -le 40 ] || fail "(RESCUE-DUPSEED) margin to the second-best placement (md) is ${4:-missing} with AS ${3:-missing}, expected at most 40 -- the second peak was recorded but not used"
+# Without a second peak the mate would have MAPQ 60. With md 38 over 90 aligned
+# bases the short-read formula gives 6.02 * (3/ln 90)^2 * 38/2 = 51.
+[ "${5:-}" = 51 ] || fail "(RESCUE-DUPSEED) the mate has MAPQ ${5:-missing}, expected 51 -- the second peak did not reach MAPQ"
+ok "(RESCUE-DUPSEED) a rescue that adds no hit still updates the margin and MAPQ (AS $3, md $4, MAPQ $5)"
 
 echo "[test-pe] (BASELINE) chrM PE, no .alt: byte-identical to stock ..."
 chrm_baseline "(BASELINE) chrM PE" pe --outn=5

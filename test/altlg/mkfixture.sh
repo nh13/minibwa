@@ -10,7 +10,7 @@ S=$(printf '%s' 'GATCCTAGCATGCTAGGCTAACGTTAGCCGATCGTAGCTAGGCATCGATCGTAGCTAGCTAGG
 'AGCTAGCATCGGCTAGCATCGATTACGATCGGCTAATCGATCGTAGCTGATCGAGATCCTAGCATGCTAGGCTAACGTTAGCCGATCGTAGCTAGGCATCG'\
 'ATCGTAGCTAGCTAGGCATCGATTACGATCGGCTAATCGATCGTAGCTGATCGATCGTAGCTAGCATCGATCGTAGCATCGGCTAGCATCGATCGATTACG')
 printf '>chrP\n%s\n' "$S" > "$d/ref.fa"
-ALT=$(printf '%s' "$S" | mawk '{print substr($0,1,300) "GGGGG" substr($0,301)}')   # 5bp insertion at 300
+ALT=$(printf '%s' "$S" | awk '{print substr($0,1,300) "GGGGG" substr($0,301)}')   # 5bp insertion at 300
 printf '>chrP_alt\n%s\n' "$ALT" >> "$d/ref.fa"
 # .alt: chrP_alt (query) aligned to chrP (ref): 300M5I<rest>M ; POS=1, MAPQ 60
 rest=$(( ${#S} - 300 ))

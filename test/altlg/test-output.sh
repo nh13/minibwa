@@ -6,6 +6,7 @@
 #      (default out_n=0 drops secondaries/supplements on ALT contigs).
 #   2. WITH --alt-records, the ALT-contig record IS emitted with FULL-LENGTH SEQ
 #      (length == read length, not '*').
+#      A clipped ALT record soft-clips, so its CIGAR covers that full SEQ.
 #   3. --alt FILE loads a .alt from a non-adjacent path and enables ALT mapping.
 #   4. chrM baseline (no .alt): output is byte-identical with/without --alt-records.
 #
@@ -73,8 +74,8 @@ echo "[test-output] read length = $READ_LEN; ALT contig = chrP_altA; lifted to c
 # 1. WITHOUT --alt-records: no chrP_altA record in SAM
 # ============================================================
 echo "== WITHOUT --alt-records =="
-"$MINIBWA" map "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/no-flag.sam"
-alt_lines=$(mawk '$1!~/^@/ && $3=="chrP_altA"' "$TMPD/no-flag.sam" | wc -l | tr -d ' ')
+"$MINIBWA" map --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/no-flag.sam"
+alt_lines=$(awk '$1!~/^@/ && $3=="chrP_altA"' "$TMPD/no-flag.sam" | wc -l | tr -d ' ')
 [ "$alt_lines" -eq 0 ] \
     || fail "without --alt-records: $alt_lines chrP_altA record(s) emitted (expected 0)"
 ok "without --alt-records: no chrP_altA record (ALT hits suppressed by default)"
@@ -83,16 +84,16 @@ ok "without --alt-records: no chrP_altA record (ALT hits suppressed by default)"
 # 2. WITH --alt-records: chrP_altA IS emitted with full-length SEQ
 # ============================================================
 echo "== WITH --alt-records =="
-"$MINIBWA" map --alt-records "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/with-flag.sam"
+"$MINIBWA" map --alt-records --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/with-flag.sam"
 
 # Check the ALT record exists
-alt_lines=$(mawk '$1!~/^@/ && $3=="chrP_altA"' "$TMPD/with-flag.sam" | wc -l | tr -d ' ')
+alt_lines=$(awk '$1!~/^@/ && $3=="chrP_altA"' "$TMPD/with-flag.sam" | wc -l | tr -d ' ')
 [ "$alt_lines" -gt 0 ] \
     || fail "with --alt-records: no chrP_altA record emitted"
 ok "with --alt-records: chrP_altA record is present ($alt_lines line(s))"
 
 # Check the SEQ field is full-length (not '*')
-alt_seq=$(mawk '$1!~/^@/ && $3=="chrP_altA"{print $10; exit}' "$TMPD/with-flag.sam")
+alt_seq=$(awk '$1!~/^@/ && $3=="chrP_altA"{print $10; exit}' "$TMPD/with-flag.sam")
 [ "$alt_seq" != "*" ] \
     || fail "with --alt-records: SEQ field for chrP_altA is '*' (expected full SEQ)"
 alt_seq_len=${#alt_seq}
@@ -101,8 +102,34 @@ alt_seq_len=${#alt_seq}
 ok "with --alt-records: SEQ is full-length ($alt_seq_len == $READ_LEN)"
 
 # Report the FLAG bit for Task 6 reference
-alt_flag=$(mawk '$1!~/^@/ && $3=="chrP_altA"{print $2; exit}' "$TMPD/with-flag.sam")
+alt_flag=$(awk '$1!~/^@/ && $3=="chrP_altA"{print $2; exit}' "$TMPD/with-flag.sam")
 echo "  (info) ALT record FLAG = $alt_flag (0x$(printf '%x' $alt_flag)) -- noted for Task 6"
+
+# A clipped ALT record must soft-clip under --alt-records: its SEQ is the whole
+# read, so a hard clip would leave CIGAR and SEQ lengths unequal (invalid SAM).
+# Chimeric read: 120bp unique to chrS, then 80bp unique to chrS_alt, so the ALT
+# part is the shorter, supplementary hit (hard-clipped 120H80M before the fix).
+echo "== WITH --alt-records: clipped ALT supplementary =="
+. "$(dirname "$0")/fixlib.sh"
+CL="$TMPD/clip"; mkdir -p "$CL"
+CL_A=$(gen 51 120); CL_B=$(gen 52 80)
+printf '>chrS\n%s%s%s\n>chrS_alt\n%s%s%s\n' "$(gen 53 300)" "$CL_A" "$(gen 54 3000)" \
+    "$(gen 55 50)" "$CL_B" "$(gen 56 50)" > "$CL/ref.fa"
+printf 'chrS_alt\t0\tchrS\t1001\t60\t180M\t*\t0\t0\t*\t*\n' > "$CL/ref.fa.alt"
+printf '@r-clip\n%s%s\n+\n%s\n' "$CL_A" "$CL_B" "$(printf '%200s' '' | tr ' ' 'I')" > "$CL/reads.fq"
+"$MINIBWA" index "$CL/ref.fa" 2>/dev/null
+"$MINIBWA" map --alt-records --alt "$CL/ref.fa.alt" "$CL/ref.fa" "$CL/reads.fq" 2>/dev/null > "$CL/out.sam"
+sam_body "$CL/out.sam" | cut -f1-6
+# CIGAR query length (M/I/S/=/X) of every chrS_alt record must equal its SEQ
+# length, and SEQ must be the whole 200bp read: a hard-clipped 120H80M with an
+# 80bp SEQ is self-consistent but breaks the --alt-records full-SEQ contract.
+cl_bad=$(awk '$1!~/^@/ && $3=="chrS_alt" { n++; c=$6; q=0
+    while (match(c, /^[0-9]+[MIDNSHP=X]/)) { l=substr(c,1,RLENGTH-1)+0; o=substr(c,RLENGTH,1); c=substr(c,RLENGTH+1)
+        if (o ~ /[MIS=X]/) q += l }
+    if (q != length($10) || length($10) != 200) print $2, $6, length($10) }
+    END { if (!n) print "no chrS_alt record" }' "$CL/out.sam")
+[ -z "$cl_bad" ] || fail "with --alt-records: chrS_alt CIGAR/SEQ length mismatch or SEQ not the full 200bp read: $cl_bad"
+ok "with --alt-records: clipped ALT record soft-clips, CIGAR matches the full 200bp SEQ"
 
 # ============================================================
 # 3. --alt FILE: load .alt from a non-adjacent path
@@ -135,7 +162,7 @@ print('@r-alt2'); print(core); print('+'); print(qual)
 # With --alt pointing to the non-adjacent file, ALT record should appear
 "$MINIBWA" map --alt-records --alt "$TMPD/altdir/ref2.alt" \
     "$TMPD/ref2.fa" "$TMPD/reads2.fq" 2>/dev/null > "$TMPD/alt-file.sam"
-alt2_lines=$(mawk '$1!~/^@/ && $3=="chrQ_altX"' "$TMPD/alt-file.sam" | wc -l | tr -d ' ')
+alt2_lines=$(awk '$1!~/^@/ && $3=="chrQ_altX"' "$TMPD/alt-file.sam" | wc -l | tr -d ' ')
 [ "$alt2_lines" -gt 0 ] \
     || fail "--alt FILE: no chrQ_altX record (--alt did not load the non-adjacent .alt)"
 ok "--alt FILE: chrQ_altX ALT record present ($alt2_lines line(s)) from non-adjacent .alt"
@@ -144,11 +171,11 @@ ok "--alt FILE: chrQ_altX ALT record present ($alt2_lines line(s)) from non-adja
 # appears as a plain primary (FLAG has no 0x100/0x800 bits set), not an ALT hit.
 # With --alt FILE: chrQ_altX IS is_alt -> FLAG has 0x100 or 0x800.
 "$MINIBWA" map --alt-records "$TMPD/ref2.fa" "$TMPD/reads2.fq" 2>/dev/null > "$TMPD/no-alt-file.sam"
-alt2_lines_without=$(mawk '$1!~/^@/ && $3=="chrQ_altX"' "$TMPD/no-alt-file.sam" | wc -l | tr -d ' ')
+alt2_lines_without=$(awk '$1!~/^@/ && $3=="chrQ_altX"' "$TMPD/no-alt-file.sam" | wc -l | tr -d ' ')
 [ "$alt2_lines_without" -gt 0 ] \
     || fail "--alt FILE sanity: without --alt, chrQ_altX record missing; cannot compare FLAG classification"
-flag_without=$(mawk '$1!~/^@/ && $3=="chrQ_altX"{print $2; exit}' "$TMPD/no-alt-file.sam")
-flag_with=$(mawk '$1!~/^@/ && $3=="chrQ_altX"{print $2; exit}' "$TMPD/alt-file.sam")
+flag_without=$(awk '$1!~/^@/ && $3=="chrQ_altX"{print $2; exit}' "$TMPD/no-alt-file.sam")
+flag_with=$(awk '$1!~/^@/ && $3=="chrQ_altX"{print $2; exit}' "$TMPD/alt-file.sam")
 # Without --alt: chrQ_altX is primary (not secondary/supplementary)
 [ $(( ${flag_without:-0} & 0x900 )) -eq 0 ] \
     || fail "--alt FILE sanity: without --alt, chrQ_altX FLAG=$flag_without has 0x100/0x800 set (unexpected)"

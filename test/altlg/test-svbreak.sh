@@ -34,6 +34,7 @@ MINIBWA="$MDIR/minibwa"
 # Shared no-.alt baseline check (see lib-baseline.sh).
 . "$(dirname "$0")/lib-baseline.sh"
 MK_SV="$MDIR/test/altlg/mkfixture-svbreak.sh"
+EX_PLACE="$MDIR/api-test/ex-place-check"
 
 TMPD=$(mktemp -d /tmp/altlg-svbreak.XXXXXX)
 trap 'rm -rf "$TMPD"' EXIT
@@ -42,8 +43,21 @@ trap 'rm -rf "$TMPD"' EXIT
 # primary_flag/_mapq <sam> <qname> -> the SAM-primary record (no 0x100, no 0x800)
 # secondary present on a given contig (0x100 set)?  prints the FLAG of the first.
 alt_secondary_flag() {
-    mawk -v q="$2" -v c="$3" '$1==q && $3==c { f=int($2);
+    awk -v q="$2" -v c="$3" '$1==q && $3==c { f=int($2);
         if (int(f/256)%2==1) { print $2; exit } }' "$1"
+}
+
+# has_subpl <place-file> <ctg> <pri>:<st>:<rev> -> exit 0 iff the first hit on
+# <ctg> lists that sub-placement (order-independent).  The MAPQ checks alone say
+# only that the twins grouped somehow; this asserts the multi-interval placement
+# itself.
+has_subpl() {
+    awk -v c="$2" -v want="$3" '$2==c {
+        for (i = 1; i <= NF; i++) if (index($i, "subpl=") == 1) {
+            n = split(substr($i, 7), s, ","); for (k = 1; k <= n; k++) if (s[k] == want) found = 1
+        }
+        exit
+    } END { exit found ? 0 : 1 }' "$1"
 }
 
 # =========================================================================
@@ -53,17 +67,17 @@ echo "[test-svbreak] building svbreak fixture ..."
 # ---------------- forward variant ----------------
 echo "== case (fwd): breakpoint-spanning ALT groups with forward primary twin =="
 "$MINIBWA" index "$TMPD/ref.fa" 2>/dev/null
-"$MINIBWA" map --outn=50 "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/fwd.full.sam"
-mawk '$1 !~ /^@/' "$TMPD/fwd.full.sam" > "$TMPD/fwd.sam"
+"$MINIBWA" map --outn=50 --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/fwd.full.sam"
+awk '$1 !~ /^@/' "$TMPD/fwd.full.sam" > "$TMPD/fwd.sam"
 [ -s "$TMPD/fwd.sam" ] || fail "(fwd) no alignments emitted"
 echo "----- fwd SAM -----"
-mawk '{printf "%s flag=%d %s pos=%s mapq=%s cig=%s\n",$1,$2,$3,$4,$5,$6}' "$TMPD/fwd.sam"
+awk '{printf "%s flag=%d %s pos=%s mapq=%s cig=%s\n",$1,$2,$3,$4,$5,$6}' "$TMPD/fwd.sam"
 echo "-------------------"
 fwd_flag=$(primary_flag "$TMPD/fwd.sam" r-sv-fwd)
 fwd_mapq=$(primary_mapq "$TMPD/fwd.sam" r-sv-fwd)
 [ -n "$fwd_mapq" ] || fail "(fwd) no SAM-primary record for r-sv-fwd"
 # The SAM-primary must be the primary-contig twin (chrP), forward strand.
-fwd_rname=$(mawk -v q=r-sv-fwd '$1==q { f=int($2);
+fwd_rname=$(awk -v q=r-sv-fwd '$1==q { f=int($2);
     if (int(f/256)%2==0 && int(f/2048)%2==0) { print $3; exit } }' "$TMPD/fwd.sam")
 [ "$fwd_rname" = "chrP" ] || fail "(fwd) SAM-primary on $fwd_rname, expected chrP twin"
 ok "(fwd) SAM-primary is chrP twin (flag=$fwd_flag)"
@@ -72,25 +86,31 @@ ok "(fwd) chrP twin MAPQ=$fwd_mapq > 0 (grouped with breakpoint-spanning ALT)"
 fwd_alt=$(alt_secondary_flag "$TMPD/fwd.sam" r-sv-fwd chrP_altV)
 [ -n "$fwd_alt" ] || fail "(fwd) chrP_altV not present as secondary; expected grouped/demoted"
 ok "(fwd) chrP_altV ALT twin demoted to secondary (flag=$fwd_alt)"
+"$EX_PLACE" "$TMPD/ref.fa" "$TMPD/reads.fq" all 2>/dev/null > "$TMPD/fwd.place"
+for sp in chrP:200:0 chrP:2275:0; do
+    has_subpl "$TMPD/fwd.place" chrP_altV "$sp" \
+        || fail "(fwd) chrP_altV placement lacks sub-placement $sp: $(cat "$TMPD/fwd.place")"
+done
+ok "(fwd) chrP_altV placement has one sub-placement on each side of the breakpoint (chrP:200, chrP:2275, +)"
 
 # ---------------- reverse variant ----------------
 echo "== case (rev): breakpoint-spanning ALT groups with reverse primary twin =="
 "$MINIBWA" index "$TMPD/rev/ref.fa" 2>/dev/null
-"$MINIBWA" map --outn=50 "$TMPD/rev/ref.fa" "$TMPD/rev/reads.fq" 2>/dev/null > "$TMPD/rev.full.sam"
-mawk '$1 !~ /^@/' "$TMPD/rev.full.sam" > "$TMPD/rev.sam"
+"$MINIBWA" map --outn=50 --alt "$TMPD/rev/ref.fa.alt" "$TMPD/rev/ref.fa" "$TMPD/rev/reads.fq" 2>/dev/null > "$TMPD/rev.full.sam"
+awk '$1 !~ /^@/' "$TMPD/rev.full.sam" > "$TMPD/rev.sam"
 [ -s "$TMPD/rev.sam" ] || fail "(rev) no alignments emitted"
 echo "----- rev SAM -----"
-mawk '{printf "%s flag=%d %s pos=%s mapq=%s cig=%s\n",$1,$2,$3,$4,$5,$6}' "$TMPD/rev.sam"
+awk '{printf "%s flag=%d %s pos=%s mapq=%s cig=%s\n",$1,$2,$3,$4,$5,$6}' "$TMPD/rev.sam"
 echo "-------------------"
 rev_flag=$(primary_flag "$TMPD/rev.sam" r-sv-rev)
 rev_mapq=$(primary_mapq "$TMPD/rev.sam" r-sv-rev)
 [ -n "$rev_mapq" ] || fail "(rev) no SAM-primary record for r-sv-rev"
-rev_rname=$(mawk -v q=r-sv-rev '$1==q { f=int($2);
+rev_rname=$(awk -v q=r-sv-rev '$1==q { f=int($2);
     if (int(f/256)%2==0 && int(f/2048)%2==0) { print $3; exit } }' "$TMPD/rev.sam")
 [ "$rev_rname" = "chrP" ] || fail "(rev) SAM-primary on $rev_rname, expected chrP twin"
 ok "(rev) SAM-primary is chrP twin (flag=$rev_flag)"
 # confirm the twin maps on the reverse strand (0x10 set)
-rev_is_rev=$(mawk -v f="$rev_flag" 'BEGIN{ print (int(int(f)/16)%2==1)?1:0 }')
+rev_is_rev=$(awk -v f="$rev_flag" 'BEGIN{ print (int(int(f)/16)%2==1)?1:0 }')
 [ "$rev_is_rev" = "1" ] || fail "(rev) chrP twin not reverse-strand (flag=$rev_flag); fixture/lift mismatch"
 ok "(rev) chrP twin is reverse-strand (flag=$rev_flag, 0x10 set)"
 [ "$rev_mapq" -gt 0 ] || fail "(rev) chrP twin MAPQ=$rev_mapq; expected >0 (reverse breakpoint ALT must group)"
@@ -98,6 +118,12 @@ ok "(rev) chrP twin MAPQ=$rev_mapq > 0 (grouped via reverse-folded sub-interval)
 rev_alt=$(alt_secondary_flag "$TMPD/rev.sam" r-sv-rev chrP_altV)
 [ -n "$rev_alt" ] || fail "(rev) chrP_altV not present as secondary; expected grouped/demoted"
 ok "(rev) chrP_altV ALT twin demoted to secondary (flag=$rev_alt)"
+"$EX_PLACE" "$TMPD/rev/ref.fa" "$TMPD/rev/reads.fq" all 2>/dev/null > "$TMPD/rev.place"
+for sp in chrP:200:1 chrP:2275:1; do
+    has_subpl "$TMPD/rev.place" chrP_altV "$sp" \
+        || fail "(rev) chrP_altV placement lacks sub-placement $sp: $(cat "$TMPD/rev.place")"
+done
+ok "(rev) chrP_altV placement has one sub-placement on each side of the breakpoint (chrP:200, chrP:2275, -)"
 
 # =========================================================================
 # --- case (par): paralog safety — two primary loci 7kb apart + ALT ---
@@ -119,15 +145,15 @@ open(d + "/ref.fa.alt", "w").write("chrP_altA\t0\tchrP\t201\t60\t150M\t*\t0\t0\t
 open(d + "/reads.fq", "w").write("@r-par7k\n%s\n+\n%s\n" % (COPY, "I" * 150))
 PY
 "$MINIBWA" index "$PARD/ref.fa" 2>/dev/null
-"$MINIBWA" map --outn=50 "$PARD/ref.fa" "$PARD/reads.fq" 2>/dev/null > "$PARD/par.full.sam"
-mawk '$1 !~ /^@/' "$PARD/par.full.sam" > "$PARD/par.sam"
+"$MINIBWA" map --outn=50 --alt "$PARD/ref.fa.alt" "$PARD/ref.fa" "$PARD/reads.fq" 2>/dev/null > "$PARD/par.full.sam"
+awk '$1 !~ /^@/' "$PARD/par.full.sam" > "$PARD/par.sam"
 [ -s "$PARD/par.sam" ] || fail "(par) no alignments emitted"
 echo "----- par SAM -----"
-mawk '{printf "%s flag=%d %s pos=%s mapq=%s cig=%s\n",$1,$2,$3,$4,$5,$6}' "$PARD/par.sam"
+awk '{printf "%s flag=%d %s pos=%s mapq=%s cig=%s\n",$1,$2,$3,$4,$5,$6}' "$PARD/par.sam"
 echo "-------------------"
 # Sanity: the read must produce >= 2 primary-contig hits (the two paralog loci) so
 # the multi-mapper verdict is genuinely about distinct primaries, not a missed hit.
-n_chrP=$(mawk -v q=r-par7k '$1==q && $3=="chrP"{c++} END{print c+0}' "$PARD/par.sam")
+n_chrP=$(awk -v q=r-par7k '$1==q && $3=="chrP"{c++} END{print c+0}' "$PARD/par.sam")
 [ "$n_chrP" -ge 2 ] || fail "(par) only $n_chrP chrP hits; fixture must expose two distinct primary loci"
 ok "(par) two distinct chrP primary loci present ($n_chrP hits)"
 par_mapq=$(primary_mapq "$PARD/par.sam" r-par7k)

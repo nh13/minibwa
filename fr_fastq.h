@@ -20,7 +20,11 @@
  *   - seq = the sequence line(s), newlines removed, up to the next header or
  *     the '+' separator; CRLF endings are normalised the same way kseq does;
  *   - qual (FASTQ only) = quality line(s) accumulated until they match the
- *     sequence length.
+ *     sequence length;
+ *   - at end of input, the cases where kseq's result depends on whether it has
+ *     already seen EOF (a trailing lone header char, a '\r' as the final byte)
+ *     follow kseq over a source that fills every read (gzread) with its 16 KiB
+ *     buffer: kseq has seen EOF unless the input length is a multiple of 16 KiB.
  *
  * Slice pointers returned by fr_fastq_next() reference parser-internal storage
  * and are valid only until the next fr_fastq_next() / fr_fastq_destroy() call.
@@ -62,7 +66,12 @@ void fr_fastq_destroy(fr_fastq_t *p);
 /* Parse the next record into *rec.
  *   returns 1  -> a record was parsed; slices in *rec are valid until the next call
  *   returns 0  -> clean end of input
- *   returns -2 -> malformed record (matches kseq_read's -2). */
+ *   returns -2 -> malformed record (matches kseq_read's -2); as with kseq, the
+ *                 bytes kseq would have consumed are skipped, so the next call
+ *                 resumes at the following record. A byte-source error
+ *                 (fr_read_fn returning -1) also returns -2; nothing is
+ *                 skipped, and later calls keep returning -2 while the source
+ *                 keeps failing. */
 int fr_fastq_next(fr_fastq_t *p, fr_fastq_rec_t *rec);
 
 /* 1 once the byte source has signalled EOF and every buffered byte is consumed. */

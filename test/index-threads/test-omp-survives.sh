@@ -23,13 +23,27 @@ SRC="$REPO/index.c"
 fn="$(awk '/mb_bwt_t \*mb_bwt_libsais\(/{f=1} f{print} f&&/^}/{exit}' "$SRC")"
 [ -n "$fn" ] || { echo "FAIL: mb_bwt_libsais() not found in index.c"; exit 1; }
 
-# The parallel-for drives the fused loop; the atomic write is unique to that
-# loop's single-primary store and is the tell that the parallel inversion (not
-# just the seq fill) survived. Require both.
-printf '%s\n' "$fn" | grep -q '#pragma omp parallel for' || {
-	echo "FAIL: mb_bwt_libsais lost '#pragma omp parallel for' -- the index-threads-v2 SA-to-BWT parallelization was dropped in a merge"
+# Each fused SSA-sampling / BWT-inversion loop (the `k <= len` loops with a
+# body; the one-line bwt_byte compaction loops do not match) must carry its own
+# parallel-for. A file-wide grep is not enough: the seq-fill loop's directive
+# would satisfy it after a merge dropped both inversion directives.
+counts="$(printf '%s\n' "$fn" | awk '
+	/#pragma omp parallel for/ { pend = 1; next }
+	/^[ \t]*#endif/ { next }
+	/for \(int64_t k = 0; k <= len; \+\+k\) \{/ { n++; if (pend) ok++ }
+	{ pend = 0 }
+	END { printf "%d %d\n", n + 0, ok + 0 }')"
+n_fused=${counts% *}
+n_par=${counts#* }
+[ "$n_fused" -eq 2 ] || {
+	echo "FAIL: expected 2 fused SSA/inversion loops in mb_bwt_libsais, found $n_fused -- update this guard if the loops were restructured"
 	exit 1
 }
+[ "$n_par" -eq "$n_fused" ] || {
+	echo "FAIL: only $n_par of $n_fused fused SSA/inversion loops in mb_bwt_libsais keep '#pragma omp parallel for' -- the index-threads-v2 parallel BWT inversion was dropped in a merge"
+	exit 1
+}
+# The atomic write is unique to the fused loop's single-primary store.
 printf '%s\n' "$fn" | grep -q '#pragma omp atomic write' || {
 	echo "FAIL: mb_bwt_libsais lost the fused-inversion '#pragma omp atomic write' -- the parallel BWT inversion was dropped in a merge"
 	exit 1

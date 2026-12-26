@@ -2,9 +2,12 @@
 #include <zlib.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <assert.h>
+#include <pthread.h>
 #include "kommon.h"
 #include "l2bit.h"
+#include "md5.h"
 #include "kseq.h"
 KSEQ_INIT(gzFile, gzread)
 
@@ -186,7 +189,7 @@ static void l2b_add_seq(l2b_t *l2b, uint64_t len, const char *seq, const char *n
 	}
 }
 
-static void l2b_collate_str(l2b_t *l2b)
+static void l2b_collate_str(l2b_t *l2b) // if out of memory, leaves cat_name/cat_comm NULL and every ctg[] string as it was
 {
 	uint64_t i, tot_name = 0, tot_comm = 0;
 	char *p_name, *p_comm;
@@ -198,6 +201,11 @@ static void l2b_collate_str(l2b_t *l2b)
 	}
 	p_name = l2b->cat_name = kom_calloc(char, tot_name);
 	p_comm = l2b->cat_comm = kom_calloc(char, tot_comm);
+	if (tot_name && (p_name == 0 || p_comm == 0)) { // tot_comm is 0 only when tot_name is
+		free(p_name); free(p_comm);
+		l2b->cat_name = l2b->cat_comm = 0;
+		return;
+	}
 	for (i = 0; i < l2b->n_ctg; ++i) {
 		l2b_ctg_t *ctg = &l2b->ctg[i];
 		uint64_t len;
@@ -214,6 +222,13 @@ static void l2b_collate_str(l2b_t *l2b)
 		} else len = 0;
 		p_comm += len + 1;
 	}
+}
+
+static void l2b_destroy_uncollated(l2b_t *l2b) // l2b_destroy for an l2b whose ctg[] strings are still individually allocated
+{
+	uint64_t i;
+	for (i = 0; l2b->ctg && i < l2b->n_ctg; ++i) { free(l2b->ctg[i].name); free(l2b->ctg[i].comm); }
+	l2b_destroy(l2b);
 }
 
 l2b_t *l2b_import(const char *fn, uint64_t seed)
@@ -234,6 +249,7 @@ l2b_t *l2b_import(const char *fn, uint64_t seed)
 	kseq_destroy(ks);
 	gzclose(fp);
 	l2b_collate_str(l2b);
+	if (l2b->n_ctg && l2b->cat_name == 0) { l2b_destroy_uncollated(l2b); return 0; }
 	return l2b;
 }
 
@@ -261,6 +277,14 @@ l2b_t *l2b_import(const char *fn, uint64_t seed)
  * zeroes the whole struct); nothing downstream of seeding+chaining+extension
  * consults l2b's mask table. Deep-copies everything, so the caller may free
  * bns/pac immediately after this returns. */
+static char *l2b_strdup_or_null(const char *s) // kom_strdup does not check malloc
+{
+	size_t len = strlen(s);
+	char *d = (char*)malloc(len + 1);
+	if (d) memcpy(d, s, len + 1);
+	return d;
+}
+
 l2b_t *l2b_from_bns(const void *bns_, const uint8_t *pac, int64_t l_pac)
 {
 	const bntseq_t *bns = (const bntseq_t*)bns_;
@@ -268,19 +292,23 @@ l2b_t *l2b_from_bns(const void *bns_, const uint8_t *pac, int64_t l_pac)
 	int64_t i;
 	int t;
 
+	if (l == 0) return 0;
 	l->tot_len = l_pac;
 	l->n_ctg = l->m_ctg = bns->n_seqs;
-	l->ctg = kom_calloc(l2b_ctg_t, l->n_ctg);
+	l->ctg = kom_calloc(l2b_ctg_t, l->n_ctg? l->n_ctg : 1);
+	if (l->ctg == 0) goto from_bns_failure;
 	for (t = 0; t < bns->n_seqs; ++t) {
 		const bntann1_t *ann = &bns->anns[t];
-		l->ctg[t].name = kom_strdup(ann->name);
-		l->ctg[t].comm = (ann->anno && ann->anno[0])? kom_strdup(ann->anno) : 0;
+		l->ctg[t].name = l2b_strdup_or_null(ann->name);
+		l->ctg[t].comm = (ann->anno && ann->anno[0])? l2b_strdup_or_null(ann->anno) : 0;
+		if (l->ctg[t].name == 0 || (ann->anno && ann->anno[0] && l->ctg[t].comm == 0)) goto from_bns_failure;
 		l->ctg[t].len  = ann->len;
 		l->ctg[t].off  = ann->offset;
 	}
 
 	l->n_pac = l->m_pac = (l_pac + 31) >> 5; // 32 bases per uint64
-	l->pac = kom_calloc(uint64_t, l->n_pac);
+	l->pac = kom_calloc(uint64_t, l->n_pac? l->n_pac : 1);
+	if (l->pac == 0) goto from_bns_failure;
 	for (i = 0; i < l_pac; ++i) { // bit-order conversion: high-bit-first -> low-bit-first
 		int c = _get_pac(pac, i);
 		l->pac[i>>5] |= (uint64_t)c << ((i & 31) << 1);
@@ -288,6 +316,7 @@ l2b_t *l2b_from_bns(const void *bns_, const uint8_t *pac, int64_t l_pac)
 
 	l->n_ambi = l->m_ambi = bns->n_holes;
 	l->ambi = kom_calloc(l2b_intv_t, l->n_ambi? l->n_ambi : 1);
+	if (l->ambi == 0) goto from_bns_failure;
 	for (t = 0; t < bns->n_holes; ++t) {
 		l->ambi[t].st = bns->ambs[t].offset;
 		l->ambi[t].en = bns->ambs[t].offset + bns->ambs[t].len;
@@ -295,7 +324,12 @@ l2b_t *l2b_from_bns(const void *bns_, const uint8_t *pac, int64_t l_pac)
 
 	l->n_mask = l->m_mask = 0; // bns has no soft-mask
 	l2b_collate_str(l); // collate ctg[].name/comm into cat_name/cat_comm (matches l2b_import)
+	if (l->n_ctg && l->cat_name == 0) goto from_bns_failure;
 	return l;
+
+from_bns_failure: // l2b_collate_str has not run, or failed and left the strings alone
+	l2b_destroy_uncollated(l);
+	return 0;
 }
 #endif
 
@@ -304,7 +338,8 @@ void l2b_destroy(l2b_t *l2b)
 	uint64_t i;
 	// lift[] is built by l2b_set_alt() with realloc() after the index is loaded,
 	// so it is heap-allocated in the mmap case too (ctg[] itself always is).
-	for (i = 0; i < l2b->n_ctg; ++i)
+	// ctg is NULL when a loader failed to allocate it after reading n_ctg.
+	for (i = 0; l2b->ctg && i < l2b->n_ctg; ++i)
 		free(l2b->ctg[i].lift);
 	if (l2b->mmap) { // ambi/mask/pac/cat_name/cat_comm point into the mapped file
 		free(l2b->ctg); // ctg[] is always heap-allocated
@@ -339,16 +374,10 @@ static int l2b_lift_cmp(const void *a, const void *b)
 	return 0;
 }
 
-int l2b_set_alt(l2b_t *l2b, const char *fn)
+/* Free every lift block and clear every ALT flag: the state of "no .alt". */
+static void l2b_clear_alt(l2b_t *l2b)
 {
-	FILE *fp;
-	char *line = 0;
-	size_t line_cap = 0;
-	ssize_t line_len;
-	int n_alt = 0;
 	uint64_t i;
-
-	/* Reset: free any existing lift blocks and clear flags. */
 	for (i = 0; i < l2b->n_ctg; ++i) {
 		free(l2b->ctg[i].lift);
 		l2b->ctg[i].lift = 0;
@@ -356,6 +385,241 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 		l2b->ctg[i].is_alt = 0;
 	}
 	l2b->n_alt_ctg = 0;
+}
+
+/* Parse a SAM integer field that must be a plain unsigned decimal: one or more
+ * digits and nothing else -- no sign, no whitespace, no suffix -- with a value
+ * of at most max.  strtol() would accept " 0", "-0" and "+101".  Returns 0 and
+ * sets *v on success, -1 otherwise; overflow is checked before it can happen. */
+static int l2b_parse_udec(const char *s, uint64_t max, uint64_t *v)
+{
+	uint64_t x = 0;
+	if (*s == '\0') return -1;
+	for (; *s; ++s) {
+		if (*s < '0' || *s > '9') return -1;
+		if (x > (max - (uint64_t)(*s - '0')) / 10) return -1;
+		x = x * 10 + (uint64_t)(*s - '0');
+	}
+	*v = x;
+	return 0;
+}
+
+/* Index of the contig named `name`, or -1. */
+static int64_t l2b_ctg_id(const l2b_t *l2b, const char *name)
+{
+	uint64_t i;
+	for (i = 0; i < l2b->n_ctg; ++i)
+		if (strcmp(l2b->ctg[i].name, name) == 0) return (int64_t)i;
+	return -1;
+}
+
+/* MD5 of contig tid as the index holds it: the M5 of the SAM spec (uppercase,
+ * no whitespace) for a contig of A, C, G, T and interior runs of N.  It differs
+ * from the FASTA's M5 where the index does not keep the FASTA's bases: every
+ * ambiguous base becomes N, so other IUPAC codes are lost, and a run of
+ * ambiguous bases at the very end of a contig is not recorded at all (the
+ * index holds random bases there).  Sets *has_ambi to whether the index records
+ * any ambiguous base in the contig.  The sequence is decoded a chunk at a time,
+ * so this needs no contig-sized buffer.  Returns 0, or -1 if the chunk buffer
+ * cannot be allocated (hex is then left unset). */
+static int l2b_ctg_md5(const l2b_t *l2b, int64_t tid, char hex[33], int *has_ambi)
+{
+	enum { CHUNK = 1 << 16 };
+	const l2b_ctg_t *ctg = &l2b->ctg[tid];
+	char lut[256][4], *buf;
+	uint8_t digest[16];
+	int64_t st, en, i, n, aid, len = (int64_t)ctg->len;
+	int32_t k, n_ambi;
+	mb_md5_t ctx;
+	for (i = 0; i < 256; ++i) /* a pac byte holds 4 bases, the first in the low bits */
+		for (k = 0; k < 4; ++k)
+			lut[i][k] = "ACGT"[i >> (k * 2) & 3];
+	l2b_getambi(l2b, tid, 0, len, &n_ambi);
+	*has_ambi = n_ambi > 0;
+	buf = kom_malloc(char, CHUNK);
+	if (buf == 0) return -1;
+	mb_md5_init(&ctx);
+	for (st = 0; st < len; st = en) {
+		en = len - st > CHUNK? st + CHUNK : len;
+		n = en - st;
+		for (i = 0; i < n;) {
+			uint64_t x = ctg->off + st + i;
+			if ((x & 3) == 0 && n - i >= 4) {
+				memcpy(&buf[i], lut[l2b->pac[x >> 5] >> ((x & 31) << 1) & 0xff], 4);
+				i += 4;
+			} else buf[i++] = "ACGT"[l2b_get0(l2b, x)];
+		}
+		aid = l2b_getambi(l2b, tid, st, en, &n_ambi);
+		for (k = 0; aid >= 0 && k < n_ambi; ++k) {
+			const l2b_intv_t *iv = &l2b->ambi[aid + k];
+			int64_t s = (int64_t)iv->st - (int64_t)ctg->off, e = (int64_t)iv->en - (int64_t)ctg->off;
+			if (s < st) s = st;
+			if (e > en) e = en;
+			if (s < e) memset(&buf[s - st], 'N', e - s);
+		}
+		mb_md5_update(&ctx, buf, (size_t)n);
+	}
+	free(buf);
+	mb_md5_final(&ctx, digest);
+	mb_md5_hex(digest, hex);
+	return 0;
+}
+
+/* An @SQ line's M5, to be checked against the index once the file is read. */
+typedef struct {
+	int64_t tid;
+	char m5[33];    /* from the @SQ line, lower-cased */
+	char hex[33];   /* computed from the index */
+	int has_ambi;
+	int failed;     /* the MD5 could not be computed (out of memory) */
+} l2b_m5_t;
+
+typedef struct {
+	const l2b_t *l2b;
+	l2b_m5_t *a;
+	int n, next;
+} l2b_m5_pool_t;
+
+static void *l2b_m5_worker(void *data)
+{
+	l2b_m5_pool_t *p = (l2b_m5_pool_t*)data;
+	int i;
+	while ((i = __atomic_fetch_add(&p->next, 1, __ATOMIC_RELAXED)) < p->n)
+		p->a[i].failed = l2b_ctg_md5(p->l2b, p->a[i].tid, p->a[i].hex, &p->a[i].has_ambi) != 0;
+	return 0;
+}
+
+/* Hashing hg38's 24 chromosomes takes ~5 s on one thread, and the MD5 of one
+ * contig is serial, so contigs are hashed in parallel.  l2b_set_alt() is not
+ * told the mapper's thread count; this small fixed cap bounds the burst. */
+#define L2B_M5_MAX_THREADS 8
+
+/* Check the M5 of each @SQ line that carries one against the index.  The index
+ * cannot always reproduce the FASTA's MD5 (see l2b_ctg_md5()): a differing MD5
+ * is a mismatch for a contig in which the index records no ambiguous base, while
+ * for one with ambiguous bases it is reported as not checked and does not fail.
+ * Returns 0 if every M5 matches or cannot be checked, -1 after printing each
+ * mismatch, or -2 if a contig could not be hashed for lack of memory. */
+static int l2b_alt_check_m5(const l2b_t *l2b, const char *fn, l2b_m5_t *a, int n)
+{
+	pthread_t th[L2B_M5_MAX_THREADS];
+	l2b_m5_pool_t pool;
+	int i, n_th, n_ok = 0, n_unk = 0, ret = 0;
+	if (n == 0) return 0;
+	pool.l2b = l2b, pool.a = a, pool.n = n, pool.next = 0;
+	/* The calling thread hashes too; if a thread cannot be started, the
+	 * threads that did start (or this one alone) do the rest. */
+	for (n_th = 1; n_th < L2B_M5_MAX_THREADS && n_th < n; ++n_th)
+		if (pthread_create(&th[n_th], 0, l2b_m5_worker, &pool) != 0) break;
+	l2b_m5_worker(&pool);
+	for (i = 1; i < n_th; ++i) pthread_join(th[i], 0);
+	for (i = 0; i < n; ++i)
+		if (a[i].failed) {
+			fprintf(stderr, "[E::%s] %s: out of memory computing the MD5 of '%s'\n", __func__, fn, l2b->ctg[a[i].tid].name);
+			return -2;
+		}
+	for (i = 0; i < n; ++i) {
+		const char *name = l2b->ctg[a[i].tid].name;
+		if (strcmp(a[i].hex, a[i].m5) == 0) {
+			++n_ok;
+		} else if (a[i].has_ambi) {
+			++n_unk;
+			if (kom_verbose >= 2)
+				fprintf(stderr, "[W::%s] %s: M5 of @SQ '%s' is not checked: the index does not keep its ambiguous bases "
+					"as they are in the FASTA, and its MD5 there is %s\n", __func__, fn, name, a[i].hex);
+		} else {
+			fprintf(stderr, "[E::%s] %s: @SQ '%s' has M5:%s, but '%s' has MD5 %s in the index "
+				"(the index does not keep a run of N or other IUPAC codes at the end of a contig; "
+				"if '%s' ends in one, drop M5 from its @SQ line)\n", __func__, fn, name, a[i].m5, name, a[i].hex, name);
+			ret = -1;
+		}
+	}
+	if (ret == 0 && kom_verbose >= 3)
+		fprintf(stderr, "[M::%s] %s: M5 of %d @SQ contig(s) matches the index; %d could not be checked\n",
+			__func__, fn, n_ok, n_unk);
+	return ret;
+}
+
+/* Check one @SQ header line against the index.  The SAM header of an .alt
+ * names the reference it was made against, so a contig it lists must be in the
+ * index with the same length, and, if the line carries M5, with the same MD5.
+ * A well-formed M5 is appended to *m5 for l2b_alt_check_m5(); nothing is hashed
+ * for a line without one.  SN and LN are required on every @SQ line (SAM spec
+ * 1.3): a line without them cannot be checked, so it is refused rather than let
+ * an M5 on it pass unchecked.  Returns 0 if the line passes, -1 after printing
+ * why it does not match the index, -3 after printing why it is malformed, or -2
+ * if out of memory. */
+static int l2b_alt_check_sq(const l2b_t *l2b, const char *fn, char *line, int *n_m5, int *m_m5, l2b_m5_t **m5)
+{
+	char *p, *save = 0, *sn = 0, *ln = 0, *m = 0, **tag;
+	uint64_t len;
+	int64_t tid;
+	int i;
+	/* strtok_r: strtok's cursor is shared by every thread in the process, so
+	 * two indexes loading their .alt files at once could read each other's
+	 * fields. */
+	for (p = strtok_r(line, "\t", &save); p; p = strtok_r(0, "\t", &save)) {
+		if (strncmp(p, "SN:", 3) == 0) tag = &sn;
+		else if (strncmp(p, "LN:", 3) == 0) tag = &ln;
+		else if (strncmp(p, "M5:", 3) == 0) tag = &m;
+		else continue;
+		/* A tag appears at most once per line (SAM spec 1.2).  Keeping the last
+		 * copy would check one value and silently ignore the other. */
+		if (*tag) {
+			fprintf(stderr, "[E::%s] %s: an @SQ line has more than one %.2s tag\n", __func__, fn, p);
+			return -3;
+		}
+		*tag = p + 3;
+	}
+	if (sn == 0 || ln == 0) {
+		fprintf(stderr, "[E::%s] %s: an @SQ line lacks %s\n", __func__, fn,
+			sn == 0 && ln == 0? "SN and LN" : sn == 0? "SN" : "LN");
+		return -3;
+	}
+	tid = l2b_ctg_id(l2b, sn);
+	if (tid < 0) {
+		fprintf(stderr, "[E::%s] %s: @SQ '%s' is not in the index\n", __func__, fn, sn);
+		return -1;
+	}
+	if (l2b_parse_udec(ln, UINT64_MAX, &len) != 0 || len != l2b->ctg[tid].len) {
+		fprintf(stderr, "[E::%s] %s: @SQ '%s' has LN:%s, but '%s' is %llu bp in the index\n",
+			__func__, fn, sn, ln, sn, (unsigned long long)l2b->ctg[tid].len);
+		return -1;
+	}
+	if (m == 0) return 0;
+	/* M5 is 32 hex digits; accept either case. */
+	for (i = 0; i < 32; ++i)
+		if (!((m[i] >= '0' && m[i] <= '9') || (m[i] >= 'a' && m[i] <= 'f') || (m[i] >= 'A' && m[i] <= 'F')))
+			break;
+	if (i != 32 || m[32] != '\0') {
+		fprintf(stderr, "[E::%s] %s: @SQ '%s' has M5:%s, which is not 32 hex digits\n", __func__, fn, sn, m);
+		return -1;
+	}
+	if (*n_m5 == *m_m5) {
+		int m_new = *m_m5? *m_m5 << 1 : 16;
+		l2b_m5_t *t = (l2b_m5_t*)realloc(*m5, m_new * sizeof(l2b_m5_t));
+		if (t == 0) return -2;
+		*m5 = t, *m_m5 = m_new;
+	}
+	(*m5)[*n_m5].tid = tid;
+	for (i = 0; i < 32; ++i)
+		(*m5)[*n_m5].m5[i] = m[i] >= 'A' && m[i] <= 'F'? m[i] - 'A' + 'a' : m[i];
+	(*m5)[*n_m5].m5[32] = '\0';
+	++*n_m5;
+	return 0;
+}
+
+int l2b_set_alt(l2b_t *l2b, const char *fn)
+{
+	FILE *fp;
+	char *line = 0;
+	size_t line_cap = 0;
+	ssize_t line_len;
+	int n_alt = 0, mismatch = 0, oom = 0, n_m5 = 0, m_m5 = 0;
+	l2b_m5_t *m5 = 0;
+	uint64_t i;
+
+	l2b_clear_alt(l2b); /* re-entrant: drop any previously loaded table */
 
 	fp = fopen(fn, "r");
 	if (fp == 0) return -1;
@@ -365,20 +629,29 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 		char *fields[12];
 		int nf;
 		int64_t alt_tid, pri_tid;
-		long pos1;
+		uint64_t pos1, num, cap, qlen, rlen;
 		uint64_t pri_pos, alt_cursor, pri_cursor;
 		uint32_t flag;
 		uint8_t rev;
-		uint32_t m_lift, n_lift0;
-		int bad;
+		uint32_t m_lift;
+		int bad, clip, aligned;
 		l2b_ctg_t *ctg;
-
-		/* Skip SAM header lines. */
-		if (line[0] == '@') continue;
 
 		/* Trim trailing newline. */
 		if (line_len > 0 && line[line_len-1] == '\n') line[--line_len] = '\0';
 		if (line_len > 0 && line[line_len-1] == '\r') line[--line_len] = '\0';
+
+		/* SAM header: an @SQ line records a contig of the reference the .alt was
+		 * made against, so it must match the index.  Other header lines are
+		 * skipped. */
+		if (line[0] == '@') {
+			if (strncmp(line, "@SQ", 3) == 0 && (line[3] == '\t' || line[3] == '\0')) {
+				int ret = l2b_alt_check_sq(l2b, fn, line, &n_m5, &m_m5, &m5);
+				if (ret == -2) { oom = 1; break; }
+				if (ret != 0) { mismatch = ret == -3? 2 : 1; break; }
+			}
+			continue;
+		}
 
 		/* Split into at least 12 tab-delimited fields. */
 		for (nf = 0, p = line; nf < 12; ++nf) {
@@ -389,71 +662,136 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 		}
 		if (nf < 6) continue; /* need QNAME, FLAG, RNAME, POS, MAPQ, CIGAR */
 
-		/* Locate ALT contig by QNAME (col 0). */
-		alt_tid = -1;
-		for (i = 0; i < l2b->n_ctg; ++i)
-			if (strcmp(l2b->ctg[i].name, fields[0]) == 0) { alt_tid = i; break; }
-		if (alt_tid < 0) {
+		/* FLAG must be a plain decimal number in the SAM range: atol() would read
+		 * "abc" as 0 (a forward, mapped record) and "16x" as 16. */
+		if (l2b_parse_udec(fields[1], 0xffff, &num) != 0) {
 			if (kom_verbose >= 2)
-				fprintf(stderr, "[W::%s] QNAME '%s' not in index, skipping\n", __func__, fields[0]);
+				fprintf(stderr, "[W::%s] QNAME '%s' has invalid FLAG '%s', skipping\n", __func__, fields[0], fields[1]);
 			continue;
 		}
+		flag = (uint32_t)num;
 
 		/* Unmapped ALT/decoy entries (FLAG 0x4 or RNAME '*') carry no primary
 		 * span; a standard hs38DH .alt ships ~2400 such decoy lines. They were
 		 * never loadable, so skip them silently — warning on each is just noise
 		 * and would flood stderr on every real run. */
-		if ((atol(fields[1]) & 0x4) || strcmp(fields[2], "*") == 0)
+		if ((flag & 0x4) || strcmp(fields[2], "*") == 0)
 			continue;
 
-		/* Locate primary contig by RNAME (col 2). */
-		pri_tid = -1;
-		for (i = 0; i < l2b->n_ctg; ++i)
-			if (strcmp(l2b->ctg[i].name, fields[2]) == 0) { pri_tid = i; break; }
+		/* A mapped record names two contigs of the reference it was made
+		 * against.  Either one missing from the index means the .alt belongs to
+		 * another reference. */
+		alt_tid = l2b_ctg_id(l2b, fields[0]);
+		if (alt_tid < 0) {
+			fprintf(stderr, "[E::%s] %s: ALT contig '%s' is not in the index\n", __func__, fn, fields[0]);
+			mismatch = 1;
+			break;
+		}
+		pri_tid = l2b_ctg_id(l2b, fields[2]);
 		if (pri_tid < 0) {
-			if (kom_verbose >= 2)
-				fprintf(stderr, "[W::%s] RNAME '%s' not in index, skipping\n", __func__, fields[2]);
-			continue;
+			fprintf(stderr, "[E::%s] %s: primary contig '%s' (record '%s') is not in the index\n", __func__, fn, fields[2], fields[0]);
+			mismatch = 1;
+			break;
 		}
 
-		flag = (uint32_t)atol(fields[1]);
 		rev  = (flag & 0x10) ? 1 : 0;
 
 		/* POS is 1-based; a valid mapped record has POS >= 1.  A malformed POS=0
-		 * (or negative) would underflow to a garbage primary coordinate, so skip. */
-		pos1 = atol(fields[3]);
-		if (pos1 < 1) {
+		 * would underflow to a garbage primary coordinate, and "101junk", "+101"
+		 * or " 101" is not a plain position, so skip them all. */
+		if (l2b_parse_udec(fields[3], INT64_MAX, &pos1) != 0 || pos1 < 1) {
 			if (kom_verbose >= 2)
 				fprintf(stderr, "[W::%s] QNAME '%s' has invalid POS '%s', skipping\n", __func__, fields[0], fields[3]);
 			continue;
 		}
 		pri_pos = (uint64_t)(pos1 - 1);
-
 		ctg = &l2b->ctg[alt_tid];
-		/* n_alt_ctg counts contigs (a contig may carry several records via
-		 * supplementary lines), so only the first record for a contig advances it. */
-		if (!ctg->is_alt) ++l2b->n_alt_ctg;
-		ctg->is_alt = 1;
-		++n_alt;
 
-		/* Walk CIGAR to build lift blocks.  alt_cursor tracks the position along
-		 * the CIGAR's query axis: for a forward record this IS the ALT-forward
-		 * coordinate; for a reverse record it is the reverse-complement coordinate,
-		 * so each M block is remapped to ALT-forward below.  A final sort over all
-		 * of the contig's blocks restores the alt_st ordering l2b_lift() needs. */
-		alt_cursor = 0;
-		pri_cursor = pri_pos;
-		m_lift = ctg->n_lift;
-		n_lift0 = ctg->n_lift; /* rollback point if the CIGAR is malformed */
-		bad = 0;
-
+		/* First pass over the CIGAR: syntax, then the two lengths it implies.  A
+		 * malformed CIGAR is a bad record and is skipped.  A well-formed one must
+		 * fit the index exactly: its query length (M/I/S/=/X/H) is the length of
+		 * the ALT contig it was made against, and its reference span from POS
+		 * must lie within the primary contig.  Each op length saturates at
+		 * `cap`, which is already past both contigs, so the sums stay far from
+		 * overflow and an over-long op still reads as a mismatch. */
+		cap = ctg->len + l2b->ctg[pri_tid].len + 1;
+		qlen = rlen = 0;
+		bad = aligned = 0;
+		/* Clips may only flank the alignment, H outermost (SAM spec 1.4.6):
+		 * 0 leading H, 1 leading S, 2 body, 3 trailing S, 4 trailing H.  An
+		 * internal clip ("50M50S50M") adds up to the right query length but
+		 * leaves a hole in the lift where the ALT contig is aligned. */
+		clip = 0;
 		p = fields[5];
+		if (*p == '\0') bad = 1;
 		while (*p) {
 			uint64_t len = 0;
 			int op;
 			if (*p < '0' || *p > '9') { bad = 1; break; } /* expected an op length */
-			while (*p >= '0' && *p <= '9') len = len * 10 + (*p++ - '0');
+			while (*p >= '0' && *p <= '9') {
+				len = len * 10 + (*p++ - '0');
+				if (len > cap) len = cap;
+			}
 			if (*p == '\0') { bad = 1; break; } /* length with no operator (ran off the field) */
+			if (len == 0) { bad = 1; break; }   /* a zero-length op ("0M") describes nothing */
+			op = *p++;
+			if (op == 'H') {
+				if (clip == 1) { bad = 1; break; }   /* H inside a leading S */
+				clip = clip == 0? 0 : 4;
+			} else if (op == 'S') {
+				if (clip == 4) { bad = 1; break; }   /* S outside a trailing H */
+				clip = clip <= 1? 1 : 3;
+			} else {
+				if (clip > 2) { bad = 1; break; }    /* an op after a trailing clip */
+				clip = 2;
+			}
+			if (op == 'M' || op == '=' || op == 'X') qlen += len, rlen += len, aligned = 1;
+			else if (op == 'I' || op == 'S' || op == 'H') qlen += len;
+			else if (op == 'D' || op == 'N') rlen += len;
+			else if (op != 'P') { bad = 1; break; } /* unknown CIGAR operator */
+		}
+		if (bad) {
+			if (kom_verbose >= 2)
+				fprintf(stderr, "[W::%s] QNAME '%s' has an unparsable CIGAR '%s', skipping record\n", __func__, fields[0], fields[5]);
+			continue;
+		}
+		/* A record must contribute at least one aligned block: an all-clip
+		 * CIGAR ("150S", "149S") describes no correspondence to lift through,
+		 * and must not mark the contig ALT or count as a loaded record.  It is
+		 * skipped whatever its length; only a record that would load is held to
+		 * the index's contig lengths. */
+		if (!aligned) {
+			if (kom_verbose >= 2)
+				fprintf(stderr, "[W::%s] QNAME '%s' has a CIGAR '%s' with no aligned (M/=/X) block, skipping record\n", __func__, fields[0], fields[5]);
+			continue;
+		}
+		if (qlen != ctg->len) {
+			fprintf(stderr, "[E::%s] %s: record '%s' has a CIGAR covering %llu bp of '%s', but '%s' is %llu bp in the index\n",
+				__func__, fn, fields[0], (unsigned long long)qlen, fields[0], fields[0], (unsigned long long)ctg->len);
+			mismatch = 1;
+			break;
+		}
+		if (pri_pos >= l2b->ctg[pri_tid].len || rlen > l2b->ctg[pri_tid].len - pri_pos) {
+			fprintf(stderr, "[E::%s] %s: record '%s' runs from POS %s past the end of '%s' (%llu bp in the index)\n",
+				__func__, fn, fields[0], fields[3], fields[2], (unsigned long long)l2b->ctg[pri_tid].len);
+			mismatch = 1;
+			break;
+		}
+
+		/* Second pass: build the lift blocks.  The lengths were checked above, so
+		 * every block lies inside both contigs.  alt_cursor tracks the position
+		 * along the CIGAR's query axis: for a forward record this IS the
+		 * ALT-forward coordinate; for a reverse record it is the
+		 * reverse-complement coordinate, so each M block is remapped to
+		 * ALT-forward below.  A final sort over all of the contig's blocks
+		 * restores the alt_st ordering l2b_lift() needs. */
+		alt_cursor = 0;
+		pri_cursor = pri_pos;
+		m_lift = ctg->n_lift;
+		for (p = fields[5]; *p; ) {
+			uint64_t len = 0;
+			int op;
+			while (*p >= '0' && *p <= '9') len = len * 10 + (*p++ - '0');
 			op = *p++;
 			if (op == 'M' || op == '=' || op == 'X') {
 				/* Emit one lift block. */
@@ -464,25 +802,28 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 				blk.pri_st  = pri_cursor;
 				blk.pri_en  = pri_cursor + len;
 				blk.rev     = rev;
+				blk.max_en  = 0; /* set once every record is loaded and sorted */
 
 				/* Reverse record: the CIGAR walks the reverse-complement of the ALT
 				 * contig, so [alt_st, alt_en) is in RC coordinates.  Remap to
 				 * ALT-forward ([len_alt-alt_en, len_alt-alt_st)) while leaving
 				 * pri_st/pri_en unchanged; l2b_lift()'s reverse branch then maps the
-				 * forward query position back with its decreasing correspondence. */
+				 * forward query position back with its decreasing correspondence.
+				 * The query length equals ctg->len, so alt_en <= ctg->len and the
+				 * subtraction cannot wrap. */
 				if (rev) {
-					/* The remap subtracts from ctg->len, so a record whose query span
-					 * runs past the contig it names would wrap to ~UINT64_MAX and sort
-					 * to the end of lift[], where the binary search reads it as a valid
-					 * block -- silently wrong lifts, no crash. Reject the record. */
-					if (blk.alt_en > ctg->len) { bad = 1; break; }
 					uint64_t fst = ctg->len - blk.alt_en;
 					uint64_t fen = ctg->len - blk.alt_st;
 					blk.alt_st = fst;
 					blk.alt_en = fen;
 				}
 
-				kom_grow(l2b_lift_t, ctg->lift, ctg->n_lift, m_lift);
+				if (ctg->n_lift == m_lift) {
+					uint32_t m_new = m_lift? m_lift << 1 : 16;
+					l2b_lift_t *t = (l2b_lift_t*)realloc(ctg->lift, m_new * sizeof(l2b_lift_t));
+					if (t == 0) { oom = 1; break; }
+					ctg->lift = t, m_lift = m_new;
+				}
 				ctg->lift[ctg->n_lift++] = blk;
 
 				alt_cursor += len;
@@ -497,31 +838,83 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 			} else if (op == 'D' || op == 'N') {
 				/* Deletion from ALT: advance only pri_cursor. */
 				pri_cursor += len;
-			} else if (op == 'P') {
-				/* Padding: consumes neither coordinate. */
-			} else {
-				bad = 1; break; /* unknown CIGAR operator */
-			}
+			} /* P: padding consumes neither coordinate */
 		}
-		if (bad) {
-			/* Roll back this record's partial blocks. The buffer keeps whatever
-			 * capacity the partial append grew it to; shrink so the next record's
-			 * `m_lift = ctg->n_lift` still describes the real allocation, as it does
-			 * on every non-rollback path. */
-			ctg->n_lift = n_lift0;
-			if (ctg->n_lift > 0 && ctg->n_lift < m_lift)
-				ctg->lift = kom_realloc(l2b_lift_t, ctg->lift, ctg->n_lift);
-			if (kom_verbose >= 2)
-				fprintf(stderr, "[W::%s] QNAME '%s' has an unparsable CIGAR '%s', skipping record\n", __func__, fields[0], fields[5]);
-			continue;
+		if (oom) break;
+
+		/* Shrink the lift array to exact size; if that fails, keep the larger
+		 * one, which is still valid. */
+		if (ctg->n_lift > 0 && ctg->n_lift < m_lift) {
+			l2b_lift_t *t = kom_realloc(l2b_lift_t, ctg->lift, ctg->n_lift);
+			if (t) ctg->lift = t;
 		}
 
-		/* Shrink the lift array to exact size. */
-		if (ctg->n_lift > 0 && ctg->n_lift < m_lift)
-			ctg->lift = kom_realloc(l2b_lift_t, ctg->lift, ctg->n_lift);
+		/* Classify only now that the record parsed: a rejected record must not mark
+		 * the contig ALT or count toward the load.  n_alt_ctg counts contigs (a
+		 * contig may carry several records via supplementary lines), so only the
+		 * first accepted record for a contig advances it. */
+		if (!ctg->is_alt) ++l2b->n_alt_ctg;
+		ctg->is_alt = 1;
+		++n_alt;
 	}
 
 	free(line);
+	/* A lift must end on the primary assembly: with A->B and B->P, a hit on A
+	 * would lift onto B, another ALT contig, and be placed by a coordinate that
+	 * is itself an alternate.  Checked once every record is read, so the order
+	 * of the records does not matter. */
+	for (i = 0; !mismatch && !oom && i < l2b->n_ctg; ++i) {
+		const l2b_ctg_t *c = &l2b->ctg[i];
+		uint32_t b;
+		for (b = 0; b < c->n_lift; ++b)
+			if (l2b->ctg[c->lift[b].pri_tid].is_alt) {
+				fprintf(stderr, "[E::%s] %s: ALT contig '%s' lifts onto '%s', which is itself an ALT contig\n",
+					__func__, fn, c->name, l2b->ctg[c->lift[b].pri_tid].name);
+				mismatch = 2;
+				break;
+			}
+	}
+	/* The M5s are checked once the file is read, so that a mismatch found by the
+	 * cheaper checks above costs no hashing, and so the contigs can be hashed in
+	 * parallel. */
+	if (!mismatch && !oom && feof(fp) && !ferror(fp)) {
+		int ret = l2b_alt_check_m5(l2b, fn, m5, n_m5);
+		if (ret == -2) oom = 1;
+		else if (ret != 0) mismatch = 1;
+	}
+	free(m5);
+	if (oom) {
+		fclose(fp);
+		l2b_clear_alt(l2b);
+		fprintf(stderr, "[E::%s] out of memory while loading %s\n", __func__, fn);
+		return -1;
+	}
+	/* A record or @SQ line that does not fit the index means the .alt was made
+	 * against another reference.  Lifting through it would place reads by
+	 * coordinates that mean something else here, so refuse the whole file.  So
+	 * too for an @SQ line without SN or LN or with a repeated tag, or a lift onto
+	 * another ALT contig:
+	 * the file is not a usable .alt for any reference. */
+	if (mismatch) {
+		fclose(fp);
+		l2b_clear_alt(l2b);
+		if (mismatch == 2) {
+			fprintf(stderr, "[E::%s] %s is not a valid ALT file\n", __func__, fn);
+			return -3;
+		}
+		fprintf(stderr, "[E::%s] %s does not match the index; it was made against a different reference\n", __func__, fn);
+		return -2;
+	}
+	/* getline() returns -1 on EOF and on a read error alike, and some libcs
+	 * (glibc 2.27, when growing the line buffer fails) return it with neither
+	 * the EOF nor the error indicator set.  Anything short of a clean EOF means
+	 * only a prefix of the table loaded, so discard everything and report the
+	 * failure rather than run on a partial lift table. */
+	if (!feof(fp) || ferror(fp)) {
+		fclose(fp);
+		l2b_clear_alt(l2b);
+		return -1;
+	}
 	fclose(fp);
 
 	/* Blocks were appended in file order.  Reverse records and multi-record ALT
@@ -530,8 +923,16 @@ int l2b_set_alt(l2b_t *l2b, const char *fn)
 	 * loaded. */
 	for (i = 0; i < l2b->n_ctg; ++i) {
 		l2b_ctg_t *c = &l2b->ctg[i];
+		uint32_t b;
 		if (c->n_lift > 1)
 			qsort(c->lift, c->n_lift, sizeof(l2b_lift_t), l2b_lift_cmp);
+		/* Overlapping records (e.g. 200M plus 50H50M100H on one ALT) leave alt_en
+		 * non-monotonic after the alt_st sort; the running maximum lets
+		 * l2b_lift() find an enclosing block with one binary search. */
+		for (b = 0; b < c->n_lift; ++b) {
+			uint64_t prev = b > 0? c->lift[b-1].max_en : 0;
+			c->lift[b].max_en = c->lift[b].alt_en > prev? c->lift[b].alt_en : prev;
+		}
 	}
 
 	return n_alt;
@@ -541,23 +942,30 @@ int l2b_lift(const l2b_t *l2b, int64_t alt_tid, uint64_t alt_pos,
              int64_t *pri_tid, uint64_t *pri_pos, uint8_t *rev)
 {
 	const l2b_ctg_t *ctg;
-	int64_t lo, hi, mid;
+	int64_t lo, hi, mid, hit;
 
 	if (alt_tid < 0 || alt_tid >= (int64_t)l2b->n_ctg) return 0;
 	ctg = &l2b->ctg[alt_tid];
 	if (!ctg->is_alt || ctg->n_lift == 0) return 0;
 
-	/* Binary search for the block whose [alt_st, alt_en) contains alt_pos. */
+	/* max_en is the running maximum of alt_en, so it is non-decreasing: binary
+	 * search for the first block whose max_en exceeds alt_pos.  That block's
+	 * own alt_en is what lifted the maximum past alt_pos, and every earlier
+	 * block ends at or before alt_pos.  It covers alt_pos iff it starts at or
+	 * before it; otherwise every later block starts after alt_pos too (lift[]
+	 * is sorted by alt_st) and alt_pos is in a hole.  When several blocks
+	 * enclose alt_pos this finds the lowest index (smallest alt_st), and it
+	 * stays O(log n) when one long block encloses many short ones. */
 	lo = 0; hi = ctg->n_lift;
 	while (lo < hi) {
 		mid = (lo + hi) / 2;
-		if (ctg->lift[mid].alt_en <= alt_pos) lo = mid + 1;
+		if (ctg->lift[mid].max_en <= alt_pos) lo = mid + 1;
 		else hi = mid;
 	}
-	if (lo >= (int64_t)ctg->n_lift) return 0;
+	hit = lo < (int64_t)ctg->n_lift && ctg->lift[lo].alt_st <= alt_pos? lo : -1;
+	if (hit < 0) return 0; /* in a hole */
 	{
-		const l2b_lift_t *blk = &ctg->lift[lo];
-		if (alt_pos < blk->alt_st) return 0; /* in a hole */
+		const l2b_lift_t *blk = &ctg->lift[hit];
 		*pri_tid = blk->pri_tid;
 		*rev      = blk->rev;
 		if (!blk->rev) {
@@ -632,7 +1040,7 @@ l2b_t *l2b_load(const char *fn)
 		l2b->ctg[i].off = off;
 		off += l2b->ctg[i].len;
 	}
-	if (off != l2b->tot_len) goto load_failure;
+	if (off != l2b->tot_len || l2b->n_pac != l2b->tot_len / 32 + (l2b->tot_len % 32 != 0)) goto load_failure;
 	l2b->ambi = kom_malloc(l2b_intv_t, l2b->n_ambi);
 	l2b->mask = kom_malloc(l2b_intv_t, l2b->n_mask);
 	l2b->pac = kom_malloc(uint64_t, l2b->n_pac);
@@ -692,7 +1100,7 @@ l2b_t *l2b_load_mmap(const char *fn, int preload)
 		l2b->ctg[i].off = off;
 		off += lens[i];
 	}
-	if (off != l2b->tot_len) goto mmap_failure;
+	if (off != l2b->tot_len || l2b->n_pac != l2b->tot_len / 32 + (l2b->tot_len % 32 != 0)) goto mmap_failure;
 
 	foff = 64 + l2b->n_ctg * 8; // point large arrays into the mapped file
 	l2b->ambi = (l2b_intv_t*)(base + foff); foff += l2b->n_ambi * 16;

@@ -54,8 +54,8 @@ trap 'rm -rf "$TMPD"' EXIT
 
 
 # chrP POS lookup helpers (same style as test-segdup.sh).
-mapq_at_pos() { mawk -v p="$2" '$1!~/^@/ && $3=="chrP" && $4==p{print $5; exit}' "$1"; }
-flag_at_pos() { mawk -v p="$2" '$1!~/^@/ && $3=="chrP" && $4==p{print $2; exit}' "$1"; }
+mapq_at_pos() { awk -v p="$2" '$1!~/^@/ && $3=="chrP" && $4==p{print $5; exit}' "$1"; }
+flag_at_pos() { awk -v p="$2" '$1!~/^@/ && $3=="chrP" && $4==p{print $2; exit}' "$1"; }
 
 echo "[test-projrev] building reverse-projection fixture (N=$N copies) ..."
 /bin/sh "$MK" "$TMPD" "$N" 2>/dev/null
@@ -69,7 +69,7 @@ echo "[test-projrev] 150bp SMEM SA=2 (ALT-contig + LIFT-reverse); -c 1 subsample
 # =========================================================================
 # --- RED: projection disabled ---
 echo "== RED: MB_NO_ALT_PROJECT=1 (no projection) =="
-"$MINIBWA" map --dbg-no-alt-proj -c "$C" --outn=999 "$TMPD/ref.fa" "$TMPD/reads.fq" \
+"$MINIBWA" map --dbg-no-alt-proj -c "$C" --outn=999 --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" \
     2>/dev/null > "$TMPD/red.sam"
 
 red_hit=$(has_pos "$TMPD/red.sam" "$LIFT_POS1")
@@ -77,14 +77,14 @@ red_hit=$(has_pos "$TMPD/red.sam" "$LIFT_POS1")
 ok "RED: no chrP record at LIFT POS=$LIFT_POS1 (primary seed subsampled out, ALT hit sampled instead)"
 
 # Sanity: the ALT contig IS present (the ALT seed was taken by the sampler).
-alt_present=$(mawk '$1!~/^@/ && $3=="chrP_altS"{print "1"; exit}' "$TMPD/red.sam")
+alt_present=$(awk '$1!~/^@/ && $3=="chrP_altS"{print "1"; exit}' "$TMPD/red.sam")
 [ "${alt_present:-0}" = "1" ] || fail "RED: chrP_altS alignment missing (ALT seed not taken by sampler)"
 ok "RED: chrP_altS alignment present (ALT seed was the sampled hit, as expected)"
 
 # =========================================================================
 # --- GREEN: projection enabled (default) ---
 echo "== GREEN: projection enabled (default) =="
-"$MINIBWA" map -c "$C" --outn=999 "$TMPD/ref.fa" "$TMPD/reads.fq" \
+"$MINIBWA" map -c "$C" --outn=999 --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" \
     2>/dev/null > "$TMPD/green.sam"
 
 green_hit=$(has_pos "$TMPD/green.sam" "$LIFT_POS1")
@@ -114,12 +114,18 @@ rev_bit=$(( green_flag & 0x10 ))
 ok "GREEN: chrP POS=$LIFT_POS1 is on the reverse strand (FLAG&0x10 set, folded_rev=blk_rev^alt_rev=1)"
 
 # The ALT twin chrP_altS must be present as a secondary (subordinate to chrP).
-alt_in_green=$(mawk '$1!~/^@/ && $3=="chrP_altS"{print "1"; exit}' "$TMPD/green.sam")
-[ "${alt_in_green:-0}" = "1" ] || fail "GREEN: chrP_altS secondary missing (ALT seed should still produce an ALT alignment)"
-ok "GREEN: chrP_altS present as secondary subordinate in the liftover group"
+# Assert the subordinate outcome, not just presence: secondary bit set,
+# supplementary bit clear, MAPQ 0.
+alt_in_green=$(awk '$1!~/^@/ && $3=="chrP_altS"{print $2, $5; exit}' "$TMPD/green.sam")
+[ -n "$alt_in_green" ] || fail "GREEN: chrP_altS secondary missing (ALT seed should still produce an ALT alignment)"
+alt_flag=${alt_in_green% *}; alt_mapq=${alt_in_green#* }
+[ $(( alt_flag & 0x100 )) -ne 0 ] || fail "GREEN: chrP_altS FLAG=$alt_flag lacks the secondary bit (0x100)"
+[ $(( alt_flag & 0x800 )) -eq 0 ] || fail "GREEN: chrP_altS FLAG=$alt_flag has the supplementary bit (0x800)"
+[ "$alt_mapq" = "0" ] || fail "GREEN: chrP_altS MAPQ=$alt_mapq, expected 0 for a subordinate twin"
+ok "GREEN: chrP_altS is a secondary (FLAG=$alt_flag), not supplementary, with MAPQ 0"
 
 # Determinism: chrP POS=LIFT_POS1 MAPQ is stable across runs.
-"$MINIBWA" map -c "$C" --outn=999 "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/green2.sam"
+"$MINIBWA" map -c "$C" --outn=999 --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null > "$TMPD/green2.sam"
 green2_mapq=$(mapq_at_pos "$TMPD/green2.sam" "$LIFT_POS1")
 [ "$green2_mapq" = "$green_mapq" ] \
     || fail "GREEN: chrP POS=$LIFT_POS1 MAPQ not deterministic (run1=$green_mapq run2=$green2_mapq)"

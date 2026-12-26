@@ -45,8 +45,11 @@ chrm_baseline() {
 	else set -- "$@" "$TMPD/base-ref.fa.gz" "$_r1"; fi
 
 	"$MINIBWA" index "$TMPD/base-ref.fa.gz" 2>/dev/null
-	"$MINIBWA" map "$@" 2>/dev/null | grep -v '^@PG' > "$TMPD/base-patched.sam"
-	"$MB_STOCK" map "$@" 2>/dev/null | grep -v '^@PG' > "$TMPD/base-stock.sam"
+	# Raw SAM first: in a pipeline the status would be the filter's, not the mapper's.
+	"$MINIBWA" map "$@" 2>/dev/null > "$TMPD/base-patched.raw" || fail "$_label -- this build's map exited nonzero"
+	"$MB_STOCK" map "$@" 2>/dev/null > "$TMPD/base-stock.raw" || fail "$_label -- MB_STOCK map exited nonzero"
+	awk '!/^@PG/' "$TMPD/base-patched.raw" > "$TMPD/base-patched.sam"
+	awk '!/^@PG/' "$TMPD/base-stock.raw" > "$TMPD/base-stock.sam"
 
 	[ -s "$TMPD/base-patched.sam" ] || fail "$_label -- empty output from this build"
 	[ -s "$TMPD/base-stock.sam" ]   || fail "$_label -- empty output from MB_STOCK"

@@ -19,7 +19,16 @@
 #include <string.h>
 
 #define FR_FASTQ_BUF_INIT (1u << 20)   /* 1 MiB; a record almost always fits */
-#define FR_FASTQ_READ_MAX (1u << 20)   /* cap a single byte-source read */
+/* Cap on a single byte-source read: the callback takes an int length. Refills
+ * fill all free space up to this cap, so a record that outgrows the buffer is
+ * re-scanned O(log n) times as the buffer doubles, not once per fixed-size read. */
+#define FR_FASTQ_READ_MAX (1u << 30)
+
+/* kseq's read-buffer size (KSTREAM_INIT2 in KSEQ_INIT2). kseq learns of EOF
+ * only from a short read, so when the input length is a multiple of this size
+ * it reaches EOF without knowing it, and a few boundary cases parse
+ * differently. Mirroring them keeps output byte-identical; see kseq_knows_eof. */
+#define FR_KSEQ_BUFSIZE 16384u
 
 /* scan_record return sentinel: the record is not yet fully buffered. */
 #define FR_UNDERRUN (-3)
@@ -31,6 +40,7 @@ struct fr_fastq {
     size_t cap, beg, end;          /* capacity, parse cursor, valid byte count */
     int    eof;                    /* byte source returned 0 */
     int    err;                    /* byte source returned -1 (decode error) */
+    unsigned long long total;      /* bytes read from the source so far */
     /* scratch for assembling multi-line seq/qual (allocation persists across
      * records; the used length is recomputed per record). */
     unsigned char *seq_scr;  size_t seq_scr_cap;
@@ -86,14 +96,28 @@ static int fr_refill(fr_fastq_t *p)
     int got = p->read_fn(p->ctx, p->buf + p->end, (int)want);
     if (got < 0) { p->err = 1; return -1; }
     if (got == 0) p->eof = 1;
-    else          p->end += (size_t)got;
+    else        { p->end += (size_t)got; p->total += (unsigned long long)got; }
     return got;
 }
 
-/* Append n bytes to a scratch buffer, growing as needed. */
+/* At EOF (p->eof set): would kseq, having consumed the same bytes, already know
+ * it is at EOF (ks->is_eof)? kseq sets is_eof only when a read returns fewer
+ * bytes than its buffer size. The byte source fills every read unless it hits
+ * EOF (gzread's contract), so kseq's last non-empty read was short exactly when
+ * the input length is not a multiple of FR_KSEQ_BUFSIZE. Otherwise kseq finds
+ * EOF only inside a later ks_getuntil2(), which then returns 0, not -1. */
+static inline int kseq_knows_eof(const fr_fastq_t *p)
+{
+    return p->total % FR_KSEQ_BUFSIZE != 0;
+}
+
+/* Append n bytes to a scratch buffer, growing as needed. A zero-length append
+ * (a blank first quality line) returns before the copy: the buffer may not be
+ * allocated yet, and memcpy to NULL is undefined even for zero bytes. */
 static void scr_put(unsigned char **bufp, size_t *capp, size_t *lenp,
                     const unsigned char *src, size_t n)
 {
+    if (n == 0) return;
     if (*lenp + n > *capp) {
         size_t ncap = *capp ? *capp : 256;
         while (ncap < *lenp + n) ncap *= 2;
@@ -104,13 +128,22 @@ static void scr_put(unsigned char **bufp, size_t *capp, size_t *lenp,
     *lenp += n;
 }
 
-/* Length of a line's content with a single trailing '\r' dropped, matching
- * kseq's KS_SEP_LINE rule: strip only when the copied run (which includes the
- * '\r') is longer than one byte. */
+/* Length of a header comment with a single trailing '\r' dropped, matching
+ * kseq's KS_SEP_LINE rule for a non-appending read: strip only when the copied
+ * run (which includes the '\r') is longer than one byte. */
 static size_t line_content_len(const unsigned char *s, size_t raw_len)
 {
     if (raw_len > 1 && s[raw_len - 1] == '\r') return raw_len - 1;
     return raw_len;
+}
+
+/* kseq's KS_SEP_LINE rule for an appending read (multi-line seq/qual): after a
+ * line is appended, one trailing '\r' is dropped when the *accumulated* field,
+ * not the current line, is longer than one byte. `acc` holds the field so far. */
+static size_t strip_acc_cr(const unsigned char *acc, size_t len)
+{
+    if (len > 1 && acc[len - 1] == '\r') return len - 1;
+    return len;
 }
 
 /* Index of the next '\n' in b[from..end), or `end` if none. memchr is the
@@ -125,7 +158,8 @@ static inline size_t find_nl(const unsigned char *b, size_t from, size_t end)
 /* Attempt to parse one record entirely out of the resident buffer.
  *   1           -> *rec filled, *new_beg = byte after the record
  *   0           -> clean EOF
- *   -2          -> malformed (matches kseq_read's -2)
+ *   -2          -> malformed (matches kseq_read's -2); *new_beg = byte after
+ *                  what kseq would have consumed, so the caller can resume
  *   FR_UNDERRUN -> the record is not fully buffered yet (caller refills) */
 static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
 {
@@ -139,6 +173,12 @@ static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
 
     const int is_fastq_marker = (b[p->beg] == '@');
     size_t i = p->beg + 1;        /* first byte after the header char */
+    /* kseq: a header char that is the last byte of the input is a clean EOF
+     * when kseq already knows it is at EOF (the name read returns -1). When it
+     * does not (input length a multiple of its buffer size), the name read
+     * discovers EOF and returns 0, so kseq yields an empty record; fall through
+     * and build that record. */
+    if (i >= end && p->eof && kseq_knows_eof(p)) { p->beg = end; return 0; }
 
     /* name: up to the first whitespace (kseq KS_SEP_SPACE). */
     size_t name_s = i;
@@ -161,7 +201,7 @@ static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
 
     /* seq: sequence lines (newlines stripped) until the next header or '+'. */
     size_t k = after_header;
-    size_t seq_s = after_header, seq_e = after_header;  /* single-line fast path */
+    size_t seq_s = after_header;  /* single-line fast path: field is b[seq_s, +seq_len) */
     size_t seq_len = 0; int seq_lines = 0;
     unsigned char term = 0;       /* 0 = EOF, else '>' '@' '+' */
     for (;;) {
@@ -172,18 +212,23 @@ static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
         size_t ls = k;
         k = find_nl(b, k, end);
         if (k >= end && !p->eof) return FR_UNDERRUN;
-        size_t clen = line_content_len(b + ls, k - ls);
-        if (seq_lines == 0) { seq_s = ls; seq_e = ls + clen; }
+        size_t raw = k - ls;
+        if (seq_lines == 0) { seq_s = ls; seq_len = raw; }
         else {
             if (seq_lines == 1) {                /* promote first line to scratch */
                 size_t l = 0;
-                scr_put(&p->seq_scr, &p->seq_scr_cap, &l, b + seq_s, seq_e - seq_s);
+                scr_put(&p->seq_scr, &p->seq_scr_cap, &l, b + seq_s, seq_len);
                 seq_len = l;
             }
-            scr_put(&p->seq_scr, &p->seq_scr_cap, &seq_len, b + ls, clen);
+            scr_put(&p->seq_scr, &p->seq_scr_cap, &seq_len, b + ls, raw);
         }
-        if (seq_lines == 0) seq_len = clen;
         seq_lines++;
+        /* kseq takes a line's first byte with ks_getc and the rest with an
+         * appending ks_getuntil2. When that first byte is the last byte of the
+         * input and kseq already knows it is at EOF, ks_getuntil2 returns -1
+         * before its '\r' rule runs; otherwise it discovers EOF and applies it. */
+        if (!(raw == 1 && k >= end && kseq_knows_eof(p)))
+            seq_len = strip_acc_cr(seq_lines == 1 ? b + seq_s : p->seq_scr, seq_len);
         if (k < end) k++;                        /* step past '\n' */
     }
 
@@ -205,38 +250,43 @@ static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
     /* skip the '+' separator line. */
     size_t pl = find_nl(b, k, end);
     if (pl >= end && !p->eof) return FR_UNDERRUN;
-    if (pl >= end) return -2;     /* '+' line with no newline and no quality */
+    if (pl >= end) {              /* '+' line with no newline and no quality */
+        *new_beg = end;           /* kseq has consumed the input to EOF */
+        return -2;
+    }
     size_t m = pl + 1;
 
     /* qual: quality lines accumulated until they reach the sequence length
      * (kseq reads at least one line, then stops once qual.l >= seq.l). */
-    size_t qual_s = m, qual_e = m, qual_len = 0; int qual_lines = 0;
+    size_t qual_s = m, qual_len = 0; int qual_lines = 0;
     for (;;) {
         if (m >= end) { if (p->eof) break; else return FR_UNDERRUN; }
         size_t ls = m;
         m = find_nl(b, m, end);
         if (m >= end && !p->eof) return FR_UNDERRUN;
-        size_t clen = line_content_len(b + ls, m - ls);
-        if (qual_lines == 0) { qual_s = ls; qual_e = ls + clen; }
+        size_t raw = m - ls;
+        if (qual_lines == 0) { qual_s = ls; qual_len = raw; }
         else {
             if (qual_lines == 1) {
                 size_t l = 0;
-                scr_put(&p->qual_scr, &p->qual_scr_cap, &l, b + qual_s, qual_e - qual_s);
+                scr_put(&p->qual_scr, &p->qual_scr_cap, &l, b + qual_s, qual_len);
                 qual_len = l;
             }
-            scr_put(&p->qual_scr, &p->qual_scr_cap, &qual_len, b + ls, clen);
+            scr_put(&p->qual_scr, &p->qual_scr_cap, &qual_len, b + ls, raw);
         }
-        if (qual_lines == 0) qual_len = clen;
         qual_lines++;
+        qual_len = strip_acc_cr(qual_lines == 1 ? b + qual_s : p->qual_scr, qual_len);
         if (m < end) m++;                        /* step past '\n' */
         if (qual_len >= seq_len) break;
     }
-    if (qual_len != seq_len) return -2;          /* kseq: seq.l != qual.l */
+    /* kseq: seq.l != qual.l. kseq has consumed the quality lines and resets
+     * last_char, so the next read resumes after them; do the same. */
+    *new_beg = m;
+    if (qual_len != seq_len) return -2;
 
     if (qual_lines <= 1) { rec->qual = (const char *)(b + qual_s); }
     else                 { rec->qual = (const char *)p->qual_scr; }
     rec->qual_l = qual_len;
-    *new_beg = m;
     return 1;
 }
 
@@ -246,7 +296,9 @@ int fr_fastq_next(fr_fastq_t *p, fr_fastq_rec_t *rec)
         size_t new_beg = p->beg;
         int r = scan_record(p, rec, &new_beg);
         if (r != FR_UNDERRUN) {
-            if (r == 1) p->beg = new_beg;
+            /* advance past a parsed record, and past a malformed one kseq would
+             * have consumed, so the next call resumes at the following record */
+            if (r == 1 || r == -2) p->beg = new_beg;
             return r;
         }
         if (fr_refill(p) < 0) return -2;         /* decode error: stop the batch */

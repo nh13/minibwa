@@ -1,12 +1,14 @@
 #!/bin/sh
-# Integration test for Hook C UNLIFTABLE-demotion path (pe.c mb_distinct_lifted_group).
+# Integration test: an unliftable ALT hit is reported as secondary.
 #
 # MECHANISM:
-#   mb_distinct_lifted_group() returns 0 when EITHER hit is unliftable (!pa.liftable
-#   || !pb.liftable), so it falls through to NORMAL chimeric demotion.  Only two
-#   LIFTABLE hits that are genuinely distinct primary groups get the "continue" skip.
-#   An unliftable is_alt hit is NOT a protected distinct group -- shielding it would
-#   preserve a spurious competitor and wrongly affect MAPQ.
+#   R2 matches chrHC and the part of chrHC_altU that no .alt block covers, so the
+#   ALT hit has no lifted placement and cannot join the chrHC hit's liftover
+#   group.  It covers the same read bases as the chrHC hit, so it must still end
+#   up secondary to it, not supplementary.
+#
+#   This fixture does not reach the PE demotion guard (pe.c
+#   mb_distinct_lifted_group); test-pe-spared.sh covers that guard.  See (2).
 #
 # FIXTURE (mkfixture-hookc.sh):
 #   chrHC        4000bp primary
@@ -23,10 +25,15 @@
 # WHAT IS PROVEN:
 #   (1) ex-place-check confirms the chrHC_altU hit is unliftable (liftable=0) --
 #       fails loudly if liftable=1 (wrong fixture; test proves nothing).
-#   (2) The unliftable ALT hit is demoted to secondary (0x100) -- NOT shielded.
-#       Would FAIL if mb_distinct_lifted_group returned 1 for unliftable hits,
-#       because the demotion "continue" would fire and the hit would stay as a
-#       supplementary (0x800) separate-group representative.
+#   (2) The unliftable ALT hit ends secondary (0x100), not supplementary.  This
+#       is integration coverage of the outcome, not of the guard: the hit is
+#       already secondary when the demotion loop runs (the chrHC hit covers the
+#       same read bases and outranks it on the tie), and the loop looks only at
+#       self-parented hits, so the guard never evaluates it.  Making
+#       mb_distinct_lifted_group return 1 for unliftable hits, or removing the
+#       guard, leaves this test green.  The guard is reached only by a
+#       self-parented hit other than the chosen endpoint's top-level hit (a
+#       split segment overlapping the endpoint); test-pe-spared.sh builds one.
 #   (3) The primary chrHC R2 hit is a proper-pair primary with MAPQ > 0.
 #   (4) chrM PE baseline: no .alt -> byte-identical across runs.
 #
@@ -65,7 +72,7 @@ cat "$TMPD/place.txt"
 echo "---------------------------------------------"
 
 # Extract liftable flag for the chrHC_altU hit (is_alt=1 line).
-alt_liftable=$(mawk '$2=="chrHC_altU"{
+alt_liftable=$(awk '$2=="chrHC_altU"{
     for(i=1;i<=NF;i++){
         if(index($i,"liftable=")==1){print substr($i,10); exit}
     }}' "$TMPD/place.txt")
@@ -75,7 +82,7 @@ alt_liftable=$(mawk '$2=="chrHC_altU"{
 ok "chrHC_altU ALT hit: liftable=0 confirmed (footprint in lift HOLE)"
 
 # Also confirm the primary chrHC hit IS liftable (sanity check).
-pri_liftable=$(mawk '$2=="chrHC"{
+pri_liftable=$(awk '$2=="chrHC"{
     for(i=1;i<=NF;i++){
         if(index($i,"liftable=")==1){print substr($i,10); exit}
     }}' "$TMPD/place.txt")
@@ -86,31 +93,32 @@ ok "chrHC primary hit: liftable=1 confirmed"
 # =========================================================================
 # (2)+(3) Run PE mapping and assert on flags/MAPQ.
 echo "[test-hookc] running PE minibwa mem ..."
-"$MINIBWA" map --outn=50 "$TMPD/fix/ref.fa" \
-    "$TMPD/fix/reads_1.fq" "$TMPD/fix/reads_2.fq" 2>/dev/null \
-    | mawk '$1 !~ /^@/' > "$TMPD/pe.sam"
+# Raw SAM first: in a pipeline the status would be awk's, not the mapper's.
+"$MINIBWA" map --outn=50 --alt "$TMPD/fix/ref.fa.alt" "$TMPD/fix/ref.fa" \
+    "$TMPD/fix/reads_1.fq" "$TMPD/fix/reads_2.fq" 2>/dev/null > "$TMPD/pe.raw.sam" \
+    || fail "PE minibwa map exited nonzero"
+awk '$1 !~ /^@/' "$TMPD/pe.raw.sam" > "$TMPD/pe.sam"
 [ -s "$TMPD/pe.sam" ] || fail "PE mapping produced no alignments"
 
 echo "----- r-hookc SAM records -----"
-mawk '$1=="r-hookc"{printf "%s flag=%d %s pos=%s mapq=%s\n",$1,$2,$3,$4,$5}' \
+awk '$1=="r-hookc"{printf "%s flag=%d %s pos=%s mapq=%s\n",$1,$2,$3,$4,$5}' \
     "$TMPD/pe.sam"
 echo "-------------------------------"
 
 # --- (2a) The unliftable ALT hit (chrHC_altU, last mate) must be secondary (0x100). ---
-# It is demoted because mb_distinct_lifted_group returns 0 for the unliftable hit,
-# so the chimeric demotion fires normally.
+# Reconciliation has already made it secondary (see (2) in the header); this
+# checks that nothing later in pairing promotes it back.
 alt_flag=$(flag_of "$TMPD/pe.sam" r-hookc chrHC_altU 101)
 [ -n "$alt_flag" ] || fail "no r-hookc record on chrHC_altU pos=101 (ALT hit absent)"
 [ "$(has_bit "$alt_flag" 256)" = "1" ] || \
-    fail "chrHC_altU pos=101 flag=$alt_flag NOT secondary (0x100): unliftable ALT hit was SHIELDED by Hook C (mb_distinct_lifted_group wrongly returned 1 for unliftable hit)"
-ok "chrHC_altU pos=101 (unliftable ALT hit) is secondary 0x100 (flag=$alt_flag): demoted normally, not shielded"
+    fail "chrHC_altU pos=101 flag=$alt_flag NOT secondary (0x100): the unliftable ALT hit was promoted to a separate placement"
+ok "chrHC_altU pos=101 (unliftable ALT hit) is secondary 0x100 (flag=$alt_flag)"
 
 # --- (2b) The unliftable ALT hit must NOT be supplementary (0x800). ---
-# If it were 0x800 it would mean it was kept as a separate-group representative --
-# that is the "shielded" failure mode (Hook C wrongly fired the continue).
+# 0x800 would mean it was kept as a separate split segment of the read.
 [ "$(has_bit "$alt_flag" 2048)" = "0" ] || \
-    fail "chrHC_altU pos=101 flag=$alt_flag is supplementary (0x800): unliftable ALT hit was treated as a distinct group (wrongly shielded)"
-ok "chrHC_altU pos=101 (unliftable ALT hit) is NOT supplementary: correctly NOT treated as a distinct group"
+    fail "chrHC_altU pos=101 flag=$alt_flag is supplementary (0x800): the unliftable ALT hit was kept as a separate placement"
+ok "chrHC_altU pos=101 (unliftable ALT hit) is NOT supplementary"
 
 # --- (3a) R2 primary (chrHC pos=701) must be a proper-pair primary with MAPQ > 0. ---
 r2_flag=$(flag_of "$TMPD/pe.sam" r-hookc chrHC 701)

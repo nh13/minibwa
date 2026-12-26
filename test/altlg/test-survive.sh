@@ -46,7 +46,7 @@ echo "[test-survive] indexing ..."
 
 # Map with -p 0.9 (high pri_ratio to drop the ~55bp chain) --outn=50
 echo "[test-survive] mapping with -p 0.9 --outn=50 ..."
-"$MINIBWA" map -p 0.9 --outn=50 "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null \
+"$MINIBWA" map -p 0.9 --outn=50 --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null \
     > "$TMPD/out.sam"
 
 echo "----- SAM output (-p 0.9 --outn=50) -----"
@@ -54,7 +54,7 @@ grep -v "^@" "$TMPD/out.sam"
 echo "----- end -----"
 
 # Primary alignment on chrP must always be present
-pri_present=$(mawk '$1=="r-survive" && $3=="chrP" && ($2+0 == 0) {found=1} END{print found+0}' \
+pri_present=$(awk '$1=="r-survive" && $3=="chrP" && ($2+0 == 0) {found=1} END{print found+0}' \
     "$TMPD/out.sam")
 if [ "$pri_present" != "1" ]; then
     fail "primary chrP alignment should always be present (got: $pri_present)"
@@ -63,7 +63,7 @@ ok "primary chrP alignment present (RNAME=chrP, FLAG=0)"
 
 # chrP_alt alignment must be PRESENT: the guard force-kept it.
 # (Without the guard, this fails: RED state.)
-alt_present=$(mawk '$1=="r-survive" && $3=="chrP_alt" {found=1} END{print found+0}' \
+alt_present=$(awk '$1=="r-survive" && $3=="chrP_alt" {found=1} END{print found+0}' \
     "$TMPD/out.sam")
 if [ "$alt_present" != "1" ]; then
     fail "chrP_alt alignment should survive (guard keeps it); got: absent [RED: guard not working]"
@@ -72,8 +72,8 @@ ok "chrP_alt alignment survived through guard (GREEN)"
 
 # Also verify the lifted placement of chrP_alt co-locates with the primary:
 # both map to chrP at approximately the same position.
-pri_pos=$(mawk '$1=="r-survive" && $3=="chrP" && ($2+0==0) {print $4}' "$TMPD/out.sam")
-alt_pos=$(mawk '$1=="r-survive" && $3=="chrP_alt" {print $4}' "$TMPD/out.sam" | head -1)
+pri_pos=$(awk '$1=="r-survive" && $3=="chrP" && ($2+0==0) {print $4}' "$TMPD/out.sam")
+alt_pos=$(awk '$1=="r-survive" && $3=="chrP_alt" {print $4}' "$TMPD/out.sam" | head -1)
 if [ -n "$pri_pos" ] && [ -n "$alt_pos" ]; then
     d=$(( alt_pos - pri_pos ))
     [ "$d" -lt 0 ] && d=$(( -d ))
@@ -87,14 +87,14 @@ fi
 # This proves the fixture geometry genuinely drives the twin below the
 # score-ratio/min-diff thresholds, so the GREEN assertion above is meaningful. ---
 echo "[test-survive] mapping with --dbg-no-alt-survive (guard ablated) ..."
-"$MINIBWA" map -p 0.9 --outn=50 --dbg-no-alt-survive "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null \
+"$MINIBWA" map -p 0.9 --outn=50 --dbg-no-alt-survive --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>/dev/null \
     > "$TMPD/out.red.sam"
 echo "----- SAM output (guard ablated) -----"
 grep -v "^@" "$TMPD/out.red.sam"
 echo "----- end -----"
-red_pri=$(mawk '$1=="r-survive" && $3=="chrP" && ($2+0==0) {found=1} END{print found+0}' "$TMPD/out.red.sam")
+red_pri=$(awk '$1=="r-survive" && $3=="chrP" && ($2+0==0) {found=1} END{print found+0}' "$TMPD/out.red.sam")
 [ "$red_pri" = "1" ] || fail "(RED) primary chrP alignment should still be present with the guard ablated"
-red_alt=$(mawk '$1=="r-survive" && $3=="chrP_alt" {found=1} END{print found+0}' "$TMPD/out.red.sam")
+red_alt=$(awk '$1=="r-survive" && $3=="chrP_alt" {found=1} END{print found+0}' "$TMPD/out.red.sam")
 if [ "$red_alt" != "0" ]; then
     fail "(RED) chrP_alt should be DROPPED with the guard ablated, but it survived; the fixture is not exercising the guard's drop path"
 fi

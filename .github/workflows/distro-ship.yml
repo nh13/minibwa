@@ -52,6 +52,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - name: Check the PR body describes this head
+        # distro-sync pushes dist-next before it rewrites the PR body, so for a
+        # while (or for good, if the edit fails) the body lists the features and
+        # shas of the previous candidate under the new head. The maintainer
+        # reviews the body, so ship only the commit the body names: the sync
+        # writes `<!-- candidate: <sha> -->`, and anything but exactly one
+        # marker equal to the labelled head is refused. Body and head both come
+        # from the event payload, i.e. as they were when the label was added.
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          MARKS=$(printf '%s\n' "$PR_BODY" | tr -d '\r' \
+                  | sed -nE 's/^<!-- candidate: ([0-9a-f]{40}) -->$/\1/p')
+          N=$(printf '%s' "$MARKS" | grep -c . || true)
+          if [ "$N" -ne 1 ]; then
+            echo "::error::the PR body records $N candidate markers, expected exactly 1;" \
+                 "it cannot be matched to head ${HEAD_SHA:0:7}. Not shipping. Wait for the" \
+                 "next distro-sync to rewrite the body, or dispatch it again, then re-add the ship label." >&2
+            exit 1
+          fi
+          if [ "$MARKS" != "$HEAD_SHA" ]; then
+            echo "::error::the PR body describes candidate ${MARKS:0:7}, but the PR head is" \
+                 "${HEAD_SHA:0:7}: the body is stale. Not shipping. Wait for the next distro-sync" \
+                 "to rewrite the body, or dispatch it again, then re-add the ship label." >&2
+            exit 1
+          fi
+          echo "PR body describes head ${HEAD_SHA:0:7}"
       - name: Force-update dist
         # Pin to the exact commit the PR was labelled on, not whatever
         # dist-next happens to point at by the time this job runs -- a sync

@@ -108,5 +108,6 @@ def repo(tmp_path: Path) -> Path:
     run(path, "init", "-q", "-b", "master")
     run(path, "config", "user.email", "test@example.com")
     run(path, "config", "user.name", "Test")
+    run(path, "config", "maintenance.auto", "false")  # else commits leave a `rerere gc` running
     commit_file(path, "src.c", "line1\nline2\n", "base")
     return path

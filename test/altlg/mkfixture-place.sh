@@ -35,7 +35,7 @@ L=${#S}
 
 # --- contigs ---
 printf '>chrP\n%s\n' "$S" > "$d/ref.fa"
-ALT=$(printf '%s' "$S" | mawk '{print substr($0,1,300) "GGGGG" substr($0,301)}')   # 5bp insertion at 300
+ALT=$(printf '%s' "$S" | awk '{print substr($0,1,300) "GGGGG" substr($0,301)}')   # 5bp insertion at 300
 printf '>chrP_alt\n%s\n' "$ALT" >> "$d/ref.fa"
 # chrR_alt = revcomp of chrP[250,450) (1-based cut 251..450)
 WIN=$(printf '%s' "$S" | cut -c251-450)
@@ -73,7 +73,7 @@ emit hole-end "$HOLE"
 
 # small (<=tol) read-vs-ALT indel twin: chrP read with a 3bp deletion at offset 60
 # relative to chrP_alt's content; placement absorbs it and it still groups (~chrP 120)
-TW=$(printf '%s' "$S" | mawk -v s=121 -v e=270 '{x=substr($0,s,e-s+1); print substr(x,1,60) substr(x,64)}')
+TW=$(printf '%s' "$S" | awk -v s=121 -v e=270 '{x=substr($0,s,e-s+1); print substr(x,1,60) substr(x,64)}')
 emit twin-indel "$TW"
 
 echo "fixture: L=$L  chrP_alt(+5I@300)  chrR_alt(rev of chrP[250,450))" >&2

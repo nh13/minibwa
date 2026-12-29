@@ -45,6 +45,13 @@ typedef struct {
  * (compile-optional: requires MB_HAVE_B2). */
 int mb_regime_discover(const char *prefix, int is_meth, int b2_available, mb_regime_t *out, int max);
 
+#ifdef MB_HAVE_B2
+/* Is `fn` a regular file that l2b_load would accept? If so, stores its size in
+ * *size and returns 1; otherwise returns 0. The cp_occ RAM estimate and loader
+ * share this test, so they agree on whether the reference is rebuilt. */
+int mb_l2b_loadable(const char *fn, uint64_t *size);
+#endif
+
 /* Detect the usable memory budget: min(host available, cgroup limit,
  * user_cap_bytes). A zero cap/limit/host value means "no such constraint"
  * and is ignored when computing the min. Pass 0 for user_cap_bytes to

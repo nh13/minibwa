@@ -47,6 +47,7 @@ ifeq ($(ARCH), x86_64)
 else
 	EXTD2_OBJS= ksw2_extd2_dispatch.o ksw2_extd2_ref.o
 endif
+
 # ===================== B2: compile-optional cp_occ seeding backend =========
 # `make B2=1` links b2idx.o (minibwa's seeding leaves re-expressed over
 # bwa-mem2/bwa-mem3's cp_occ FM-index) against a pre-built bwa-mem3 libbwa.a.
@@ -59,10 +60,13 @@ endif
 LINK       = $(CC)
 LINK_FLAGS = $(CFLAGS)
 B2OBJS     =
+B3_DEPS    =
 B3_LDLIBS  =
 ifeq ($(B2),1)
 	override CPPFLAGS += -DMB_HAVE_B2
-	CXX ?= c++
+	# b2idx.o compiles and the B2 link runs with $(CXX), make's built-in C++
+	# compiler unless overridden (`make B2=1 CXX=...`); use the one that built
+	# libbwa.a.
 	BWAMEM3_DIR ?= ../bwa-mem3/main
 # Fail fast with a clear message rather than an obscure -I / missing-libbwa.a
 # error deep in the build. Only evaluated under B2=1, so a stock `make` is
@@ -81,7 +85,10 @@ endif
 		                -D__SSE__=1 -D__SSE2__=1 -D__SSE3__=1 -D__SSSE3__=1 \
 		                -D__SSE4_1__=1 -D__SSE4_2__=1 -I$(BWAMEM3_DIR)/ext/sse2neon
 	else
-		B3_ARCH_FLAGS =
+		# b2idx.cpp's occ leaf uses __builtin_popcountl, which is a software
+		# popcount unless the hardware instruction is enabled; minibwa already
+		# requires these on x86_64 (see CFLAGS above).
+		B3_ARCH_FLAGS = -msse4.2 -mpopcnt
 	endif
 	# libbwa.a's FMI_search.o references libsais_build_fm_index(), which in
 	# turn needs libsais{,64}_gsa_omp -- present in bwa-mem3's own libsais.o /
@@ -110,8 +117,10 @@ endif
 	# this, so it isn't in the prototype's Makefile. Use the vendored static
 	# archive bwa-mem3 itself builds (ext/zlib-ng/build/libz-ng.a).
 	B3_ZLIBNG = $(BWAMEM3_DIR)/ext/zlib-ng/build/libz-ng.a
-	B3_LDLIBS = $(BWAMEM3_DIR)/libbwa.a $(BWAMEM3_DIR)/ext/htslib/libhts.a $(B3_LIBSAIS) \
-	            $(B3_ZLIBNG) $(B3_OMP) $(B3_FRAMEWORKS) $(B3_EXTRA)
+	# The file inputs are split out as B3_DEPS so they are also prerequisites
+	# of minibwa: rebuilding any of them in bwa-mem3 forces a relink.
+	B3_DEPS   = $(BWAMEM3_DIR)/libbwa.a $(BWAMEM3_DIR)/ext/htslib/libhts.a $(B3_LIBSAIS) $(B3_ZLIBNG)
+	B3_LDLIBS = $(B3_DEPS) $(B3_OMP) $(B3_FRAMEWORKS) $(B3_EXTRA)
 	B2OBJS = b2idx.o
 	LINK       = $(CXX)
 	# Intentionally empty (native builds use LINK_FLAGS = $(CFLAGS)): under B2=1
@@ -136,20 +145,29 @@ endif
 # no sa*-b2 regime). Record the current mode in a stamp file, rewritten only
 # when the mode actually changes; every $(CPPFLAGS) object depends on it, so a
 # mode flip refreshes the stamp's mtime and forces those objects to recompile.
+# A B2 mode also records the canonical BWAMEM3_DIR: l2bit.o and b2idx.o compile
+# against its headers, so pointing at another bwa-mem3 checkout must recompile
+# them rather than link objects built against checkout A with libbwa.a from B.
 # force_build_mode is the first target rule in the file; without an explicit
 # default goal, GNU make would otherwise silently adopt it as the thing a
 # bare `make`/`make B2=1` builds instead of `all`.
 .DEFAULT_GOAL := all
-BUILD_MODE := $(if $(filter 1,$(B2)),b2,native)
+BUILD_MODE := $(if $(filter 1,$(B2)),b2:$(abspath $(BWAMEM3_DIR)),native)
 .PHONY: force_build_mode
 force_build_mode:
 .build-mode: force_build_mode
 	@[ "$$(cat $@ 2>/dev/null)" = "$(BUILD_MODE)" ] || echo "$(BUILD_MODE)" > $@
-$(LOBJS) $(AOBJS) main.o: .build-mode
+$(LOBJS) $(AOBJS) $(B2OBJS) main.o: .build-mode
+ifeq ($(B2),1)
+l2bit.o: $(BWAMEM3_DIR)/src/bntseq.h # l2b_from_bns, compiled only under MB_HAVE_B2
+# bwa-mem3 builds these; the empty recipe stops make's .c.o rule from
+# "updating" bwa-mem3's libsais{,64}.o in place with this Makefile's flags.
+$(B3_DEPS): ;
+endif
 # ===========================================================================
 
 .SUFFIXES:.c .o
-.PHONY:all clean depend test
+.PHONY:all clean depend test-b2 test-b2-exceptions test-b2-reference test
 
 .c.o:
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) $(INCLUDES) $< -o $@
@@ -169,7 +187,8 @@ ksw2_extd2_avx2.o:ksw2_extd2_wide.c ksw2_wide_simd.h ksw2.h
 ksw2_extd2_avx512.o:ksw2_extd2_wide.c ksw2_wide_simd.h ksw2.h
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) $(INCLUDES) -mavx512bw -Dksw_extd2_sse=ksw_extd2_avx512 ksw2_extd2_wide.c -o $@
 endif
-b2idx.o:b2idx.cpp b2idx.h bwt.h kalloc.h $(BWAMEM3_DIR)/src/fmi_seed_api.h $(BWAMEM3_DIR)/src/bntseq.h
+
+b2idx.o:b2idx.cpp b2idx.h bwt.h l2bit.h kalloc.h $(BWAMEM3_DIR)/src/fmi_seed_api.h $(BWAMEM3_DIR)/src/bntseq.h
 		$(CXX) -c -std=c++14 -O3 -g -Wall $(B3_ARCH_FLAGS) -I$(BWAMEM3_DIR)/src -I. $< -o $@
 
 mimalloc.o:
@@ -178,34 +197,83 @@ mimalloc.o:
 libminibwa.a:$(LOBJS)
 		$(AR) -csru $@ $(LOBJS)
 
-minibwa:libminibwa.a $(MALLOC_O) $(AOBJS) $(B2OBJS) main.o
-		# $(LIBS) (-lz ...) MUST follow $(B3_LDLIBS): static libhts.a in there needs zlib
-		# resolved after it, or the B2 link fails on undefined zlib symbols. Native builds
-		# have an empty $(B3_LDLIBS), so this is just $(LIBS) at the end as before.
+# $(LIBS) (-lz ...) MUST follow $(B3_LDLIBS): static libhts.a in there needs zlib
+# resolved after it, or the B2 link fails on undefined zlib symbols. Native builds
+# have an empty $(B3_LDLIBS), so this is just $(LIBS) at the end as before.
+minibwa:libminibwa.a $(MALLOC_O) $(AOBJS) $(B2OBJS) $(B3_DEPS) main.o
 		$(LINK) $(LINK_FLAGS) $(LDFLAGS) $(MALLOC_O) $(AOBJS) $(B2OBJS) main.o -o $@ -L. -lminibwa $(B3_LDLIBS) $(LIBS)
+
+# cp_occ backend tests (test/b2-regime.sh): need a B2 build and the bwa-mem3
+# executable that matches its libbwa.a. Under B2=1 a BWAMEM3_DIR without
+# libbwa.a is already refused when the Makefile is read. The minibwa prerequisite
+# is declared only under B2=1, so a wrong-mode call fails before it can relink
+# minibwa or flip .build-mode.
+ifneq ($(B2),1)
+test-b2 test-b2-exceptions test-b2-reference:
+		@echo "test-b2 needs a cp_occ build: make test-b2 B2=1 BWAMEM3_DIR=<bwa-mem3 checkout>" >&2; exit 1
+else
+test-b2:minibwa test-b2-exceptions test-b2-reference
+		@[ -x "$(BWAMEM3_DIR)/bwa-mem3" ] || { echo "test-b2: no bwa-mem3 executable in BWAMEM3_DIR ($(BWAMEM3_DIR)); build it there first" >&2; exit 1; }
+		MINIBWA=./minibwa BWAMEM3="$(BWAMEM3_DIR)/bwa-mem3" sh test/b2-regime.sh
+
+# Rename only the BNS lifetime calls in the test object, so the helper can
+# verify cleanup after throwing without replacing bwa-mem3's real loader, and
+# l2bit.c's allocator calls, so it can fail them and count what is left.
+test-b2-exceptions:minibwa
+		@set -eu; work=$$(mktemp -d "$${TMPDIR:-/tmp}/minibwa-b2-exceptions.XXXXXX"); \
+		trap 'rm -rf "$$work"' EXIT; \
+		$(CXX) -c -std=c++14 -O3 -g -Wall $(B3_ARCH_FLAGS) -I$(BWAMEM3_DIR)/src -I. \
+			-Dbns_restore=mb_test_bns_restore -Dbns_destroy=mb_test_bns_destroy b2idx.cpp -o "$$work/b2idx.o"; \
+		$(CC) -c $(CFLAGS) $(CPPFLAGS) $(INCLUDES) -Dmalloc=mb_test_malloc -Dcalloc=mb_test_calloc \
+			-Drealloc=mb_test_realloc -Dfree=mb_test_free l2bit.c -o "$$work/l2bit.o"; \
+		$(CXX) -std=c++14 -O3 -g -Wall $(LDFLAGS) -I$(BWAMEM3_DIR)/src -I. test/b2-exceptions.cpp \
+			"$$work/b2idx.o" "$$work/l2bit.o" -L. -lminibwa $(B3_LDLIBS) $(LIBS) -o "$$work/check-exceptions"; \
+		MINIBWA=./minibwa BWAMEM3="$(BWAMEM3_DIR)/bwa-mem3" CHECK_EXCEPTIONS="$$work/check-exceptions" sh test/b2-exceptions.sh
+
+# Generated chunk-boundary, loader, same-FASTA ambiguity, FM-index probe and
+# .ann coordinate checks.
+test-b2-reference:minibwa
+		@set -eu; work=$$(mktemp -d "$${TMPDIR:-/tmp}/minibwa-b2-reference-build.XXXXXX"); \
+		trap 'rm -rf "$$work"' EXIT; \
+		$(CXX) -std=c++14 -O3 -g -Wall $(LDFLAGS) -I. test/b2-reference.cpp b2idx.o \
+			-L. -lminibwa $(B3_LDLIBS) $(LIBS) -o "$$work/check-reference"; \
+		MINIBWA=./minibwa BWAMEM3="$(BWAMEM3_DIR)/bwa-mem3" CHECK_REFERENCE="$$work/check-reference" sh test/b2-reference.sh
+endif
 
 # Run the ALT liftover-group suite. Each script builds its own fixtures, but several
 # drive the api-test helpers, which live in their own Makefile and are not part of `all`
 # -- without them those scripts fail on a fresh checkout. Set MB_STOCK to a stock
 # minibwa to enable the no-.alt byte-identity comparisons; they are skipped without it.
+# The scripts also need awk (the SAM assertions) and python3 (the fixture generators).
+# Each script is syntax-checked first: sh runs a script up to a syntax error and can
+# still exit 0.
 test:minibwa
-		$(MAKE) -C api-test
+		@for t in awk python3; do \
+			command -v $$t >/dev/null 2>&1 || { echo "ERROR: 'make test' needs $$t on PATH" >&2; exit 1; }; \
+		done
+		$(MAKE) -C api-test asan=$(asan)
 		@if [ -z "$$MB_STOCK" ]; then \
 			echo "NOTE: MB_STOCK unset -> the no-.alt byte-identity-vs-stock comparisons are SKIPPED."; \
 			echo "      Set MB_STOCK=<path to a stock minibwa> to exercise that invariant."; \
 		fi
-		@fail=0; for t in test/altlg/test-*.sh; do \
+		@d=$$(mktemp -d) || exit 1; fail=0; \
+		for t in test/altlg/test-*.sh; do \
 			printf '%s: ' "$$t"; \
-			if sh "$$t" > /tmp/altlg-log.$$$$ 2>&1; then echo PASS; \
-			else echo FAIL; cat /tmp/altlg-log.$$$$; fail=1; fi; \
-			rm -f /tmp/altlg-log.$$$$; \
-		done; exit $$fail
+			if sh -n "$$t" > "$$d/log" 2>&1 && sh "$$t" > "$$d/log" 2>&1; then echo PASS; \
+			else echo FAIL; cat "$$d/log"; fail=1; fi; \
+			rm -f "$$d/log"; \
+		done; rm -rf "$$d"; exit $$fail
 
 clean:
 		rm -fr *.o a.out $(PROG) *~ *.a *.dSYM .build-mode
 
 depend:
 		(LC_ALL=C; export LC_ALL; makedepend -Y -- $(CFLAGS) $(DFLAGS) -- *.c *.cpp)
+
+# Headers the makedepend block below does not list (it predates them):
+# b2idx.h is included under MB_HAVE_B2, regime.h unconditionally.
+seed.o map-algo.o regime.o:b2idx.h l2bit.h
+map-algo.o map-main.o regime.o:regime.h
 
 # DO NOT DELETE
 
@@ -226,7 +294,7 @@ kommon.o: kommon.h
 ksw2_extz2_sse.o: ksw2.h
 ksw2_ll_sse.o: ksw2.h
 kthread.o: kthread.h
-l2bit.o: kommon.h l2bit.h kseq.h
+l2bit.o: kommon.h l2bit.h md5.h kseq.h
 lchain.o: mbpriv.h minibwa.h l2bit.h bwt.h kommon.h bseq.h kalloc.h ksort.h
 libsais.o: libsais.h
 libsais64.o: libsais.h libsais64.h

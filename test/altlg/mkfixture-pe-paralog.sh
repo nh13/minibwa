@@ -14,11 +14,11 @@
 # query spans but DIFFERENT lifted groups.  The other mate (R2) is unique and
 # anchors the proper pair near COPY1.  A block of filler pairs establishes pestat.
 #
-#   BEFORE Hook C: :526 demotes the COPY2/altB-group hit under the COPY1 pair-hit
-#                  (query spans fully overlap) => groups merge => the read looks
-#                  uniquely placed => MAPQ inflated.
-#   AFTER  Hook C: the cross-group demotion is skipped => COPY2 stays a distinct
-#                  competing locus => R1 remains a low-MAPQ multi-mapper.
+# COPY2 overlaps COPY1 on the whole read, so it is already secondary (parented
+# under COPY1's top-level hit) when the demotion loop runs; the loop looks only
+# at self-parented hits, so the Hook C guard is not reached here.  test-pe.sh
+# checks the outcome (COPY2 secondary, no SA) and stays green with the guard
+# removed.
 set -eu
 d="$1"; mkdir -p "$d"
 

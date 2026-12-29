@@ -1,8 +1,12 @@
+#define _DEFAULT_SOURCE // expose lstat() under -std=c99 (glibc >= 2.19)
+#define _BSD_SOURCE     // ditto on older glibc (e.g. CentOS 7 / glibc 2.17)
 #include <stdio.h>
 #include <assert.h>
 #include <stdlib.h>
 #include <ctype.h>
 #include <errno.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <zlib.h>
 #include "kommon.h"
 #include "mbpriv.h"
@@ -13,6 +17,8 @@
 #include "kseq.h"
 #include "regime.h"
 KSTREAM_INIT(gzFile, gzread, 0x10000)
+
+#define MB_MAX_PEN_CLIP 32767 // upper bound for -L
 
 typedef struct {
 	int32_t n_fp, n_threads;
@@ -453,7 +459,7 @@ static int usage_map(FILE *fp, const mb_opt_t *opt)
 	fprintf(fp, "    -O INT1[,INT2]   gap open penalty [%d,%d]\n", opt->q, opt->q2);
 	fprintf(fp, "    -E INT1[,INT2]   gap extension penalty [%d,%d]\n", opt->e, opt->e2);
 	fprintf(fp, "    -s INT           suppress alignment with DP score lower than INT*{-A} [%d]\n", opt->min_dp_max);
-	fprintf(fp, "    -L INT[,INT]     5'/3' soft-clip penalty (extend through noisy ends if `mqe + end_bonus + L >= max`) [%d,%d]\n", opt->pen_clip5, opt->pen_clip3);
+	fprintf(fp, "    -L INT[,INT]     5'/3' soft-clip penalty (extend through noisy ends if `mqe + end_bonus + L > max`) [%d,%d]\n", opt->pen_clip5, opt->pen_clip3);
 	fprintf(fp, "  Paired-end:\n");
 	fprintf(fp, "    -P               skip pairing and mate rescue\n");
 	fprintf(fp, "    --rescue=INT     mate rescue for up to INT candidates; 0 to skip rescue [%d]\n", opt->max_rescue);
@@ -465,9 +471,10 @@ static int usage_map(FILE *fp, const mb_opt_t *opt)
 	fprintf(fp, "    --outn=NUM       output up to {NUM,-N} secondary alignments [0]\n");
 	fprintf(fp, "    --outs=FLOAT     output a secondary hit if score at least FLOAT*bestScore [%g]\n", opt->out_s);
 	fprintf(fp, "    --xa=NUM         if <=NUM hits with score >%g%% of the best hit, output them to XA [%d]\n", opt->out_s*100.0, opt->xa_max);
-	fprintf(fp, "    --no-alt         ignore <idx>.alt; align as if no ALT file exists\n");
-	fprintf(fp, "    --alt FILE       path to the .alt file (default: auto-detected <idx>.alt)\n");
-	fprintf(fp, "    --alt-records    emit ALT-contig alignments with full SEQ\n");
+	fprintf(fp, "    --alt FILE       turn on ALT-aware mapping with this .alt file [off]; it must\n");
+	fprintf(fp, "                     match the index (contig names, lengths and any @SQ M5)\n");
+	fprintf(fp, "    --no-alt         ignore --alt; align as if no ALT file exists\n");
+	fprintf(fp, "    --alt-records    emit every retained ALT-contig alignment (in SAM, with full SEQ)\n");
 	fprintf(fp, "    --alt-lift-tol INT  bp tolerance for grouping ALT twins by lifted locus [%d]\n", MB_LIFT_TOL);
 	fprintf(fp, "    -y               copy FASTA/Q comments to output\n");
 	fprintf(fp, "    -Y               use soft clipping for supplementary alignments\n");
@@ -478,6 +485,10 @@ static int usage_map(FILE *fp, const mb_opt_t *opt)
 	fprintf(fp, "    --index-regime=STR  force a specific on-disk SA regime (e.g. sa8, sa16) []\n");
 	fprintf(fp, "    --index-mem=NUM  cap the memory budget used to auto-select an SA regime []\n");
 	fprintf(fp, "    --list-regimes   list the SA regimes available in <in.idx> and exit\n");
+#ifdef MB_HAVE_B2
+	fprintf(fp, "                     cp_occ regimes (sa*-b2, from a bwa-mem3 index at the same prefix) are opt-in:\n");
+	fprintf(fp, "                     auto-selection never picks one; name it with --index-regime, and use -x sr\n");
+#endif
 	fprintf(fp, "    --version        print version number\n");
 	fprintf(fp, "    --help           print this help message\n");
 	return fp == stdout? 0 : 1;
@@ -553,12 +564,14 @@ static int32_t parse_meth_tags(const char *spec)
 	}
 	return is_excl? (MB_METH_TAG_ALL & ~mask) : mask;
 }
+
 /* `mem`'s own long options: exactly the knobs it implements. Sharing map's
  * table instead would make `mem` PARSE every option map has while handling only
- * these, so one it has no arm for -- --meth, --mmap, --outn, --eqx, --hic --
- * would be accepted and silently dropped, and `mem --meth` would run without
- * methylation and say nothing. Codes are shared with long_options[] so the two
- * parsers cannot drift on what a number means. */
+ * these, so one it has no arm for -- --outn, --xa, --rescue, --adap -- would take
+ * the next word as its argument and then be dropped. Stock `mem` knows no long
+ * option and ignores only the switch itself, so `--outn 5` would map differently.
+ * Codes are shared with long_options[] so the two parsers cannot drift on what a
+ * number means. */
 static ko_longopt_t mem_long_options[] = {
 	{ "alt",          ko_required_argument, 316 },
 	{ "no-alt",       ko_no_argument,       319 },
@@ -583,29 +596,92 @@ static void set_ins_size(mb_opt_t *opt, const char *arg)
 	opt->flag |= MB_F_PE_PREDEF;
 }
 
-/* Resolve the .alt for a loaded index, shared by `map` and `mem` so their ALT
- * surface stays consistent.  Returns 0 on success, 1 on a hard error (an
- * explicitly-named --alt that will not load).  --no-alt loads nothing, leaving
- * every ALT code path inert.  Emits a warning when --alt is overridden by
- * --no-alt, and when an explicitly-named --alt yields zero usable records. */
+// Validate a --max-sub-occ/--min-sub-occ value: a whole decimal number in [0, max_val].
+// main_map() runs this in its first option pass, so the atoi() that later stores the
+// value only ever sees a checked number.
+static int check_sub_occ(const char *arg, const char *name, long max_val)
+{
+	char *end;
+	long v;
+	errno = 0;
+	v = strtol(arg, &end, 10);
+	if (end == arg || *end != '\0' || errno == ERANGE || v < 0 || v > max_val) {
+		fprintf(stderr, "[ERROR] %s must be an integer between 0 and %ld; got '%s'\n", name, max_val, arg);
+		return -1;
+	}
+	return 0;
+}
+
+/* Parse --alt-lift-tol, shared by `map` and `mem`.  Accepts a non-negative
+ * decimal integer that fits in int32_t; rejects an empty string, trailing
+ * characters (e.g. "10bp") and out-of-range values rather than silently reading
+ * them as some other tolerance.  Returns 0 and sets *tol on success, 1 (after
+ * printing an error) otherwise. */
+static int mb_parse_lift_tol(const char *arg, int32_t *tol)
+{
+	char *end;
+	long v;
+	errno = 0;
+	v = strtol(arg, &end, 10);
+	if (end == arg || *end != '\0' || errno == ERANGE || v < 0 || v > INT32_MAX) {
+		fprintf(stderr, "[ERROR] invalid --alt-lift-tol '%s': expected a non-negative integer\n", arg);
+		return 1;
+	}
+	*tol = (int32_t)v;
+	return 0;
+}
+
+/* ketopt hands an ALT switch the text after "--switch=" in o->arg though the
+ * switch takes no argument.  Ignoring it would read "--no-alt=false" as
+ * --no-alt, so refuse it.  Returns 0 if there is no argument, 1 after printing
+ * an error otherwise. */
+static int mb_alt_noarg(const ketopt_t *o, const ko_longopt_t *longopts)
+{
+	if (o->arg == 0) return 0;
+	fprintf(stderr, "[ERROR] option '--%s' takes no argument\n", longopts[o->longidx].name);
+	return 1;
+}
+
+/* Load the .alt named by --alt, shared by `map` and `mem` so their ALT surface
+ * stays consistent.  ALT mode is opt-in: without --alt nothing is loaded, even
+ * when <prefix>.alt sits beside the index, and the output is that of a
+ * reference with no .alt.  That adjacent file gets a warning, so a run that
+ * used to pick it up does not lose ALT mode without a word.  --no-alt overrides
+ * --alt.  Returns 0 on success, 1 on a hard error: an --alt that will not load,
+ * or one made against a different reference than the index. */
 static int mb_load_alt(mb_idx_t *idx, const char *prefix, const char *alt_fn, int no_alt)
 {
+	int nr;
 	if (no_alt) {
 		if (alt_fn)
 			fprintf(stderr, "[W::%s] --alt '%s' is ignored because --no-alt was also given\n", __func__, alt_fn);
 		return 0;
 	}
-	if (alt_fn) { /* explicitly named: failure to load is a user error */
-		int nr = mb_idx_set_alt(idx, alt_fn);
-		if (nr < 0) {
-			fprintf(stderr, "[ERROR] failed to load the ALT file '%s'\n", alt_fn);
-			return 1;
-		}
-		if (nr == 0)
-			fprintf(stderr, "[W::%s] --alt '%s' loaded 0 usable ALT records; running as if without a .alt\n", __func__, alt_fn);
-	} else { /* auto: an absent adjacent .alt is the normal case, not an error */
-		mb_idx_set_alt_auto(idx, prefix);
+	if (alt_fn == 0) {
+		struct stat st;
+		size_t l_fn = strlen(prefix) + 5;
+		char *fn = kom_calloc(char, l_fn);
+		if (fn == 0) return 0; /* this only decides whether to warn */
+		snprintf(fn, l_fn, "%s.alt", prefix);
+		/* lstat(), not stat(): a dangling link is still a file someone put there */
+		if (lstat(fn, &st) == 0 && kom_verbose >= 2)
+			fprintf(stderr, "[W::%s] '%s' is not loaded: ALT-aware mapping needs --alt\n", __func__, fn);
+		free(fn);
+		return 0;
 	}
+	nr = mb_idx_set_alt(idx, alt_fn);
+	if (nr == -2) {
+		fprintf(stderr, "[ERROR] the ALT file '%s' does not match the index '%s'\n", alt_fn, prefix);
+		return 1;
+	} else if (nr == -3) {
+		fprintf(stderr, "[ERROR] the ALT file '%s' is not valid\n", alt_fn);
+		return 1;
+	} else if (nr < 0) {
+		fprintf(stderr, "[ERROR] failed to load the ALT file '%s'\n", alt_fn);
+		return 1;
+	}
+	if (nr == 0)
+		fprintf(stderr, "[W::%s] --alt '%s' loaded 0 usable ALT records; running as if without a .alt\n", __func__, alt_fn);
 	return 0;
 }
 
@@ -619,6 +695,7 @@ int main_map(int argc, char *argv[])
 	const char *forced_regime = 0;
 	uint64_t index_mem_cap = 0;
 	int list_regimes = 0;
+	int is_hic = 0;
 	const char *alt_fn = 0;
 	int32_t no_alt = 0;
 	ketopt_t o = KETOPT_INIT;
@@ -637,6 +714,10 @@ int main_map(int argc, char *argv[])
 		} else if (c == '?') {
 			fprintf(stderr, "[ERROR] unknown option in \"%s\"\n", argv[o.erri]);
 			return 1;
+		} else if (c == 320) { // --max-sub-occ; below INT32_MAX as Pass-2 asks the batch seeder for size+1 occurrences in an int32_t
+			if (check_sub_occ(o.arg, "--max-sub-occ", INT32_MAX - 1) < 0) return 1;
+		} else if (c == 321) { // --min-sub-occ
+			if (check_sub_occ(o.arg, "--min-sub-occ", INT32_MAX) < 0) return 1;
 		}
 	}
 	o = KETOPT_INIT;
@@ -662,8 +743,22 @@ int main_map(int argc, char *argv[])
 		else if (c == 'P') mo.flag |= MB_F_NO_PAIRING;
 		else if (c == 's') mo.min_dp_max = atoi(o.arg);
 		else if (c == 'L') {
-			mo.pen_clip5 = mo.pen_clip3 = strtol(o.arg, &s, 10);
-			if (*s == ',') mo.pen_clip3 = strtol(s + 1, &s, 10);
+			long l5, l3;
+			char *s0;
+			int bad;
+			l5 = l3 = strtol(o.arg, &s, 10);
+			bad = (s == o.arg);
+			if (*s == ',') {
+				s0 = s + 1;
+				l3 = strtol(s0, &s, 10);
+				bad |= (s == s0);
+			}
+			bad |= (*s != '\0');
+			if (bad || l5 < 0 || l5 > MB_MAX_PEN_CLIP || l3 < 0 || l3 > MB_MAX_PEN_CLIP) { // bounded so end_bonus + L cannot overflow
+				fprintf(stderr, "[ERROR] -L expects INT[,INT] with each value in [0, %d]; got '%s'\n", MB_MAX_PEN_CLIP, o.arg);
+				return 1;
+			}
+			mo.pen_clip5 = l5, mo.pen_clip3 = l3;
 		}
 		else if (c == 'o') fn_out = o.arg;
 		else if (c == 't') mo.n_thread = atoi(o.arg);
@@ -720,11 +815,12 @@ int main_map(int argc, char *argv[])
 		} else if (c == 316) { // --alt
 			alt_fn = o.arg;
 		} else if (c == 317) { // --alt-records
+			if (mb_alt_noarg(&o, long_options)) return 1;
 			mo.flag |= MB_F_ALT_RECORDS;
 		} else if (c == 318) { // --alt-lift-tol
-			mo.lift_tol = atoi(o.arg);
-			if (mo.lift_tol < 0) mo.lift_tol = 0;
+			if (mb_parse_lift_tol(o.arg, &mo.lift_tol) != 0) return 1;
 		} else if (c == 319) { // --no-alt
+			if (mb_alt_noarg(&o, long_options)) return 1;
 			no_alt = 1;
 		} else if (c == 601) { // --dbg-aln-seq
 			kom_dbg_flag |= MB_DBG_ALN_SEQ;
@@ -739,10 +835,13 @@ int main_map(int argc, char *argv[])
 		} else if (c == 606) { // --dbg-an-pos
 			kom_dbg_flag |= MB_DBG_AN_POS;
 		} else if (c == 607) { // --dbg-no-alt-proj
+			if (mb_alt_noarg(&o, long_options)) return 1;
 			kom_dbg_flag |= MB_DBG_NO_ALT_PROJ;
 		} else if (c == 608) { // --dbg-alt-proj
+			if (mb_alt_noarg(&o, long_options)) return 1;
 			kom_dbg_flag |= MB_DBG_ALT_PROJ;
 		} else if (c == 609) { // --dbg-no-alt-survive
+			if (mb_alt_noarg(&o, long_options)) return 1;
 			kom_dbg_flag |= MB_DBG_NO_ALT_SURVIVE;
 		} else if (c == 'K') {
 			mo.mb_size = mo.max_mb_size = kom_parse_num(o.arg, &s);
@@ -773,6 +872,9 @@ int main_map(int argc, char *argv[])
 			return usage_map(stdout, &mo);
 		}
 	}
+	/* Hi-C is --hic or an explicit -5P; record it before --chain-only adds
+	 * MB_F_NO_PAIRING below, so -5 --chain-only is not mistaken for Hi-C. */
+	is_hic = (mo.flag & (MB_F_PRIMARY5|MB_F_NO_PAIRING)) == (MB_F_PRIMARY5|MB_F_NO_PAIRING);
 	if (mo.flag & MB_F_NO_ALN) mo.flag |= MB_F_NO_PAIRING | MB_F_PAF;
 	if (mo.max_sub_occ > 0 && mo.min_sub_occ > mo.max_sub_occ) {
 		fprintf(stderr, "[ERROR] --min-sub-occ (%d) must not exceed --max-sub-occ (%d)\n", mo.min_sub_occ, mo.max_sub_occ);
@@ -786,19 +888,24 @@ int main_map(int argc, char *argv[])
 
 	is_meth = !!(mo.flag & MB_F_METH);
 	{
-		mb_regime_t rgs[16];
+		/* Room for every native regime an incremental -u build can leave (bundled
+		 * plus sidecars) and a co-located cp_occ index, so neither crowds out the other. */
+		mb_regime_t rgs[64];
 		/* Pick the mode bit that the regime's mode_mask must satisfy. cp_occ
 		 * regimes advertise MB_MODE_SRPE only, so anything that is not plain
 		 * short-read/paired-end must map to a non-SRPE bit to exclude them
 		 * (native BWT regimes carry all four bits and stay eligible). The
 		 * default "adap" preset sets MB_F_PE|MB_F_ADAP (never MB_F_LONG), so
-		 * the common short-read case correctly stays SRPE. */
+		 * it stays SRPE here; a named cp_occ regime is still refused under it
+		 * below, because adap maps reads longer than max_sr_len in long mode
+		 * and cp_occ requires -x sr. */
 		uint32_t mode;
 		if (is_meth)                        mode = MB_MODE_METH;
 		else if (mo.flag & MB_F_LONG)       mode = MB_MODE_LR;   /* -x lr / --long */
-		/* --hic sets both bits (-5P); require both so plain -5 stays SR/PE and
-		 * keeps the cp_occ regimes eligible (they advertise MB_MODE_SRPE only). */
-		else if ((mo.flag & (MB_F_PRIMARY5|MB_F_NO_PAIRING)) == (MB_F_PRIMARY5|MB_F_NO_PAIRING))
+		/* --hic sets both bits (-5P); require both so plain -5 (with or without
+		 * --chain-only) stays SR/PE and keeps the cp_occ regimes eligible (they
+		 * advertise MB_MODE_SRPE only). */
+		else if (is_hic)
 			mode = MB_MODE_HIC;  /* --hic (-5P) */
 		else                                mode = MB_MODE_SRPE;
 #ifdef MB_HAVE_B2
@@ -806,7 +913,7 @@ int main_map(int argc, char *argv[])
 #else
 		int b2_available = 0;
 #endif
-		int nrg = mb_regime_discover(argv[o.ind], is_meth, b2_available, rgs, 16);
+		int nrg = mb_regime_discover(argv[o.ind], is_meth, b2_available, rgs, (int)(sizeof rgs / sizeof rgs[0]));
 		if (list_regimes) {
 			if (nrg == 0) {
 				fprintf(stderr, "[ERROR] index not found (missing .l2b/.mbw); build one with 'minibwa index'\n");
@@ -814,10 +921,52 @@ int main_map(int argc, char *argv[])
 				return 1;
 			}
 			mb_regime_list_print(stdout, rgs, nrg);
+#ifdef MB_HAVE_B2
+			for (int i = 0; i < nrg; ++i)
+				if (rgs[i].backend == MB_BACKEND_CP_OCC) {
+					printf("# cp_occ (-b2) regimes are opt-in: auto-selection never picks them; use --index-regime NAME with -x sr\n");
+					break;
+				}
+#endif
 			if (hdr_ins.s) free(hdr_ins.s);
 			return 0;
 		}
 		kom_assert(nrg > 0, "index not found (missing .l2b/.mbw); build one with 'minibwa index'");
+#ifdef MB_HAVE_B2
+		/* cp_occ is opt-in: it differs from native for a small fraction of reads,
+		 * so auto-selection (no --index-regime) never considers it, whatever
+		 * bwa-mem3 index happens to sit at the prefix. Drop those regimes from
+		 * the candidates; --list-regimes above still shows them. */
+		if (!forced_regime) {
+			int i, k, n_b2 = 0;
+			for (i = k = 0; i < nrg; ++i) {
+				if (rgs[i].backend == MB_BACKEND_CP_OCC) { ++n_b2; continue; }
+				rgs[k++] = rgs[i];
+			}
+			nrg = k;
+			if (nrg == 0 && n_b2 > 0) {
+				fprintf(stderr, "[ERROR] '%s' has only a bwa-mem3 (cp_occ) index; cp_occ regimes are opt-in, so name one with --index-regime and use -x sr (see --list-regimes)\n", argv[o.ind]);
+				if (hdr_ins.s) free(hdr_ins.s);
+				return 1;
+			}
+		}
+		/* A named cp_occ regime requires a non-adaptive short-read mode (-x sr,
+		 * or --adap=no). The adaptive mode (the default
+		 * "adap" preset, or --adap=yes) maps reads longer than max_sr_len in
+		 * long-read mode but would still seed them on cp_occ, which is validated
+		 * on short reads only. --long/-x lr, --hic and --meth are excluded by
+		 * the regime's mode mask in mb_regime_pick below. */
+		if (forced_regime && (mo.flag & MB_F_ADAP)) {
+			int i;
+			for (i = 0; i < nrg; ++i)
+				if (rgs[i].backend == MB_BACKEND_CP_OCC && strcmp(rgs[i].name, forced_regime) == 0) break;
+			if (i < nrg) {
+				fprintf(stderr, "[ERROR] cp_occ regime '%s' requires a non-adaptive short-read mode (-x sr, or --adap=no); the adaptive mode (default preset, or --adap=yes) would seed reads longer than -l on it\n", forced_regime);
+				if (hdr_ins.s) free(hdr_ins.s);
+				return 1;
+			}
+		}
+#endif
 		/* Always compute the real budget. mb_regime_pick applies it correctly per
 		 * regime under --mmap: a bundled regime is demand-paged (budget-exempt),
 		 * but a sidecar regime heap-loads its SA even under mmap and stays gated,
@@ -837,6 +986,11 @@ int main_map(int argc, char *argv[])
 			if (hdr_ins.s) free(hdr_ins.s);
 			return 1;
 		}
+		/* The cp_occ loader always reads the index onto the heap, so a --mmap
+		 * request cannot share one mapped copy across processes; say so rather
+		 * than let the run look like a mapped load. */
+		if (use_mmap && rgs[pick].backend == MB_BACKEND_CP_OCC && kom_verbose >= 1)
+			fprintf(stderr, "[WARNING] cp_occ regime '%s' is loaded onto the heap; --mmap is ignored for it\n", rgs[pick].name);
 		if (kom_verbose >= 3)
 			fprintf(stderr, "[M::regime] selected '%s' (est %.1f GB; budget %.1f GB)\n",
 			        rgs[pick].name, rgs[pick].est_ram/1e9, budget/1e9);
@@ -847,8 +1001,11 @@ int main_map(int argc, char *argv[])
 	 * normal path cannot disagree about whether this index is ALT-aware.  --no-alt
 	 * loads nothing at all, which leaves every ALT code path inert -- is_alt is set
 	 * only by l2b_set_alt(), never stored in the index. */
-	if (mb_load_alt(idx, argv[o.ind], alt_fn, no_alt) != 0)
+	if (mb_load_alt(idx, argv[o.ind], alt_fn, no_alt) != 0) {
+		mb_idx_destroy(idx);
+		free(hdr_ins.s);
 		return 1;
+	}
 	if (kom_verbose >= 3)
 		fprintf(stderr, "[M::%s::%.3f*%.2f] index loaded\n", __func__, kom_realtime(), kom_percent_cpu());
 
@@ -896,8 +1053,9 @@ static int usage_mem(FILE *fp, const mb_opt_t *opt)
 	fprintf(fp, "    -R STR         SAM read group line in a format like '@RG\\tID:foo\\tSM:bar' []\n");
 	fprintf(fp, "    -H STR         if STR starts with @, insert to header; or insert lines in file STR []\n");
 	fprintf(fp, "    -o FILE        output file name [stdout]\n");
-	fprintf(fp, "    --no-alt       ignore <idx>.alt; align as if no ALT file exists\n");
-	fprintf(fp, "    --alt FILE     path to the .alt file (default: auto-detected <idx>.alt)\n");
+	fprintf(fp, "    --alt FILE     turn on ALT-aware mapping with this .alt file [off]; it must\n");
+	fprintf(fp, "                   match the index (contig names, lengths and any @SQ M5)\n");
+	fprintf(fp, "    --no-alt       ignore --alt; align as if no ALT file exists\n");
 	fprintf(fp, "    --alt-records  emit ALT-contig alignments with full SEQ\n");
 	fprintf(fp, "    --alt-lift-tol INT  bp tolerance for grouping ALT twins by lifted locus [%d]\n", MB_LIFT_TOL);
 	fprintf(fp, "    *j             (bwa) treat ALT as primary; minibwa uses the liftover-group scheme above instead\n");
@@ -919,8 +1077,8 @@ static int usage_mem(FILE *fp, const mb_opt_t *opt)
 	fprintf(fp, "Notes:\n");
 	fprintf(fp, "  - \"minibwa mem\" aims to match the \"bwa mem\" command-line interface\n");
 	fprintf(fp, "  - '*' options are ignored as they are missing or incompatible with minibwa\n");
-	fprintf(fp, "  - an adjacent <idx>.alt is auto-loaded and applied (liftover-group ALT\n");
-	fprintf(fp, "    awareness); pass --no-alt to disable it\n");
+	fprintf(fp, "  - ALT-aware mapping is off unless --alt names the .alt file; an adjacent\n");
+	fprintf(fp, "    <idx>.alt is not loaded on its own\n");
 	fprintf(fp, "  - minibwa and bwa-mem may output different alignments\n");
 	return fp == stdout? 0 : 1;
 }
@@ -932,7 +1090,7 @@ int main_mem(int argc, char *argv[])
 	mb_opt_t mo;
 	char *fn_out = 0, *rg_line = 0;
 	const char *alt_fn = 0;
-	int32_t no_alt = 0;
+	int32_t no_alt = 0, info = 0;
 	kstring_t hdr_ins = {0,0,0}, hdr = {0,0,0};
 	mb_idx_t *idx;
 
@@ -940,9 +1098,8 @@ int main_mem(int argc, char *argv[])
 	mo.flag |= MB_F_WRITE_MD; // bwa-mem always writes MD
 	/* mem_long_options carries minibwa's ALT knobs (--alt/--no-alt/--alt-records/
 	 * --alt-lift-tol and the --dbg-* diagnostics), so `mem` exposes the same ALT
-	 * surface as `map` rather than silently auto-loading .alt with no way to
-	 * override or disable it -- but only those, so an option `mem` does not
-	 * implement is rejected below instead of parsed and ignored. */
+	 * surface as `map` -- but only those; any other switch is ignored below, as
+	 * stock `mem` ignores it. */
 	while ((c = ketopt(&o, argc, argv, 1, "t:k:w:d:r:y:c:D:W:m:SPA:B:O:E:L:U:x:pR:H:o:j5qK:v:T:h:z:aCVYMuI:", mem_long_options)) >= 0) {
 		// algorithm
 		if (c == 't') mo.n_thread = atoi(o.arg);
@@ -971,31 +1128,59 @@ int main_mem(int argc, char *argv[])
 		else if (c == 'C') mo.flag |= MB_F_COPY_COMMENT;
 		else if (c == 'Y') mo.flag |= MB_F_SUPP_SOFT;
 		else if (c == 'I') set_ins_size(&mo, o.arg);
-		// ALT liftover-group knobs (shared with `map` via long_options)
+		// ALT liftover-group knobs (same option codes as `map`'s long_options)
 		else if (c == 316) alt_fn = o.arg;               // --alt
-		else if (c == 317) mo.flag |= MB_F_ALT_RECORDS;  // --alt-records
-		else if (c == 318) { mo.lift_tol = atoi(o.arg); if (mo.lift_tol < 0) mo.lift_tol = 0; } // --alt-lift-tol
-		else if (c == 319) no_alt = 1;                   // --no-alt
-		else if (c == 607) kom_dbg_flag |= MB_DBG_NO_ALT_PROJ; // --dbg-no-alt-proj
-		else if (c == 608) kom_dbg_flag |= MB_DBG_ALT_PROJ;    // --dbg-alt-proj
-		else if (c == 609) kom_dbg_flag |= MB_DBG_NO_ALT_SURVIVE; // --dbg-no-alt-survive
-		else if (c == 901) { puts(MB_VERSION); return 0; }
-		else if (c == 902) return usage_mem(stdout, &mo);
-		/* Reject what map rejects, rather than swallowing it. */
-		else if (c == ':') {
-			fprintf(stderr, "[ERROR] missing option argument\n");
-			return 1;
-		} else if (c == '?') {
-			fprintf(stderr, "[ERROR] unknown option in \"%s\"\n", argv[o.erri]);
-			return 1;
+		else if (c == 317 || c == 319 || c == 607 || c == 608 || c == 609) { // ALT switches
+			if (mb_alt_noarg(&o, mem_long_options)) return 1;
+			if (c == 317) mo.flag |= MB_F_ALT_RECORDS;                 // --alt-records
+			else if (c == 319) no_alt = 1;                             // --no-alt
+			else if (c == 607) kom_dbg_flag |= MB_DBG_NO_ALT_PROJ;     // --dbg-no-alt-proj
+			else if (c == 608) kom_dbg_flag |= MB_DBG_ALT_PROJ;        // --dbg-alt-proj
+			else kom_dbg_flag |= MB_DBG_NO_ALT_SURVIVE;                // --dbg-no-alt-survive
 		}
+		else if (c == 318) { if (mb_parse_lift_tol(o.arg, &mo.lift_tol) != 0) return 1; } // --alt-lift-tol
+		else if (c == 901 || c == 902) { if (info == 0) info = c; } // --version or --help; see below
+		/* Stock `mem` ignores a switch it does not know, or one missing its
+		 * argument, and so does this one: without --alt, `mem` stays a drop-in
+		 * replacement. Refuse only a misuse of its own long options -- --alt or
+		 * --alt-lift-tol with no argument, or an abbreviation that names more
+		 * than one of them (ketopt matches unique prefixes) -- since ignoring
+		 * that would drop an ALT switch the user meant to give. */
+		else if (c == ':' && o.longidx >= 0) {
+			fprintf(stderr, "[ERROR] option '--%s' requires an argument\n", mem_long_options[o.longidx].name);
+			return 1;
+		} else if (c == '?' && o.erri >= 0 && argv[o.erri][0] == '-' && argv[o.erri][1] == '-') {
+			const char *nm = argv[o.erri] + 2;
+			size_t l = strcspn(nm, "=");
+			int k, n_pre = 0;
+			for (k = 0; mem_long_options[k].name; ++k)
+				n_pre += strncmp(nm, mem_long_options[k].name, l) == 0;
+			if (l > 0 && n_pre > 1) {
+				fprintf(stderr, "[ERROR] ambiguous option \"%s\"\n", argv[o.erri]);
+				return 1;
+			}
+			if (l == 0) { /* "--=x": ketopt calls it ambiguous and returns early; finish its bookkeeping */
+				ketopt_permute(argv, o.erri, o.n_args);
+				o.pos = 0, o.ind = o.i - o.n_args;
+			}
+		}
+	}
+	/* Stock `mem` has neither --version nor --help and ignores both, so they act
+	 * only when there is nothing to map: no operand at all. */
+	if (info != 0 && argc == o.ind) {
+		if (info == 902) return usage_mem(stdout, &mo);
+		puts(MB_VERSION);
+		return 0;
 	}
 	if (argc - o.ind < 2) return usage_mem(stderr, &mo);
 
 	idx = mb_idx_load(argv[o.ind], !!(mo.flag & MB_F_METH));
 	kom_assert(idx, "failed to load the index.");
-	if (mb_load_alt(idx, argv[o.ind], alt_fn, no_alt) != 0)
+	if (mb_load_alt(idx, argv[o.ind], alt_fn, no_alt) != 0) {
+		mb_idx_destroy(idx);
+		free(hdr_ins.s);
 		return 1;
+	}
 	if (kom_verbose >= 3)
 		fprintf(stderr, "[M::%s::%.3f*%.2f] index loaded\n", __func__, kom_realtime(), kom_percent_cpu());
 

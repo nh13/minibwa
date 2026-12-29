@@ -12,7 +12,8 @@
 #
 # This test uses a REVERSE .alt block (FLAG 0x10) and asserts, via the
 # MB_PROJ_TRACE probe seam, that the surviving full-read ALT seed projects to the
-# CORRECT primary coordinate on the REVERSE strand:  chrP POS=LIFT_POS1, strand -.
+# CORRECT primary coordinate on the REVERSE strand: its verified CORE run lands at
+# chrP POS=LIFT_POS1, strand -, len=100.
 #
 # Why a probe instead of a pure SAM assertion: under a reverse (RC) alignment the
 # shared CORE collapses to one of many identical-scoring paralog loci, so the
@@ -37,21 +38,22 @@ TMPD=$(mktemp -d /tmp/altlg-segdup-rev.XXXXXX)
 trap 'rm -rf "$TMPD"' EXIT
 
 
-# proj_line <stderr-trace> <strand>  -> the MB_PROJ POS for chrP on that strand,
-# for the FULL-read seed (len=150); empty if none.
-proj_pos() { mawk -v s="$2" '$1=="MB_PROJ" && $2=="chrP" && $4==s && $5=="len=150"{print $3}' "$1"; }
+# proj_pos <stderr-trace> <strand> [<len>] -> the MB_PROJ POS for chrP on that
+# strand for an injected anchor of that length (default 100: the verified CORE
+# run of the full-read seed); empty if none.
+proj_pos() { awk -v s="$2" -v l="len=${3:-100}" '$1=="MB_PROJ" && $2=="chrP" && $4==s && $5==l{print $3; exit}' "$1"; }
 
 echo "[test-segdup-rev] building reverse segdup fixture (N=$N) ..."
 /bin/sh "$MK" "$TMPD" "$N" 2>/dev/null
 . "$TMPD/meta.txt"
 [ -n "${LIFT_POS1:-}" ] || fail "fixture did not export LIFT_POS1"
 "$MINIBWA" index "$TMPD/ref.fa" 2>/dev/null
-echo "[test-segdup-rev] expected projected locus: chrP POS=$LIFT_POS1 strand=- (full-read seed)"
+echo "[test-segdup-rev] expected projected locus: chrP POS=$LIFT_POS1 strand=- (CORE run of the full-read seed)"
 
 # --- RED: projection disabled -> no projected anchor at all ---
 echo "== RED: MB_NO_ALT_PROJECT=1 (no projection) =="
 "$MINIBWA" map --dbg-no-alt-proj --dbg-alt-proj -c "$C" --outn=999 \
-    "$TMPD/ref.fa" "$TMPD/reads.fq" 2>"$TMPD/red.err" >/dev/null
+    --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>"$TMPD/red.err" >/dev/null
 red_pos=$(proj_pos "$TMPD/red.err" -)
 [ -z "$red_pos" ] || fail "RED: projection emitted a trace with seam off (got POS=$red_pos)"
 ok "RED: no projected anchor with projection disabled"
@@ -59,7 +61,7 @@ ok "RED: no projected anchor with projection disabled"
 # --- GREEN: projection enabled (default) ---
 echo "== GREEN: projection enabled (default) =="
 "$MINIBWA" map --dbg-alt-proj -c "$C" --outn=999 \
-    "$TMPD/ref.fa" "$TMPD/reads.fq" 2>"$TMPD/green.err" >/dev/null
+    --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>"$TMPD/green.err" >/dev/null
 echo "  MB_PROJ traces (GREEN):"
 grep '^MB_PROJ' "$TMPD/green.err" | sed 's/^/    /' || true
 green_pos=$(proj_pos "$TMPD/green.err" -)
@@ -71,10 +73,35 @@ ok "GREEN: reverse ALT seed projected to the CORRECT primary locus (POS=$LIFT_PO
 
 # Determinism.
 "$MINIBWA" map --dbg-alt-proj -c "$C" --outn=999 \
-    "$TMPD/ref.fa" "$TMPD/reads.fq" 2>"$TMPD/green2.err" >/dev/null
+    --alt "$TMPD/ref.fa.alt" "$TMPD/ref.fa" "$TMPD/reads.fq" 2>"$TMPD/green2.err" >/dev/null
 [ "$(proj_pos "$TMPD/green2.err" -)" = "$green_pos" ] \
     || fail "GREEN: reverse projected POS not deterministic across runs"
 ok "GREEN: reverse projected POS deterministic across runs"
+
+# --- Reverse SEED on an interior ALT segment ---
+# Above, the read spans the WHOLE ALT contig, so the seed's forward span is
+# [0,len) whichever way the recovery reflects it: a reflected-coordinate bug is
+# invisible there.  Here the ALT contig is longer than the read and the read is
+# the reverse complement of ALT[100,250), so the seed lands on the ALT REVERSE
+# strand at an off-centre span.  Forward .alt block ALT[0,300) -> chrP[200,500):
+# the correct projection is chrP[300,450) -> POS=301, strand -.  Reflecting the
+# recovered coordinate a second time would give ALT[50,200) -> POS=251.
+echo "== reverse seed on an interior ALT segment =="
+. "$(dirname "$0")/fixlib.sh"
+RS="$TMPD/rs"; mkdir -p "$RS"
+RS_ALT=$(gen 12 300)
+# chrP carries the ALT sequence at [200,500) so the projection verifies.
+printf '>chrP\n%s\n>chrP_alt\n%s\n' "$(gen 11 200)$RS_ALT$(gen 13 200)" "$RS_ALT" > "$RS/ref.fa"
+printf 'chrP_alt\t0\tchrP\t201\t60\t300M\t*\t0\t0\t*\t*\n' > "$RS/ref.fa.alt"
+RS_READ=$(rc "$(printf '%s' "$RS_ALT" | cut -c101-250)")
+printf '@r-rs\n%s\n+\n%s\n' "$RS_READ" "$(printf '%150s' '' | tr ' ' 'I')" > "$RS/reads.fq"
+"$MINIBWA" index "$RS/ref.fa" 2>/dev/null
+"$MINIBWA" map --dbg-alt-proj --alt "$RS/ref.fa.alt" "$RS/ref.fa" "$RS/reads.fq" 2>"$RS/err" >/dev/null
+grep '^MB_PROJ' "$RS/err" | sed 's/^/    /' || true
+rs_pos=$(proj_pos "$RS/err" - 150)
+[ "$rs_pos" = "301" ] \
+    || fail "reverse interior seed projected to POS=${rs_pos:-<none>}, expected 301 strand -"
+ok "reverse interior ALT seed projected to chrP POS=301, strand -"
 
 echo "[test-segdup-rev] PASS"
 exit 0

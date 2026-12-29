@@ -22,8 +22,18 @@ class GitError(subprocess.CalledProcessError):
 
 
 def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    """Run `git *args` in `repo`, capturing output as text."""
-    result = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True)
+    """Run `git *args` in `repo`, capturing output as text.
+
+    Auto-maintenance is off. Recent git versions start a detached `rerere gc`
+    after every merge and commit, and it holds `MERGE_RR.lock` while it runs. The
+    next merge needs that lock to replay a recorded resolution and dies without it.
+    """
+    result = subprocess.run(
+        ["git", "-c", "maintenance.auto=false", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
     if check and result.returncode != 0:
         raise GitError(result.returncode, result.args, result.stdout, result.stderr)
     return result

@@ -11,8 +11,8 @@
 #   BEFORE Hook B:  paux.sub_sc ~= paux.score  =>  mapq_pe ~= 0 (the pair looks
 #                   like a 2-way multi-mapper even though both placements are the
 #                   SAME locus on primary vs ALT).
-#   AFTER  Hook B:  the ALT (non-rep group member) hits are excluded from pair
-#                   enumeration  =>  the twin pair never forms  =>  paux.sub_sc is
+#   AFTER  Hook B:  pairs are de-duplicated per liftover-group pair, keeping the
+#                   one with representative endpoints  =>  paux.sub_sc is
 #                   the true second-best (none) => mapq_pe > 0; chrP is sam_pri for
 #                   BOTH mates, the chrP_altF twin records are secondary.
 #

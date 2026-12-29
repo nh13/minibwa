@@ -26,22 +26,23 @@
 #   chrP_altS = CORE + ALTTAIL (150bp), forward.  Because ALTTAIL is unique to the
 #   ALT contig, the read's full 150bp SMEM is UNIQUE to chrP_altS (SA size 1) -> the
 #   ALT seed is NEVER subsampled and always produces an ALT anchor.
-#   .alt maps chrP_altS onto chrP at the LIFT locus with FLAG 0x10 (RC), full
-#   length (150M).  (Bases past CORE mismatch the primary's TAIL1; that is fine --
-#   .alt alignments carry mismatches and the projected anchor is only a SEED.)
+#   .alt maps chrP_altS onto chrP with FLAG 0x10 (RC), full length (150M), so
+#   that RC(chrP_altS) = RC(ALTTAIL)+RC(CORE) lines up with chrP[LIFT0-50,
+#   LIFT0+100): RC(CORE) on the LIFT copy, RC(ALTTAIL) against the last 50 bases
+#   of PAD0 (mismatching, as .alt alignments may).  LIFT0 = LIFT_POS1-1 (0-based)
+#   and the record's POS is LIFT_POS1-50.
 #
 # Reverse-lift coordinate check (what Fix 1+2 must reproduce):
-#   The .alt block is alt[0,150) -> primary[LIFT0, LIFT0+150), rev=1, where
-#   LIFT0 = LIFT_POS1-1 (0-based).  Under l2b_lift's reverse rule
-#   (pri = pri_en-1-(alt-alt_st)) the surviving full-read seed's forward ALT span
-#   alt[0..149] lifts to primary span [LIFT0, LIFT0+149]; its FORWARD last base is
-#   LIFT0+149, so mb_hit_set_coor's ts = (LIFT0+149)+1-150 = LIFT0 -> 1-based
-#   POS = LIFT_POS1, on the REVERSE strand (FLAG&0x10).
+#   The .alt block is alt[0,150) -> primary[LIFT0-50, LIFT0+100), rev=1.  Under
+#   l2b_lift's reverse rule (pri = pri_en-1-(alt-alt_st)) the surviving full-read
+#   seed's forward ALT span alt[0..149] lifts to primary [LIFT0-50, LIFT0+99].
+#   Projection verifies that span against chrP and keeps only its exact runs: the
+#   CORE run, query (reverse-folded) [50,150) on primary [LIFT0, LIFT0+100) ->
+#   1-based POS = LIFT_POS1, REVERSE strand, len=100.  A mirrored or reflected
+#   coordinate would compare against the wrong bases and inject nothing.
 #
-# Expected projected primary record (asserted in test-segdup-rev.sh):
-#   a REVERSE-strand chrP record at POS == LIFT_POS1.
-#   BEFORE Fix 1+2 the projected POS is wrong (mirror-image / dropped);
-#   AFTER, the reverse-strand chrP record appears at POS LIFT_POS1.
+# Expected projected primary anchor (asserted in test-segdup-rev.sh):
+#   a REVERSE-strand len=100 anchor at chrP POS == LIFT_POS1.
 #
 # Usage: mkfixture-segdup-rev.sh <out-dir> [N-copies]
 set -eu
@@ -77,8 +78,9 @@ CHRP="${CHRP}${PADZ}"
 printf '>chrP\n%s\n'      "$CHRP"  > "$d/ref.fa"
 printf '>chrP_altS\n%s\n' "$READ" >> "$d/ref.fa"
 
-# .alt: chrP_altS -> chrP at the LIFT locus, RC (FLAG 0x10), full length (150M).
-printf 'chrP_altS\t16\tchrP\t%d\t60\t%dM\t*\t0\t0\t*\t*\n' "$LIFT_POS1" "$LR" \
+# .alt: chrP_altS -> chrP, RC (FLAG 0x10), full length (150M), with RC(CORE) on
+# the LIFT copy (see above).
+printf 'chrP_altS\t16\tchrP\t%d\t60\t%dM\t*\t0\t0\t*\t*\n' "$(( LIFT_POS1 - (LR - LC) ))" "$LR" \
     > "$d/ref.fa.alt"
 
 QUAL=$(printf "%${LR}s" '' | tr ' ' 'I')

@@ -18,11 +18,13 @@
 |---|---|---|---|---|
 | `ops-distro` | — | unsubmitted | identical | distribution manifest, assembly engine and workflows |
 | `ll-affine-reassoc` | [lh3/minibwa#37](https://github.com/lh3/minibwa/pull/37) | rejected | identical | reassociate the affine-gap recurrence in ksw2_ll for arm64 |
+| `ll-avx2` | — | unsubmitted | identical | 32-lane AVX2 ksw_ll_u8 for mate rescue, selected at run time on x86 CPUs with AVX2 (1.17-1.19x rescue kernel at 150-250 bp); x86-only, so arm64 is unchanged |
 | `ksw2-extension-kernels` | [lh3/minibwa#64](https://github.com/lh3/minibwa/pull/64) | open | identical | shuffle-LUT prepass, one-vext rail shift, 16-wide exact-max and NEON BIT direction bytes in ksw2_extd2/extz2; +11% HiFi and +10% ONT on arm64, +7% on x86 |
 | `single-copy-parser` | — | unsubmitted | identical | read FASTQ records with a single copy instead of two; 0.67-1.24 pp whole-stack ladder increment |
 | `index-threads-v2` | — | unsubmitted | identical | parallelize the SA-to-BWT pipeline (OpenMP, gated on the existing LIBSAIS_OPENMP probe) |
 | `extd2-avx512` | [lh3/minibwa#20](https://github.com/lh3/minibwa/pull/20) | open | identical | AVX2/AVX-512 ksw_extd2 with runtime dispatch; pays on HiFi/ONT |
 | `radix-key-width` | — | unsubmitted | identical | right-size klib radix key widths -- 5-byte genome-coordinate and 4-byte int32 chain-score sorts; byte-identical, 1.5-4.9x per-sort but <~1% of map CPU |
+| `radix-skip-digit` | — | unsubmitted | identical | klib radix sort skips levels where every key shares the digit |
 | `inline-appenders` | [lh3/minibwa#32](https://github.com/lh3/minibwa/pull/32) | rejected | identical | format SAM/PAF records with inline appenders; with parallel-encode worth +3.7 pp at the default -K on wgs-1M but ~0 above ~10M pairs (input-size dependent, see notes) |
 | `parallel-encode` | [lh3/minibwa#33](https://github.com/lh3/minibwa/pull/33) | open | identical | format SAM/PAF in the mapping step instead of the output thread; relocates work rather than removing it, so it pays only on inputs small enough to be starvation-bound |
 | `meth-cleanups` | [lh3/minibwa#19](https://github.com/lh3/minibwa/pull/19) | rejected | identical | a --meth CI test; documents the mb_align1_inv strand flip and b_ts (comments only) |
@@ -33,6 +35,16 @@
 | `sa-regime-picker` | — | unsubmitted | identical | --index-regime picker with auto speed/memory selection over byte-identical native SA densities (--index-mem, --list-regimes) |
 | `cp-occ-backend` | — | unsubmitted | conditional | compile-optional cp_occ (bwa-mem2/mem3 FM-index) seeding backend (make B2=1); ~5-12% faster at matched density, differs from native for ~0.05% of reads (MAPQ-0 multimappers) |
 | `sa-batch-128` | — | unsubmitted | identical | raise the SA-lookup batch depth in mb_anchor 20 -> 128 so more SA walks overlap; +1.9% WGS / +3.9% HiFi on arm64, +0.5% on x86 AVX2 |
+| `popcount-rank` | — | unsubmitted | identical | count BWT occurrences with popcount instead of the byte-count table |
+| `exact-run-score` | — | unsubmitted | identical | score runs of exact matches in one step in mb_update_extra() when there is no log_gap and the diagonal is uniform and non-negative |
+| `hit-prefetch` | — | unsubmitted | identical | prefetch the reference window of short-read hits before mb_align1() extracts it |
+| `rescue-kmer-once` | — | unsubmitted | identical | build the mate-rescue 7-mer tables once per mate and strand instead of once per rescue window |
+| `rescue-kmer-bound` | — | unsubmitted | identical | skip mate-rescue windows whose 7-mer hits rule out a rescue score, before ksw_ll runs |
+| `log-gap-polarity` | — | unsubmitted | conditional | score the inverted segment of a long read with log gaps, as mb_align1() does, and drop an INV hit covered by a regular hit on the same strand |
+| `mate-rescue-log-gap` | — | unsubmitted | conditional | use the rescued read's mode for maximum-segment gap rescoring, matching regular alignment |
+| `l2b-bucket` | — | unsubmitted | identical | narrow contig and ambiguity lookups with an in-memory 1Mb bucket index; the saved reference format is unchanged |
+| `l2b-decode` | — | unsubmitted | identical | decode four packed reference bases per lookup through a 256-entry table, preserving scalar handling of unaligned ends and ambiguity masking |
+| `l2b-trailing-ambi` | [lh3/minibwa#85](https://github.com/lh3/minibwa/pull/85) | open | conditional | record ambiguous and soft-mask runs through contig ends; rebuild existing .l2b indexes to correct their intervals |
 | `alt-liftgroup` | — | unsubmitted | conditional | ALT-aware mapping via post-extension liftover groups |
 <!-- DISTRO:END -->
 
@@ -82,10 +94,13 @@ structural changes anyway.
 
 Minibwa is designed for mapping short reads and accurate long reads. It does
 not support spliced alignment and has not been tuned for aligning long contigs.
-Alternate contigs are supported: when a `<idx>.alt` file sits beside the index
-it is loaded automatically and ALT hits are reconciled with their primary
-counterparts, so an ALT twin no longer collapses the primary's mapping quality.
-Pass `--no-alt` to ignore it and align exactly as if no ALT file existed.
+Alternate contigs are supported: pass the bwa-style ALT file with `--alt
+<idx>.alt` and ALT hits are reconciled with their primary counterparts, so an
+ALT copy of a locus no longer collapses the primary's mapping quality. ALT-aware
+mapping is off unless `--alt` is given; a `<idx>.alt` beside the index is not
+loaded on its own. The file must have been made against the index in use, and
+minibwa refuses one whose contig names or lengths do not match, or whose `@SQ`
+`M5` tag (when present) differs from the MD5 of that contig in the index.
 
 ### Installation
 
@@ -154,6 +169,12 @@ Minibwa provides basic APIs for loading index and aligning reads.
 [api-test/ex-one.c](api-test/ex-one.c) shows an example to align each read
 independently; [api-test/ex-batch.c](api-test/ex-batch.c) aligns multiple reads
 in batch, which is faster and also supports paired-end mapping.
+
+`mb_opt_t` is allocated by the caller and filled in by `mb_opt_init()`, so its
+layout is part of the library's ABI. New fields are to be appended at the end of
+the struct, but any change to it still changes its size: rebuild programs that
+use the library against the matching `minibwa.h` whenever `libminibwa.a` changes.
+
 [dev.md](dev.md) explains how minibwa differs from BWA-MEM and minimap2.
 
 ## License

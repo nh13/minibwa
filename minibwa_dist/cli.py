@@ -83,6 +83,9 @@ def _sync(args: argparse.Namespace) -> int:
                 "head": result.head,
                 "version": version,
                 "merged": list(result.merged),
+                # Every attempted feature, merged or dropped -> full branch sha.
+                # `merged` stays a plain name list for older readers.
+                "heads": dict(result.heads),
                 "dropped": [
                     {"name": d.name, "files": list(d.conflicting_files)} for d in result.dropped
                 ],

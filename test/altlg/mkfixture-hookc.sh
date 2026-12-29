@@ -13,7 +13,7 @@
 #   chrHC_altU     200 bp ALT contig:
 #     bases  [0,100)  = chrHC[500,600)  -- covered by .alt block -> liftable
 #     bases [100,200) = chrHC[700,800)  -- NO .alt block covers this -> HOLE
-#   .alt record: chrHC_altU -> chrHC POS 501, CIGAR 100M  (covers only alt[0,100))
+#   .alt record: chrHC_altU -> chrHC POS 501, CIGAR 100M100S  (aligns only alt[0,100))
 #
 #   R1 = chrHC[300,420) fwd  (unique anchor, 120bp)
 #   R2 = revcomp(chrHC[700,800)) = revcomp(chrHC_altU[100,200))
@@ -54,7 +54,7 @@ with open(f"{d}/ref.fa", "w") as f:
 with open(f"{d}/ref.fa.alt", "w") as f:
     # QNAME FLAG RNAME POS MAPQ CIGAR RNEXT PNEXT TLEN SEQ QUAL
     # covers chrHC_altU[0,100) -> chrHC POS 501 (1-based)
-    f.write("chrHC_altU\t0\tchrHC\t501\t60\t100M\t*\t0\t0\t*\t*\n")
+    f.write("chrHC_altU\t0\tchrHC\t501\t60\t100M100S\t*\t0\t0\t*\t*\n")
 
 RL1, RL2 = 120, 100  # read lengths
 

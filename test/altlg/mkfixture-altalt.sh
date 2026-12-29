@@ -1,21 +1,15 @@
 #!/bin/sh
-# Fixture for the ALT-ALTERNATE fold-in (mb_reconcile_alt step 2b).
+# Fixture for the strict ALT fold rule (mb_reconcile_alt).
 #
-# Root cause it locks: an ALT contig's .alt CIGAR carries STRUCTURAL INDELS
-# (the duplicated / divergent segments the alt-aligner could not co-linearly
-# align).  Those indels OFFSET an ALT twin's lifted placement from the read's
-# true primary copy by up to the indel size -- beyond MB_LIFT_TOL -- OR drop it
-# into an insertion HOLE (unliftable).  The precise per-base lift then fails to
-# co-locate the ALT twin with its primary hit, so the twin survives as a
-# co-equal group representative: it both steals the SAM-primary slot (read
-# placed on the ALT contig) AND dilutes the primary's MAPQ to 0.
-#
-# The fix recognizes -- via the .alt CORRESPONDENCE (this ALT contig is, by
-# construction, an alternate of THIS primary region) -- that an ALT hit sharing
-# read bases with a primary hit inside the ALT's own primary region is an
-# ALTERNATE PLACEMENT of that locus, and folds it into the primary's group.
-# Placement-based, not "discard all ALT": only ALT-vs-non-ALT folds, so two
-# genuine primary loci never merge (paralog safety; see mkfixture-paralog.sh).
+# An ALT contig's .alt CIGAR carries STRUCTURAL INDELS (the duplicated /
+# divergent segments the alt-aligner could not co-linearly align).  Those indels
+# OFFSET an ALT hit's lifted placement from a primary hit by up to the indel
+# size -- beyond MB_LIFT_TOL -- OR drop it into an insertion HOLE (unliftable).
+# The per-base lift then does not co-locate the ALT hit with the primary hit.
+# The .alt only says the two sit in the same region, not that they are the same
+# locus, so the ALT hit stays its own liftover group and competes: the primary
+# hit keeps MAPQ 0.  (Folding such hits on local block adjacency was tried and
+# dropped: it can hide a genuinely competing placement.)
 #
 # Geometry (chrP = 2000bp unique sequence, LCG-free python random seed 23):
 #
@@ -27,7 +21,7 @@
 #       400D : chrP[600,1000) skipped
 #       200M : ALT[150,350) -> chrP[1000,1200)
 #     contig primary span chrP[450,1200) COVERS the true origin chrP:601
-#     (which sits in the 400D gap) -> fold-in applies.
+#     (which sits in the 400D gap), but the per-base lift puts the ALT hit at 451.
 #
 #   R-hole  = chrP[1500,1650)          -- true origin chrP:1501 (1-based).
 #   chrP_altG = chrP[1300,1450) ++ R-hole ++ chrP[1600,1700)
@@ -37,7 +31,7 @@
 #       150D : chrP[1450,1600) skipped
 #       100M : ALT[300,400) -> chrP[1600,1700)
 #     contig primary span chrP[1300,1700) COVERS the true origin chrP:1501
-#     (in the 150D gap) -> fold-in applies even though the ALT hit is unliftable.
+#     (in the 150D gap), but the ALT hit does not lift at all.
 #
 # Each read therefore has exactly two equal-scoring hits: the true chrP hit and
 # an ALT hit that the per-base lift CANNOT co-locate with it (displaced / hole).

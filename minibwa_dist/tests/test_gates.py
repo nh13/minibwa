@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from minibwa_dist.gates import GateResult, run_feature_suites, run_gates, sam_digest
-from minibwa_dist.manifest import Feature, Manifest, Upstream
+from minibwa_dist.manifest import Feature, Manifest, Upstream, load_manifest
 from minibwa_dist.tests.conftest import stub_aligner
 
 
@@ -287,6 +287,61 @@ def _with_tests(name: str, tests: str | None) -> Feature:
         upstream=Upstream(status="unsubmitted"),
         tests=tests,
     )
+
+
+def test_mate_rescue_log_gap_has_a_registered_scoring_suite() -> None:
+    repo = Path(__file__).resolve().parents[2]
+    manifest = load_manifest(repo / "minibwa_dist/features.toml")
+    feature = next(f for f in manifest.features if f.name == "mate-rescue-log-gap")
+    assert feature.output == "conditional"
+    assert feature.tests == "test/mate-rescue-log-gap"
+    directory = repo / feature.tests
+    assert [p.name for p in directory.glob("test-*.sh")] == ["test-score.sh"]
+    assert (directory / "check-score.c").is_file()
+    assert (directory / "Makefile").is_file()
+
+
+def test_l2b_bucket_has_a_registered_constructor_suite() -> None:
+    repo = Path(__file__).resolve().parents[2]
+    manifest = load_manifest(repo / "minibwa_dist/features.toml")
+    feature = next(f for f in manifest.features if f.name == "l2b-bucket")
+    assert feature.output == "identical"
+    assert feature.tests == "test/l2b-bucket"
+    directory = repo / feature.tests
+    assert [p.name for p in directory.glob("test-*.sh")] == ["test-reference.sh"]
+    assert (directory / "check-reference.c").is_file()
+    assert (directory / "Makefile").is_file()
+
+
+def test_decoder_suite_runs_when_bucket_feature_drops(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    manifest = load_manifest(repo / "minibwa_dist/features.toml")
+    _suite(tmp_path / "test/l2b-decode", "test-decode.sh", exit_code=0)
+
+    results = run_feature_suites(tmp_path, manifest, ("l2b-decode",))
+
+    assert [result.name for result in results] == ["tests:l2b-decode"]
+    assert results[0].passed
+    feature = next(f for f in manifest.features if f.name == "l2b-decode")
+    assert feature.tests == "test/l2b-decode"
+    assert (repo / feature.tests / "test-decode.sh").is_file()
+
+
+def test_trailing_ambiguity_suite_runs_without_bucket_or_decoder(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    manifest = load_manifest(repo / "minibwa_dist/features.toml")
+    _suite(tmp_path / "test/l2b-trailing-ambi", "test-ambi.sh", exit_code=0)
+
+    results = run_feature_suites(tmp_path, manifest, ("l2b-trailing-ambi",))
+
+    assert [result.name for result in results] == ["tests:l2b-trailing-ambi"]
+    assert results[0].passed
+    feature = next(f for f in manifest.features if f.name == "l2b-trailing-ambi")
+    assert feature.output == "conditional"
+    assert feature.tests == "test/l2b-trailing-ambi"
+    assert (repo / feature.tests / "test-ambi.sh").is_file()
+    assert (repo / feature.tests / "check-ambi.c").is_file()
+    assert (repo / "test/l2b-bucket/Makefile").is_file()
 
 
 def test_a_merged_features_suites_run_and_pass(tmp_path: Path) -> None:

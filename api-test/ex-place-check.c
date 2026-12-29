@@ -11,6 +11,7 @@ KSEQ_INIT(gzFile, gzread)
 /* Probe for Task 2 (mb_hit_place).  For every hit of every read it prints:
  *   <qname> <ctg> ts=<ts> te=<te> rev=<rev> is_alt=<is_alt> cg=<cigar|.> ||
  *     place: pri=<pri_ctg> lst=<lifted_st> len=<lifted_en> prev=<rev> liftable=<liftable>
+ *     subpl=<pri>:<st>:<rev>[,...]
  * so the test script can assert on the placement (pri contig name, lifted_st,
  * folded rev, liftable) without depending on internal tid numbering.
  *
@@ -35,8 +36,19 @@ int main(int argc, char *argv[])
 
 	mb_idx_t *idx = mb_idx_load(argv[1], 0);
 	assert(idx);
-	/* The loaders do not resolve .alt; the caller does.  This example needs it. */
-	mb_idx_set_alt_auto(idx, argv[1]);
+	/* The loaders never read an .alt; the caller names it.  This probe needs it:
+	 * without ALT records every hit is a plain identity placement, and the
+	 * output would look valid while testing nothing. */
+	char *alt_fn = (char*)malloc(strlen(argv[1]) + 5);
+	strcat(strcpy(alt_fn, argv[1]), ".alt");
+	if (mb_idx_set_alt(idx, alt_fn) <= 0) {
+		fprintf(stderr, "%s: no usable ALT records in '%s'\n", "ex-place-check", alt_fn);
+		free(alt_fn);
+		mb_idx_destroy(idx);
+		kseq_destroy(ks);
+		gzclose(f);
+		return 1;
+	}
 
 	while (kseq_read(ks) >= 0) {
 		mb_hit_t *hit;
@@ -68,11 +80,19 @@ int main(int argc, char *argv[])
 			saved = h->p = NULL;            /* prevent any accidental re-use */
 
 			pri_name = (pl.pri_tid >= 0) ? mb_idx_ctg_name(idx, pl.pri_tid) : "?";
-			printf("\t||\tplace:\tpri=%s\tlst=%ld\tlen=%ld\tprev=%d\tliftable=%d\n",
+			printf("\t||\tplace:\tpri=%s\tlst=%ld\tlen=%ld\tprev=%d\tliftable=%d\tsubpl=",
 				pri_name, (long)pl.lifted_st, (long)pl.lifted_en, pl.rev, pl.liftable);
+			/* Every sub-placement as <pri>:<st>:<rev>, comma-separated ('.' if none),
+			 * so a multi-block footprint can be asserted block by block. */
+			if (pl.n_subpl == 0) putchar('.');
+			for (i = 0; i < pl.n_subpl; ++i)
+				printf("%s%s:%ld:%d", i? "," : "", mb_idx_ctg_name(idx, pl.subpl[i].pri_tid),
+					(long)pl.subpl[i].st, pl.subpl[i].rev);
+			putchar('\n');
 		}
 		free(hit);
 	}
+	free(alt_fn);
 	mb_idx_destroy(idx);
 	kseq_destroy(ks);
 	gzclose(f);

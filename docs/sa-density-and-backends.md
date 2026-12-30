@@ -24,7 +24,7 @@ fewer SA entries (less RAM) but needs more BWT steps per lookup; denser sampling
 is the reverse.
 
 - `-u 4` → 1/16 (**the default** when `minibwa index` gets no `-u`; smallest RAM)
-- `-u 3` → 1/8 — ~5–6% faster mapping for ~+3 GB RAM
+- `-u 3` → 1/8 — ~12% faster mapping for ~+3 GB RAM
 - `-u 2` → 1/4 (denser still; rarely worth it)
 
 The rate is stored in the `.mbw` header, so **existing indexes keep working** —

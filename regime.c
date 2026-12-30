@@ -243,7 +243,7 @@ int mb_l2b_loadable(const char *fn, uint64_t *size){
 		if (fread(&len, 8, 1, fp) != 1) { fclose(fp); return 0; }
 		sum += len;
 	}
-	ok = sum == tot_len && fseeko(fp, (off_t)str_off, SEEK_SET) == 0 &&
+	ok = sum == tot_len && fseek(fp, (long)str_off, SEEK_SET) == 0 &&
 		l2b_strings_fit(fp, len_name, n_ctg) && l2b_strings_fit(fp, len_comm, n_ctg);
 	fclose(fp);
 	if (!ok) return 0;

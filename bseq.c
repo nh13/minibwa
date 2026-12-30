@@ -59,6 +59,13 @@ void mb_bseq_close(mb_bseq_file_t *fp)
 	free(fp);
 }
 
+const char *mb_bseq_error(mb_bseq_file_t *fp)
+{
+	int err;
+	const char *msg = gzerror(fp->fp, &err);
+	return err < 0? msg : 0;
+}
+
 static inline char *kstrdup(const kstring_t *s)
 {
 	char *t;

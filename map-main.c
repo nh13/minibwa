@@ -304,8 +304,15 @@ int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, int32_t n, const c
 	if (pl.fp_out != stdout && fclose(pl.fp_out) != 0) err = 1;
 	if (err && kom_verbose >= 1)
 		fprintf(stderr, "ERROR: failed to write output file '%s': %s\n", fn_out && strcmp(fn_out, "-")? fn_out : "stdout", errno? strerror(errno) : "write error");
-	for (i = 0; i < n; ++i)
+	for (i = 0; i < n; ++i) {
+		const char *msg = mb_bseq_error(pl.fp[i]);
+		if (msg) {
+			err = 1;
+			if (kom_verbose >= 1)
+				fprintf(stderr, "ERROR: failed to read file: %s\n", msg); // msg has the file name
+		}
 		mb_bseq_close(pl.fp[i]);
+	}
 	free(pl.fp);
 	return err? -1 : 0;
 }

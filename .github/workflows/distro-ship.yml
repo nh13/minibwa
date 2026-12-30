@@ -1,0 +1,81 @@
+name: distro-ship
+
+# Publish a candidate that waited for review. distro-sync opens an issue naming one gated
+# commit; adding the `ship` label to it publishes exactly that commit.
+#
+# An issue rather than a PR, because GitHub fires no `pull_request` event on a PR with
+# conflicts, and a rebased stack always conflicts with the one it replaces.
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  GH_REPO: ${{ github.repository }}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: distro-ship
+  cancel-in-progress: false
+
+jobs:
+  ship:
+    # Anyone can open an issue, so trust only the ones distro-sync wrote. Adding a label
+    # takes triage rights.
+    if: >-
+      github.event.label.name == 'ship' &&
+      github.event.issue.state == 'open' &&
+      github.event.issue.user.login == 'github-actions[bot]' &&
+      contains(github.event.issue.labels.*.name, 'candidate')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Publish the candidate this issue names
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BODY: ${{ github.event.issue.body }}
+          NUM: ${{ github.event.issue.number }}
+        run: |
+          HEAD=$(printf '%s\n' "$BODY" | tr -d '\r' \
+                 | sed -nE 's/^<!-- candidate: ([0-9a-f]{40}) -->$/\1/p')
+          if [ "$(printf '%s' "$HEAD" | grep -c .)" -ne 1 ]; then
+            echo "::error::the issue does not name exactly one candidate"; exit 1
+          fi
+          # The branch is gone when this is a rerun of a job that already published.
+          git fetch origin "refs/heads/candidate/$HEAD" || git cat-file -e "$HEAD^{commit}"
+          rc=0
+          python -m minibwa_dist.cli publish --remote origin --candidate "$HEAD" || rc=$?
+          if [ "$rc" -eq 4 ]; then
+            echo "explained=true" >> "$GITHUB_OUTPUT"
+            gh issue edit "$NUM" --remove-label ship
+            gh issue comment "$NUM" --body "Not published: \`feature-stack\` or \`dist\` moved after this candidate was built. \"When a feature stops applying\" in minibwa_dist/README.md says how to bring the resolved stack up to date."
+          fi
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          gh issue close "$NUM" --comment "Published \`${HEAD:0:7}\`."
+          for old in $(gh issue list --state open --label sync-problem --json number --jq '.[].number'); do
+            gh issue close "$old" --comment "Fixed by publishing \`${HEAD:0:7}\`."
+          done
+          git push origin --delete "candidate/$HEAD" || echo "::warning::candidate/$HEAD was not deleted"
+
+      - name: Say on the issue that shipping failed
+        if: failure() && steps.publish.outputs.explained != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUM: ${{ github.event.issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue edit "$NUM" --remove-label ship
+          gh issue comment "$NUM" --body "Shipping did not finish: $RUN_URL. Add the \`ship\` label to try again."

@@ -1,0 +1,70 @@
+name: distro-test
+
+# Everything a PR to the feature stack has to pass.
+on:
+  push:
+    branches: [feature-stack]
+  pull_request:
+    branches: [feature-stack]
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_URL: ${{ vars.DISTRO_UPSTREAM_URL || 'https://github.com/lh3/minibwa.git' }}
+  UPSTREAM_BRANCH: ${{ vars.DISTRO_UPSTREAM_BRANCH || 'master' }}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: distro-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tooling:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Configure git for the synthetic-repo fixtures
+        run: |
+          git config --global user.email "test@example.com"
+          git config --global user.name  "Test"
+          git config --global init.defaultBranch master
+      # Pinned, so that a new release cannot turn an unrelated change red.
+      - run: pip install ruff==0.16.1 pytest==9.1.1
+      - run: ruff check minibwa_dist/
+      - run: ruff format --check minibwa_dist/
+      - run: python -m pytest minibwa_dist/tests -v
+
+  stack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Check the PR is one well-formed feature commit, or after a merge, the stack
+        # GitHub lets whoever merges edit the message, which can lose the trailer.
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git config user.name  "minibwa-distro-bot"
+          git config user.email "noreply@github.com"
+          git fetch --no-tags "$UPSTREAM_URL" "+refs/heads/$UPSTREAM_BRANCH:refs/remotes/upstream/master"
+          python -m minibwa_dist.cli check --upstream refs/remotes/upstream/master \
+            --current origin/feature-stack ${HEAD_SHA:+--head "$HEAD_SHA"}
+
+  gate:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/distro-gate.yml
+    with:
+      ref: ${{ github.sha }}

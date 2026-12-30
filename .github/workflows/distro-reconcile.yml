@@ -1,0 +1,71 @@
+name: distro-reconcile
+
+# Compare each feature's recorded upstream status with the live PR, and report what is out
+# of date. Correcting it changes a commit on the stack, so a person does that.
+on:
+  schedule:
+    - cron: "31 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  GH_REPO: ${{ github.repository }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: feature-stack
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Compare recorded statuses with the live PRs
+        run: |
+          python -m minibwa_dist.cli upstream-prs > /tmp/prs.txt
+          while read -r pr; do
+            gh pr view "$pr" --repo lh3/minibwa --json number,state \
+              --jq '{(.number|tostring): (.state|ascii_downcase)}' </dev/null
+          done < /tmp/prs.txt | jq -s 'add // {}' > /tmp/prs.json
+          python -m minibwa_dist.cli reconcile --pr-states /tmp/prs.json | tee /tmp/rec.json
+
+      - name: Report statuses that are out of date
+        run: |
+          jq -r '.changes[] | "- `\(.feature)`: recorded `\(.old)`, now `\(.new)`" +
+                 (if .new == "merged" then ". Upstream has it, so remove it: dispatch distro-sync with `drop=\(.feature)`."
+                  else ". Correct it in `minibwa_dist/features/\(.feature).toml`." end)' \
+            /tmp/rec.json > /tmp/body.md
+          sh minibwa_dist/report-issue.sh "upstream: recorded statuses are out of date" /tmp/body.md
+
+      - name: List features never offered upstream, once a month
+        if: github.event_name == 'schedule'
+        run: |
+          [ "$(date -u +%d)" -le 07 ] || exit 0
+          jq -r 'if .nominations == [] then empty else
+                 "Upstream has never seen these. Offer them, or record why not:\n",
+                 (.nominations[] | "- [ ] `\(.)`") end' /tmp/rec.json > /tmp/body.md
+          sh minibwa_dist/report-issue.sh "upstream: features never offered to lh3/minibwa" /tmp/body.md
+
+      - name: File an issue on failure, or close the last one
+        if: always()
+        env:
+          STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          : > /tmp/body.md
+          if [ "$STATUS" != success ]; then
+            echo "Recorded upstream statuses may be stale. Run: $RUN_URL" > /tmp/body.md
+          fi
+          sh minibwa_dist/report-issue.sh "reconcile: run failed" /tmp/body.md

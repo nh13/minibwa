@@ -1,0 +1,120 @@
+name: distro-gate
+
+# Build a commit of the feature stack and prove it still aligns like upstream. Called
+# for every PR and for every candidate before it is published.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to gate"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  # The variables exist so a trial repository can stand in for upstream.
+  UPSTREAM_URL: ${{ vars.DISTRO_UPSTREAM_URL || 'https://github.com/lh3/minibwa.git' }}
+  UPSTREAM_BRANCH: ${{ vars.DISTRO_UPSTREAM_BRANCH || 'master' }}
+  # The bwa-mem3 revision the cp_occ backend is developed against.
+  BWAMEM3_SHA: 36131819a32dc4c226e601570dfd866038ec9ac1
+
+# `-o pipefail` is not in the default shell, and a failure hidden by a pipe would pass.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # SIMD tie-breaking can differ by architecture, so byte identity on one says nothing
+  # about the other.
+  identity:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Say which SIMD kernels this machine can run
+        # The kernels are chosen at run time, so a pass here covers only what the
+        # machine supports.
+        run: |
+          for isa in avx2 avx512bw; do
+            if grep -qw "$isa" /proc/cpuinfo; then echo "$isa: tested here"
+            else echo "$isa: NOT tested on this machine"; fi
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Build this commit and the upstream commit it sits on
+        # The base comes from the history itself. Comparing with a newer upstream would
+        # report upstream's own changes as differences made by a feature.
+        run: |
+          git fetch --no-tags "$UPSTREAM_URL" "+refs/heads/$UPSTREAM_BRANCH:refs/remotes/upstream/master"
+          BASE=$(git merge-base HEAD refs/remotes/upstream/master)
+          echo "upstream base: $BASE"
+          make -j"$(nproc)"
+          make -j"$(nproc)" -C api-test
+          git worktree add --detach /tmp/stock "$BASE"
+          make -C /tmp/stock -j"$(nproc)"
+
+      - name: Output gates
+        run: python -m minibwa_dist.cli gates --stock /tmp/stock/minibwa --workdir /tmp/gates
+
+      - name: Build without OpenMP
+        run: make clean && make -j"$(nproc)" omp=0
+
+  # The cp_occ backend is left out of a normal build, so nothing above compiles it.
+  cp-occ:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          path: minibwa
+      - name: See whether this stack has the backend
+        id: backend
+        working-directory: minibwa
+        run: |
+          if [ -f minibwa_dist/features/cp-occ-backend.toml ]; then echo "present=true" >> "$GITHUB_OUTPUT"
+          else echo "::notice::cp-occ-backend is not on this stack, so there is nothing to test"; fi
+      - name: Install what bwa-mem3 links against
+        if: steps.backend.outputs.present == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake libdeflate-dev libomp-dev zlib1g-dev
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        if: steps.backend.outputs.present == 'true'
+        with:
+          path: bwa-mem3
+          key: bwa-mem3-${{ matrix.os }}-${{ env.BWAMEM3_SHA }}
+      - name: Build bwa-mem3
+        if: steps.backend.outputs.present == 'true' && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git init -q bwa-mem3 && cd bwa-mem3
+          git fetch -q --depth 1 https://github.com/fg-labs/bwa-mem3.git "$BWAMEM3_SHA"
+          git checkout -q FETCH_HEAD
+          git submodule update --init --recursive --depth 1
+          # bwa-mem3 refuses compilers that make it slow. Only its output matters here.
+          make -j"$(nproc)" CXX=g++ CC=gcc ALLOW_UNSUPPORTED_COMPILER=1
+      - name: Build with the cp_occ backend and run its tests
+        if: steps.backend.outputs.present == 'true'
+        working-directory: minibwa
+        run: |
+          export BWAMEM3_DIR="$GITHUB_WORKSPACE/bwa-mem3"
+          make -j"$(nproc)" B2=1 BWAMEM3_DIR="$BWAMEM3_DIR"
+          make test-b2 B2=1 BWAMEM3_DIR="$BWAMEM3_DIR"

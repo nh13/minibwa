@@ -1,0 +1,5 @@
+# The distribution's own machinery, so upstream is never offered it.
+output = "identical"
+summary = "the settings, tooling and workflows that build this distribution"
+upstreamable = false
+upstream = { status = "unsubmitted" }

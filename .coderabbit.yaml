@@ -1,0 +1,13 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# CodeRabbit reviews only PRs to the default branch unless told otherwise. That is `dist`,
+# which no PR targets, so name the branches that PRs do target: `feature-stack`, and
+# `master` for work also offered to lh3/minibwa.
+#
+# A PR to `master` cannot carry this file, so the repository's configuration source is set
+# to Custom -> `dist`.
+reviews:
+  auto_review:
+    base_branches:
+      - "^feature-stack$"
+      - "^master$"

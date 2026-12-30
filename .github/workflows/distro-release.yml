@@ -1,0 +1,237 @@
+name: distro-release
+
+# Mirror an upstream release. Invoked manually after distro-sync has shipped the
+# matching `dist`, with exactly one of: the upstream tag `dist` was assembled on,
+# or -- when upstream has moved past its last tag without cutting a new one --
+# the untagged upstream commit `dist` was assembled on.
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Upstream tag to mirror, e.g. v0.6 (or leave empty and give base_sha)"
+        required: false
+        default: ""
+      base_sha:
+        description: "Untagged upstream commit dist was assembled on (or leave empty and give upstream_tag)"
+        required: false
+        default: ""
+      revision:
+        description: "Downstream revision counter"
+        required: true
+        default: "1"
+
+permissions:
+  contents: write
+
+# `gh` prefers a remote named `upstream` over `origin` when both are present,
+# and this job adds exactly that remote below to verify the tag lineage. The
+# read-only `gh release view --repo lh3/minibwa` call keeps its explicit
+# `--repo`, which wins over this env var; every other `gh` call in this
+# workflow needs the pin so it targets this fork, not lh3/minibwa.
+env:
+  GH_REPO: ${{ github.repository }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Decide what to release: one commit of `dist`, and the version it gets.
+  base:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.lineage.outputs.sha }}
+      nearest_tag: ${{ steps.lineage.outputs.nearest_tag }}
+      upstream_ref: ${{ steps.lineage.outputs.upstream_ref }}
+      version: ${{ steps.version.outputs.version }}
+    # workflow_dispatch inputs are attacker-controllable text (anyone who can
+    # trigger the workflow chooses them) and the last job holds contents: write --
+    # never splice `${{ inputs.* }}` straight into a run: script. Hoist them to
+    # job-level env once here and use "$TAG"/"$BASE_SHA"/"$REV" everywhere below.
+    env:
+      TAG: ${{ inputs.upstream_tag }}
+      BASE_SHA: ${{ inputs.base_sha }}
+      REV: ${{ inputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: dist
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Validate the dispatch inputs
+        # These are attacker-controllable text and reach `git tag`, a version
+        # string and a filename below. Constrain them here, once, rather than
+        # relying on whatever each downstream tool happens to reject.
+        run: |
+          case "$REV" in ''|*[!0-9]*)
+            echo "revision must be a positive integer, got '$REV'" >&2; exit 1;;
+          esac
+          # Exactly one base: a tag and a sha together would let either one
+          # vouch for a lineage the other never checked.
+          if [ -n "$TAG" ] && [ -n "$BASE_SHA" ] || [ -z "$TAG$BASE_SHA" ]; then
+            echo "give exactly one of upstream_tag or base_sha" >&2; exit 1
+          fi
+          if [ -n "$TAG" ]; then
+            case "$TAG" in *[!A-Za-z0-9._-]*)
+              echo "upstream_tag may only contain [A-Za-z0-9._-], got '$TAG'" >&2; exit 1;;
+            esac
+          else
+            case "$BASE_SHA" in *[!0-9a-f]*)
+              echo "base_sha must be lowercase hex, got '$BASE_SHA'" >&2; exit 1;;
+            esac
+            [ "${#BASE_SHA}" -ge 7 ] && [ "${#BASE_SHA}" -le 40 ] || {
+              echo "base_sha must be 7-40 hex digits, got '$BASE_SHA'" >&2; exit 1
+            }
+          fi
+
+      - name: Confirm dist was assembled from the requested upstream commit
+        id: lineage
+        # Compare with the base the build recorded. Ancestry cannot answer this: a dist
+        # built on any later commit still contains the tag.
+        run: |
+          git fetch --force origin '+refs/heads/*:refs/remotes/origin/*'
+          # `gh` prefers a remote named `upstream` over `origin` when resolving
+          # the base repo -- this remote's presence is exactly why the
+          # workflow-level GH_REPO pin above is required, not optional.
+          git remote add upstream https://github.com/lh3/minibwa.git 2>/dev/null || true
+          git fetch --force --tags upstream
+          test -f dist-manifest.json || { echo "dist-manifest.json missing from dist" >&2; exit 1; }
+          BASE=$(jq -r '.base // empty' dist-manifest.json)
+          [ -n "$BASE" ] || { echo "dist-manifest.json records no assembly base" >&2; exit 1; }
+          if [ -n "$TAG" ]; then
+            TAG_SHA=$(git rev-parse "${TAG}^{commit}")
+            [ "$BASE" = "$TAG_SHA" ] || {
+              echo "dist was assembled from ${BASE}, not ${TAG} (${TAG_SHA})" >&2
+              echo "run distro-sync first, unless upstream has moved past ${TAG}: it only builds on" >&2
+              echo "upstream's newest commit. Then release what dist holds: -f base_sha=${BASE}" >&2
+              exit 1
+            }
+            NEAREST_TAG="$TAG"
+            VERSION_BASE="${TAG#v}"
+            UPSTREAM_REF=""
+          else
+            # The operator names the sha they reviewed rather than this job
+            # reading it off `dist`: distro-sync can move `dist` between the
+            # review and the dispatch, and the release must be of what was seen.
+            WANT=$(git rev-parse --verify "${BASE_SHA}^{commit}")
+            [ "$BASE" = "$WANT" ] || {
+              echo "dist was assembled from ${BASE}, not ${BASE_SHA} (${WANT})" >&2
+              exit 1
+            }
+            git merge-base --is-ancestor "$BASE" upstream/master || {
+              echo "${BASE} is not on lh3/minibwa master" >&2; exit 1
+            }
+            # One commit, one tag family: a tagged base releases as v<tag>-nh13.N.
+            if EXACT=$(git describe --tags --exact-match --match 'v[0-9]*' \
+                         --exclude '*-nh13.*' "$BASE" 2>/dev/null); then
+              echo "${BASE} is upstream tag ${EXACT}; dispatch with upstream_tag=${EXACT}" >&2
+              exit 1
+            fi
+            NEAREST_TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*' \
+                            --exclude '*-nh13.*' "$BASE")
+            VERSION_BASE=$(python -m minibwa_dist.cli upstream-version \
+                             --rev "$BASE" --nearest-tag "$NEAREST_TAG")
+            UPSTREAM_REF="$BASE"
+          fi
+          # NEAREST_TAG is the tag itself when one was given, else the most
+          # recent upstream tag before BASE -- what the notes are written against.
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "nearest_tag=${NEAREST_TAG}"
+            echo "upstream_ref=${UPSTREAM_REF}"
+            echo "version_base=${VERSION_BASE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Choose the version
+        id: version
+        env:
+          VERSION_BASE: ${{ steps.lineage.outputs.version_base }}
+        run: |
+          VERSION="${VERSION_BASE}-nh13.${REV}"
+          # Fail now rather than after the build: re-cuts bump REV.
+          rc=0
+          git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" >/dev/null || rc=$?
+          case "$rc" in
+            0) echo "tag v${VERSION} already exists; bump revision" >&2; exit 1 ;;
+            2) ;;
+            *) echo "git ls-remote failed (exit ${rc})" >&2; exit "$rc" ;;
+          esac
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  # `dist` passed these before it was published, unless someone published it by hand.
+  gate:
+    needs: base
+    uses: ./.github/workflows/distro-gate.yml
+    with:
+      ref: ${{ needs.base.outputs.sha }}
+
+  release:
+    needs: [base, gate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.base.outputs.version }}
+      NEAREST_TAG: ${{ needs.base.outputs.nearest_tag }}
+      UPSTREAM_REF: ${{ needs.base.outputs.upstream_ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.base.outputs.sha }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Stamp the version
+        run: |
+          # MB_VERSION is a single #define at minibwa.h:6 and flows into the SAM
+          # @PG VN: tag, so this one line self-identifies every output file.
+          # distro-sync already stamped a `.dev+<sha>` value here; this replaces it.
+          python -m minibwa_dist.cli stamp --version "$VERSION"
+          grep -qF "MB_VERSION \"${VERSION}\"" minibwa.h
+          git config user.name  "minibwa-distro-bot"
+          git config user.email "noreply@github.com"
+          git add -- minibwa.h
+          git -c commit.gpgsign=false commit -m "release: minibwa ${VERSION}"
+
+      - name: Build it and check the version it reports
+        # The version is all that differs from the commit that passed the gates.
+        run: |
+          make -j"$(nproc)"
+          ./minibwa version | grep -Fx "${VERSION}"
+
+      - name: Render release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -n "$UPSTREAM_REF" ]; then
+            git fetch --no-tags https://github.com/lh3/minibwa.git "refs/tags/$NEAREST_TAG:refs/tags/$NEAREST_TAG"
+            # No upstream release to quote for an untagged commit, but lh3's
+            # subjects are his changelog ("r427: fixed a bug when counting mm").
+            git log --reverse --format='- %s (%h)' "${NEAREST_TAG}..${UPSTREAM_REF}" \
+              > /tmp/upstream-notes.md
+          else
+            gh release view "$NEAREST_TAG" --repo lh3/minibwa \
+              --json body --jq .body > /tmp/upstream-notes.md
+          fi
+          python -m minibwa_dist.cli notes \
+            --upstream-notes /tmp/upstream-notes.md \
+            --upstream-tag "$NEAREST_TAG" ${UPSTREAM_REF:+--upstream-ref "$UPSTREAM_REF"} \
+            > /tmp/notes.md
+
+      - name: Tag and push
+        run: |
+          git tag "v${VERSION}"
+          git push origin "v${VERSION}"
+
+      - uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
+        with:
+          tag_name: v${{ env.VERSION }}
+          name: minibwa ${{ env.VERSION }}
+          body_path: /tmp/notes.md

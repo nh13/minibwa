@@ -76,6 +76,19 @@ extern "C" void *malloc(size_t n) ALLOC_NOEXCEPT { return c_fails(n)? nullptr : 
 extern "C" void *calloc(size_t n, size_t s) ALLOC_NOEXCEPT { return c_fails(n * s)? nullptr : REAL_CALLOC(n, s); }
 extern "C" void *realloc(void *p, size_t n) ALLOC_NOEXCEPT { return c_fails(n)? nullptr : REAL_REALLOC(p, n); }
 #endif
+#if defined(__GLIBC__)
+// glibc callocs a record for each thread_local destructor it registers, and
+// aborts by itself if that fails. Neither count nor fail those requests.
+extern "C" int __cxa_thread_atexit_impl(void (*)(void*), void*, void*);
+extern "C" int __cxa_thread_atexit(void (*dtor)(void*), void *obj, void *dso) noexcept
+{
+    const bool was = c_armed;
+    c_armed = false;
+    const int ret = __cxa_thread_atexit_impl(dtor, obj, dso);
+    c_armed = was;
+    return ret;
+}
+#endif
 
 // Only the test build of b2idx.cpp renames these calls, allowing us to verify
 // the real bns destructor runs even when vector construction throws.

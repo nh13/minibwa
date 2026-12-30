@@ -263,6 +263,13 @@ Dual gap open penalty [12,23]. If
 .I INT2
 is not specified, it is set to
 .IR INT1 .
+Penalties can't be negative. The sum of
+.BR -A ,
+both
+.B -O
+and both
+.B -E
+values can't exceed 127.
 .TP
 .B -E \fIINT1\fR[,\fIINT2\fR]
 Dual gap extension penalty [2,1]; must be positive. If

@@ -558,6 +558,10 @@ int main_map(int argc, char *argv[])
 		fprintf(stderr, "[ERROR] -A and -E must be positive\n");
 		return 1;
 	}
+	if (mo.q < 0 || mo.q2 < 0 || (int64_t)mo.a + mo.q + mo.e + mo.q2 + mo.e2 > 127) { // ksw2 uses 8-bit scores
+		fprintf(stderr, "[ERROR] -O must be non-negative and the sum of -A and both -O,-E pairs must not exceed 127\n");
+		return 1;
+	}
 	if (mo.b <= 0 || mo.b > 2 * (mo.q + mo.e) || mo.b > 2 * (mo.q2 + mo.e2)) { // otherwise no CIGAR from ksw2, or wrong NM
 		fprintf(stderr, "[ERROR] -B must be within [1,2*(O+E)] for each -O,-E pair\n");
 		return 1;

@@ -554,8 +554,8 @@ int main_map(int argc, char *argv[])
 	if (mo.flag & MB_F_NO_ALN) mo.flag |= MB_F_NO_PAIRING | MB_F_PAF;
 	if (argc - o.ind < 2)
 		return usage_map(stderr, &mo);
-	if (mo.e <= 0 || mo.e2 <= 0) { // gap length is divided by E
-		fprintf(stderr, "[ERROR] -E must be positive\n");
+	if (mo.a <= 0 || mo.e <= 0 || mo.e2 <= 0) { // both are used as divisors
+		fprintf(stderr, "[ERROR] -A and -E must be positive\n");
 		return 1;
 	}
 	if (mo.b <= 0 || mo.b > 2 * (mo.q + mo.e) || mo.b > 2 * (mo.q2 + mo.e2)) { // otherwise no CIGAR from ksw2, or wrong NM

@@ -554,6 +554,10 @@ int main_map(int argc, char *argv[])
 	if (mo.flag & MB_F_NO_ALN) mo.flag |= MB_F_NO_PAIRING | MB_F_PAF;
 	if (argc - o.ind < 2)
 		return usage_map(stderr, &mo);
+	if (mo.b <= 0 || mo.b > 2 * (mo.q + mo.e) || mo.b > 2 * (mo.q2 + mo.e2)) { // otherwise no CIGAR from ksw2, or wrong NM
+		fprintf(stderr, "[ERROR] -B must be within [1,2*(O+E)] for each -O,-E pair\n");
+		return 1;
+	}
 
 	is_meth = !!(mo.flag & MB_F_METH);
 	idx = use_mmap? mb_idx_load_mmap(argv[o.ind], is_meth, mmap_preload) : mb_idx_load(argv[o.ind], is_meth);

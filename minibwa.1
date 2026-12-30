@@ -254,7 +254,9 @@ For mixed short and long reads but optimized for short reads. It is equivalent t
 Match score [2]
 .TP
 .BI -B \ INT
-Mismatch penalty [8]
+Mismatch penalty [8]; must be positive and at most
+.RI 2( O + E )
+for either pair of gap penalties
 .TP
 .B -O \fIINT1\fR[,\fIINT2\fR]
 Dual gap open penalty [12,23]. If

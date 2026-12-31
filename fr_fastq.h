@@ -6,9 +6,9 @@
  * field exactly once.
  *
  * The parser is not tied to any one decompressor: it pulls bytes through a
- * caller-supplied callback (fr_read_fn) + opaque context. bseq.c feeds it
- * gzread over a gzFile, which transparently handles both gzip and plaintext, so
- * the same parser serves an in-process .gz file and a decompressed plaintext
+ * caller-supplied callback (fr_read_fn) + opaque context. The one in
+ * bseq.c calls inflate(), or passes plaintext through if it is not gzip, so the
+ * same parser serves an in-process .gz file and a decompressed plaintext
  * pipe on stdin.
  *
  * The grammar matches kseq's exactly so output is byte-identical:
@@ -23,7 +23,7 @@
  *     sequence length;
  *   - at end of input, the cases where kseq's result depends on whether it has
  *     already seen EOF (a trailing lone header char, a '\r' as the final byte)
- *     follow kseq over a source that fills every read (gzread) with its 16 KiB
+ *     follow kseq over a source that fills every read (as gzread does) with its 16 KiB
  *     buffer: kseq has seen EOF unless the input length is a multiple of 16 KiB.
  *
  * Slice pointers returned by fr_fastq_next() reference parser-internal storage
@@ -41,8 +41,9 @@ extern "C" {
 typedef struct fr_fastq fr_fastq_t;
 
 /* Byte-source callback: read up to `len` bytes into `buf` from `ctx`. Returns
- * the number of bytes read (0 at clean EOF, -1 on a decode/read error). This is
- * the exact contract of zlib's gzread. */
+ * the number of bytes read, 0 at EOF, or -1 on a decode/read error, which drops the
+ * record being parsed. Only the end or an error makes a read short, as with
+ * zlib's gzread. */
 typedef int (*fr_read_fn)(void *ctx, unsigned char *buf, int len);
 
 /* One parsed record. Lengths are exact; pointers are NOT guaranteed to be

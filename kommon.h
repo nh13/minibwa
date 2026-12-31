@@ -2,6 +2,7 @@
 #define HL_HEADER
 
 #include <stdint.h>
+#include <stdio.h>
 
 #define kom_malloc(type, cnt)       ((type*)malloc((cnt) * sizeof(type)))
 #define kom_calloc(type, cnt)       ((type*)calloc((cnt), sizeof(type)))
@@ -44,6 +45,12 @@ extern "C" {
 #endif
 
 extern int kom_verbose, kom_dbg, kom_dbg_flag;
+
+// how kom_for() runs its jobs: on kom_for_nt threads through kom_for_func (kt_for() fits), or one by one if it is NULL (default)
+extern int kom_for_nt;
+extern void (*kom_for_func)(int n_threads, void (*func)(void*,long,int), void *data, long n);
+void kom_for(void (*func)(void*,long,int), void *data, long n);
+uint64_t kom_fread_huge(FILE *fp, uint64_t size, void *a); // fread() for large blocks, through kom_for() on a regular file; returns bytes read
 
 char *kom_strdup(const char *src);
 int64_t kom_parse_num(const char *str, char **q);

@@ -309,7 +309,7 @@ l2b_t *l2b_load(const char *fn)
 	l2b->cat_comm = kom_malloc(char, len_comm);
 	fread(l2b->ambi, 16, l2b->n_ambi, fp);
 	fread(l2b->mask, 16, l2b->n_mask, fp);
-	fread(l2b->pac, 8, l2b->n_pac, fp);
+	if (kom_fread_huge(fp, l2b->n_pac << 3, l2b->pac) != l2b->n_pac << 3) goto load_failure;
 	fread(l2b->cat_name, 1, len_name, fp);
 	fread(l2b->cat_comm, 1, len_comm, fp);
 	p_name = l2b->cat_name, p_comm = l2b->cat_comm;

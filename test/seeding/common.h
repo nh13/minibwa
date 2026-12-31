@@ -50,7 +50,7 @@ typedef struct { int32_t n, *len; uint8_t **seq; } reads_t;
 
 // reads of 0-400 bp on both strands with mismatches, some with N, some running off an end of the text; every 500th is
 // 3-20 kb with errors, for more than 64 intervals
-static reads_t make_reads(const l2b_t *l2b, int32_t n)
+static inline reads_t make_reads(const l2b_t *l2b, int32_t n)
 {
 	reads_t r = { n, malloc(n * sizeof(int32_t)), malloc(n * sizeof(uint8_t*)) };
 	int64_t tot = l2b->tot_len * 2;
@@ -93,7 +93,7 @@ static inline int write_pairs(const l2b_t *l2b, const char *fn1, const char *fn2
 	return i != 0 || j != 0;
 }
 
-static mb_idx_t load_index(const char *prefix)
+static inline mb_idx_t load_index(const char *prefix)
 {
 	char fn[4096];
 	mb_idx_t idx;

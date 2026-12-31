@@ -340,6 +340,7 @@ double kom_percent_cpu(void)
  * mmap loader *
  ***************/
 
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -371,4 +372,62 @@ void *kom_mmap_file(const char *fn, size_t *len, int preload)
 int kom_munmap(void *base, size_t map_len) // a simple wrapper
 {
 	return munmap(base, map_len);
+}
+
+/*********************
+ * Parallel for/read *
+ *********************/
+
+int kom_for_nt = 1;
+void (*kom_for_func)(int, void (*)(void*,long,int), void*, long) = 0;
+
+void kom_for(void (*func)(void*,long,int), void *data, long n)
+{
+	long i;
+	if (kom_for_func && kom_for_nt > 1 && n > 1) kom_for_func(kom_for_nt, func, data, n);
+	else for (i = 0; i < n; ++i) func(data, i, 0);
+}
+
+#ifndef KOM_FREAD_BLK // smaller in test/seeding/test-load.sh
+#define KOM_FREAD_BLK 0x1000000 // 16M
+#endif
+
+typedef struct {
+	int fd, failed;
+	off_t off;
+	uint64_t size;
+	uint8_t *a;
+} pread_aux_t;
+
+static void pread_worker(void *data, long i, int tid)
+{
+	pread_aux_t *p = (pread_aux_t*)data;
+	uint64_t st = (uint64_t)i * KOM_FREAD_BLK, en = st + KOM_FREAD_BLK < p->size? st + KOM_FREAD_BLK : p->size;
+	while (st < en) {
+		ssize_t x = pread(p->fd, p->a + st, en - st, p->off + st);
+		if (x < 0 && errno == EINTR) continue;
+		if (x <= 0) { __sync_fetch_and_or(&p->failed, 1); return; }
+		st += x;
+	}
+}
+
+uint64_t kom_fread_huge(FILE *fp, uint64_t size, void *a)
+{ // Mac/Darwin has a bug when reading data longer than 2GB. This function fixes this issue by reading data in small chunks
+	uint64_t offset = 0;
+	struct stat st;
+	pread_aux_t p;
+	if (kom_for_func && kom_for_nt > 1 && size > KOM_FREAD_BLK && fstat(fileno(fp), &st) == 0 && S_ISREG(st.st_mode)
+		&& (p.off = ftello(fp)) >= 0 && st.st_size >= p.off && (uint64_t)(st.st_size - p.off) >= size)
+	{
+		p.fd = fileno(fp), p.failed = 0, p.size = size, p.a = (uint8_t*)a;
+		kom_for(pread_worker, &p, (size + KOM_FREAD_BLK - 1) / KOM_FREAD_BLK);
+		if (!p.failed && fseeko(fp, p.off + size, SEEK_SET) == 0) return size;
+		if (fseeko(fp, p.off, SEEK_SET) != 0) return 0;
+	}
+	while (size) {
+		size_t x = KOM_FREAD_BLK < size? KOM_FREAD_BLK : size;
+		if ((x = fread((uint8_t*)a + offset, 1, x, fp)) == 0) break;
+		size -= x; offset += x;
+	}
+	return offset;
 }

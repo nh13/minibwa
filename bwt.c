@@ -805,18 +805,6 @@ void mb_bwt_cache(mb_bwt_t *bwt, int32_t len)
  * Read/write BWT and SA *
  *************************/
 
-static uint64_t read_huge(FILE *fp, uint64_t size, void *a)
-{ // Mac/Darwin has a bug when reading data longer than 2GB. This function fixes this issue by reading data in small chunks
-	const int bufsize = 0x1000000; // 16M block
-	uint64_t offset = 0;
-	while (size) {
-		int x = bufsize < size? bufsize : size;
-		if ((x = fread(a + offset, 1, x, fp)) == 0) break;
-		size -= x; offset += x;
-	}
-	return offset;
-}
-
 mb_bwt_t *mb_bwt_load_raw(const char *fn)
 {
 	mb_bwt_t *bwt;
@@ -832,7 +820,7 @@ mb_bwt_t *mb_bwt_load_raw(const char *fn)
 	fread(&primary, sizeof(uint64_t), 1, fp);
 	fread(L2 + 1, sizeof(uint64_t), 4, fp);
 	L2[0] = 0;
-	read_huge(fp, raw_size<<2, raw);
+	kom_fread_huge(fp, raw_size<<2, raw);
 	fclose(fp);
 	bwt = mb_bwt_init_from_raw(0, raw, L2[4], primary);
 	free(raw);
@@ -878,7 +866,7 @@ mb_bwt_t *mb_bwt_load(const char *fn)
 	bwt->seq_len = bwt->L2[4];
 	bwt->data_len = mb_bwt_data_len(bwt->seq_len);
 	bwt->data = kom_calloc(uint64_t, bwt->data_len);
-	read_huge(fp, bwt->data_len << 3, bwt->data);
+	if (kom_fread_huge(fp, bwt->data_len << 3, bwt->data) != bwt->data_len << 3) { mb_bwt_destroy(bwt); fclose(fp); return NULL; }
 	fread(&bwt->n_sa, 8, 1, fp);
 	if (bwt->sa_bit != (uint32_t)-1 && bwt->n_sa > 0) {
 		uint64_t expected_n_sa = (bwt->seq_len + (1ULL << bwt->sa_bit)) >> bwt->sa_bit;
@@ -887,7 +875,7 @@ mb_bwt_t *mb_bwt_load(const char *fn)
 			return NULL;
 		}
 		bwt->sa = kom_malloc(uint64_t, bwt->n_sa);
-		fread(bwt->sa, 8, bwt->n_sa, fp);
+		if (kom_fread_huge(fp, bwt->n_sa << 3, bwt->sa) != bwt->n_sa << 3) { mb_bwt_destroy(bwt); fclose(fp); return NULL; }
 	}
 	fclose(fp);
 	return bwt;

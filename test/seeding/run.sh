@@ -12,7 +12,7 @@ case $(uname -m) in x86_64) ARCH_FLAGS="-msse4.2 -mpopcnt" ;; *) ARCH_FLAGS= ;; 
 run_check() { # NAME [index options]
 	name=$1; shift
 	(cd "$MDIR" && ${CC:-cc} -std=gnu99 -Wall -O2 $ARCH_FLAGS ${CFLAGS:-} -I. "$SDIR/check-$name.c" \
-		seed.c bwt.c l2bit.c kommon.c kalloc.c -lz -lm -o "$TMPD/check")
+		seed.c bwt.c l2bit.c kommon.c kalloc.c kthread.c -lz -lm -lpthread -o "$TMPD/check")
 	"$TMPD/check" genome "$TMPD/ref.fa"
 	"$MINIBWA" index "$@" "$TMPD/ref.fa" "$TMPD/ref" 2> "$TMPD/log" || { cat "$TMPD/log" >&2; exit 1; }
 	"$TMPD/check" "$TMPD/ref"

@@ -725,6 +725,7 @@ int main_map(int argc, char *argv[])
 		return usage_map(stderr, &mo);
 
 	is_meth = !!(mo.flag & MB_F_METH);
+	kom_for_nt = mo.n_thread, kom_for_func = kt_for;
 	idx = use_mmap? mb_idx_load_mmap(argv[o.ind], is_meth, mmap_preload) : mb_idx_load(argv[o.ind], is_meth);
 	kom_assert(idx, "failed to load the index.");
 	if (kom_verbose >= 3)
@@ -839,6 +840,7 @@ int main_mem(int argc, char *argv[])
 	}
 	if (argc - o.ind < 2) return usage_mem(stderr, &mo);
 
+	kom_for_nt = mo.n_thread, kom_for_func = kt_for;
 	idx = mb_idx_load(argv[o.ind], !!(mo.flag & MB_F_METH));
 	kom_assert(idx, "failed to load the index.");
 	if (kom_verbose >= 3)

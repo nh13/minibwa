@@ -1,0 +1,5 @@
+# After lh3/minibwa#79 by Jacob Schreiber, which also loads the index with threads.
+output = "identical"
+summary = "read the BWT, the suffix array and the packed reference with the mapping threads (-t); --mmap is unchanged"
+tests = ["test/seeding/test-load.sh"]
+upstream = { status = "unsubmitted" }

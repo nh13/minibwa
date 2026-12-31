@@ -6,6 +6,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <string.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <zlib.h>
 #include "kommon.h"
@@ -20,12 +21,83 @@ KSTREAM_INIT(gzFile, gzread, 0x10000)
 
 #define MB_MAX_PEN_CLIP 32767 // upper bound for -L
 
+#define MB_N_RAMP 4
+
+// Read the k-th batch, from 0. Batch boundaries don't affect how single-end reads are
+// mapped, so there the first MB_N_RAMP batches are opt->mb_size/16, /8, /4 and /2 bases: mapping starts early, not after
+// the first full batch, which can hold most of a small long-read run. Pairs keep full batches, as the insert size is
+// estimated from each batch.
+static mb_bseq1_t *mb_read_batch(const mb_opt_t *opt, int32_t n_fp, mb_bseq_file_t **fp, int64_t k, int *n_seq)
+{
+	int min_cnt = 40000; // should be smaller than opt->mb_size / (read_len * 2) for typical paired-end reads
+	int with_qual = !(opt->flag & MB_F_PAF);
+	int with_comment = !!(opt->flag & MB_F_COPY_COMMENT);
+	int is_pe = !!(opt->flag & MB_F_PE);
+	int64_t size = opt->mb_size;
+	mb_bseq1_t *seq;
+	if (n_fp > 1) return mb_bseq_read_frag(n_fp, fp, size, with_qual, with_comment, n_seq);
+	if (!is_pe && k < MB_N_RAMP) size >>= MB_N_RAMP - k, min_cnt = 0;
+	do { // a malformed record ends a batch; if it is the first one, the batch is empty but there may be more reads
+		seq = mb_bseq_read(fp[0], size, with_qual, with_comment, is_pe, min_cnt, opt->max_mb_size, n_seq);
+	} while (seq == 0 && !mb_bseq_eof(fp[0]) && mb_bseq_error(fp[0]) == 0);
+	return seq;
+}
+
+// The input files. With 2+ threads, another thread reads the first batch while the index loads.
+typedef struct {
+	mb_opt_t opt;
+	int32_t n, n_open, err; // n_open < n if fn[n_open] could not be opened, with errno in err
+	const char **fn;
+	mb_bseq_file_t **fp;
+	int32_t is_running; // whether the thread is to be joined; until then, it owns fp[], seq and n_seq
+	pthread_t tid;
+	mb_bseq1_t *seq; // the first batch
+	int n_seq;
+} mb_input_t;
+
+static void *mb_input_worker(void *data)
+{
+	mb_input_t *in = (mb_input_t*)data;
+	in->seq = mb_read_batch(&in->opt, in->n, in->fp, 0, &in->n_seq);
+	return 0;
+}
+
+// Open the files and start reading. An error here is kept for mb_map_file(), so that one in the index comes first.
+static mb_input_t *mb_input_start(const mb_opt_t *opt, int32_t n, const char **fn)
+{
+	mb_input_t *in = kom_calloc(mb_input_t, 1); // on the heap, as an error can end main() while the thread runs
+	in->opt = *opt, in->n = n, in->fn = fn;
+	in->fp = kom_calloc(mb_bseq_file_t*, n);
+	for (in->n_open = 0; in->n_open < n; ++in->n_open)
+		if ((in->fp[in->n_open] = mb_bseq_open(fn[in->n_open])) == 0) {
+			in->err = errno;
+			break;
+		}
+	if (in->n_open == n && opt->n_thread > 1)
+		in->is_running = pthread_create(&in->tid, 0, mb_input_worker, in) == 0;
+	return in;
+}
+
+static void mb_input_join(mb_input_t *in)
+{
+	if (in->is_running) pthread_join(in->tid, 0);
+	in->is_running = 0;
+}
+
+static void mb_input_destroy(mb_input_t *in)
+{
+	int32_t i;
+	for (i = 0; i < in->n_open; ++i)
+		mb_bseq_close(in->fp[i]);
+	free(in->fp); free(in);
+}
+
 typedef struct {
 	int32_t n_fp, n_threads;
-	int64_t n_base, n_seq;
-	int64_t mb_size; // mini-batch size
+	int64_t n_base, n_seq, n_batch;
 	const mb_opt_t *opt;
 	mb_bseq_file_t **fp;
+	mb_input_t *in;
 	const mb_idx_t *idx;
 	FILE *fp_out;
 } pipeline_t;
@@ -184,19 +256,19 @@ static void worker_for_format(void *data, long i, int tid)
 
 static void *worker_pipeline(void *shared, int step, void *in)
 {
-	const int min_read_cnt = 40000; // should be smaller than opt->mb_size / (read_len * 2) for typical paired-end reads
 	int i, j, k;
     pipeline_t *p = (pipeline_t*)shared;
 	const mb_opt_t *opt = p->opt;
     if (step == 0) { // step 0: read sequences
-		int with_qual = !(opt->flag & MB_F_PAF);
-		int with_comment = !!(opt->flag & MB_F_COPY_COMMENT);
 		int frag_mode = (p->n_fp > 1 || !!(opt->flag & MB_F_PE));
         step_t *s;
 		if (ferror(p->fp_out)) return 0; // stop reading if the output has failed
         s = kom_calloc(step_t, 1);
-		if (p->n_fp > 1) s->seq = mb_bseq_read_frag(p->n_fp, p->fp, p->mb_size, with_qual, with_comment, &s->n_seq);
-		else s->seq = mb_bseq_read(p->fp[0], p->mb_size, with_qual, with_comment, frag_mode, min_read_cnt, opt->max_mb_size, &s->n_seq);
+		if (p->n_batch == 0 && p->in->is_running) {
+			mb_input_join(p->in);
+			s->seq = p->in->seq, s->n_seq = p->in->n_seq;
+		} else s->seq = mb_read_batch(opt, p->n_fp, p->fp, p->n_batch, &s->n_seq);
+		++p->n_batch;
 		if (s->seq) {
 			int32_t sb_len, sb_off;
 			s->p = p;
@@ -312,45 +384,29 @@ static void *worker_pipeline(void *shared, int step, void *in)
     return 0;
 }
 
-static mb_bseq_file_t **mb_open_bseqs(int n, const char **fn)
+static int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, mb_input_t *in, const char *hdr, const char *fn_out)
 {
-	mb_bseq_file_t **fp;
-	int32_t i, j;
-	fp = kom_calloc(mb_bseq_file_t*, n);
-	for (i = 0; i < n; ++i) {
-		if ((fp[i] = mb_bseq_open(fn[i])) == 0) {
-			if (kom_verbose >= 1)
-				fprintf(stderr, "ERROR: failed to open file '%s': %s\n", fn[i], strerror(errno));
-			for (j = 0; j < i; ++j)
-				mb_bseq_close(fp[j]);
-			free(fp);
-			return 0;
-		}
-	}
-	return fp;
-}
-
-int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, int32_t n, const char **fn, const char *hdr, const char *fn_out)
-{
-	int32_t i, pl_thread, err;
+	int32_t i, n = in->n, pl_thread, err;
 	pipeline_t pl;
-	if (n < 1) return -1;
+	if (in->n_open < n) {
+		if (kom_verbose >= 1)
+			fprintf(stderr, "ERROR: failed to open file '%s': %s\n", in->fn[in->n_open], strerror(in->err));
+		mb_input_destroy(in);
+		return -1;
+	}
 	memset(&pl, 0, sizeof(pipeline_t));
 	pl.n_fp = n;
-	pl.fp = mb_open_bseqs(pl.n_fp, fn);
-	if (pl.fp == 0) return -1;
+	pl.fp = in->fp;
+	pl.in = in;
 	pl.fp_out = fn_out == 0 || strcmp(fn_out, "-") == 0? stdout : fopen(fn_out, "wb");
 	if (pl.fp_out == 0) {
 		if (kom_verbose >= 1)
 			fprintf(stderr, "ERROR: failed to open output file '%s': %s\n", fn_out, strerror(errno));
-		for (i = 0; i < n; ++i)
-			mb_bseq_close(pl.fp[i]);
-		free(pl.fp);
+		if (!in->is_running) mb_input_destroy(in); // otherwise leave it; waiting for the thread could take forever on a pipe
 		return -1;
 	}
 	if (hdr) fputs(hdr, pl.fp_out);
 	pl.opt = opt, pl.idx = idx;
-	pl.mb_size = opt->mb_size;
 	pl_thread = opt->n_thread <= 2? opt->n_thread : 3;
 
 	kt_pipeline(pl_thread, worker_pipeline, &pl, 3);
@@ -360,6 +416,7 @@ int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, int32_t n, const c
 	if (pl.fp_out != stdout && fclose(pl.fp_out) != 0) err = 1;
 	if (err && kom_verbose >= 1)
 		fprintf(stderr, "ERROR: failed to write output file '%s': %s\n", fn_out && strcmp(fn_out, "-")? fn_out : "stdout", errno? strerror(errno) : "write error");
+	if (in->is_running) return -1; // the output failed before the first batch was needed; as above, don't wait
 	for (i = 0; i < n; ++i) {
 		const char *msg = mb_bseq_error(pl.fp[i]);
 		if (msg) {
@@ -367,9 +424,8 @@ int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, int32_t n, const c
 			if (kom_verbose >= 1)
 				fprintf(stderr, "ERROR: failed to read file: %s\n", msg); // msg has the file name
 		}
-		mb_bseq_close(pl.fp[i]);
 	}
-	free(pl.fp);
+	mb_input_destroy(in);
 	return err? -1 : 0;
 }
 
@@ -709,6 +765,7 @@ int main_map(int argc, char *argv[])
 	const char *opt_str = "x:o:k:c:m:p:A:B:U:b:O:E:L:t:K:N:PyYR:H:aul:w:W:g:5s:fI:";
 	int32_t c, use_mmap = 0, mmap_preload = 1, is_meth = 0, ret;
 	mb_idx_t *idx;
+	mb_input_t *in;
 	mb_opt_t mo;
 	char *fn_out = 0, *rg_line = 0, *s;
 	const char *forced_regime = 0;
@@ -1031,6 +1088,7 @@ int main_map(int argc, char *argv[])
 		if (kom_verbose >= 3)
 			fprintf(stderr, "[M::regime] selected '%s' (est %.1f GB; budget %.1f GB)\n",
 			        rgs[pick].name, rgs[pick].est_ram/1e9, budget/1e9);
+		in = mb_input_start(&mo, argc - (o.ind + 1), (const char**)&argv[o.ind+1]);
 		idx = mb_idx_load_regime(argv[o.ind], &rgs[pick], use_mmap, mmap_preload);
 	}
 	kom_assert(idx, "failed to load the index.");
@@ -1053,7 +1111,7 @@ int main_map(int argc, char *argv[])
 	}
 	if (hdr_ins.s) free(hdr_ins.s);
 
-	ret = mb_map_file(&mo, idx, argc - (o.ind + 1), (const char**)&argv[o.ind+1], hdr.s, fn_out);
+	ret = mb_map_file(&mo, idx, in, hdr.s, fn_out);
 	free(hdr.s);
 	mb_idx_destroy(idx);
 	return ret < 0? 1 : 0;
@@ -1129,6 +1187,7 @@ int main_mem(int argc, char *argv[])
 	int32_t no_alt = 0, info = 0;
 	kstring_t hdr_ins = {0,0,0}, hdr = {0,0,0};
 	mb_idx_t *idx;
+	mb_input_t *in;
 
 	mb_opt_init(&mo);
 	mo.flag |= MB_F_WRITE_MD; // bwa-mem always writes MD
@@ -1210,6 +1269,7 @@ int main_mem(int argc, char *argv[])
 	}
 	if (argc - o.ind < 2) return usage_mem(stderr, &mo);
 
+	in = mb_input_start(&mo, argc - (o.ind + 1), (const char**)&argv[o.ind+1]);
 	idx = mb_idx_load(argv[o.ind], !!(mo.flag & MB_F_METH));
 	kom_assert(idx, "failed to load the index.");
 	if (mb_load_alt(idx, argv[o.ind], alt_fn, no_alt) != 0) {
@@ -1224,7 +1284,7 @@ int main_mem(int argc, char *argv[])
 	if (ret < 0) return 1; // TODO: free idx and out.s
 	if (hdr_ins.l > 0) kom_sprintf_lite(&hdr, "%s", hdr_ins.s);
 	if (hdr_ins.s) free(hdr_ins.s);
-	ret = mb_map_file(&mo, idx, argc - (o.ind + 1), (const char**)&argv[o.ind+1], hdr.s, fn_out);
+	ret = mb_map_file(&mo, idx, in, hdr.s, fn_out);
 	free(hdr.s);
 	mb_idx_destroy(idx);
 	return ret < 0? 1 : 0;

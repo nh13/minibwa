@@ -1,0 +1,8 @@
+# The part of lh3/minibwa#79's first-batch streaming that measured as a gain. Mapping pairs while the batch is still
+# being read gained nothing more on hg38 (5.75 s against 5.73 s for 1M pairs, M3 Ultra).
+output = "conditional"
+condition = "in a single input file, a malformed record is at the start of a batch; stock ends the input there with one thread"
+negative = "align the chrM fixture (no malformed records); SAM must be byte-identical to stock"
+summary = "read the first batch while the index loads, and start -x lr and other single-end modes with small batches (about 5% less time for 1M short-read pairs or 11x 10k HiFi reads); in a single input file, a malformed record at the start of a batch no longer ends the input"
+tests = ["test/early-batch.sh"]
+upstream = { status = "unsubmitted" }

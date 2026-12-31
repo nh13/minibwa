@@ -554,6 +554,10 @@ batch is at least
 in size. If there are less than 40000 sequences in the batch, continue to read
 until the size reaches
 .IR NUM2 .
+With one input file and pairing off, as with
+.BR "-x lr" ,
+the first four batches are smaller, so that mapping starts sooner; this does
+not change the output.
 .TP
 .BR --mmap [= lite ]
 Load the index by mapping the index files to RAM. With this option, the

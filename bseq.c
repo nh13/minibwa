@@ -6,12 +6,10 @@
 #include "bseq.h"
 #include "kommon.h"
 #include "fr_fastq.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <zlib.h>
-
-/* Byte source for the fr_fastq parser: stock zlib gzread. gzread transparently
- * passes plaintext through when the input is not gzip, so the same path serves
- * an in-process .gz file and a decompressed plaintext pipe on stdin. */
-static int mb_src_read(void *ctx, unsigned char *buf, int len) { return gzread((gzFile)ctx, buf, len); }
 
 #define kvec_t(type) struct { size_t n, m; type *a; }
 
@@ -40,8 +38,112 @@ static int mb_src_read(void *ctx, unsigned char *buf, int len) { return gzread((
 
 #define CHECK_PAIR_THRES 1000000
 
+#define MB_GZ_BUF 0x20000
+
+/* Byte source for the fr_fastq parser: gzip'd input, or plain text as it is.
+ *
+ * This calls inflate() rather than gzread(), because no use of gzread() reports
+ * all the truncated files and no others. Since zlib 1.3.2, the gzread() after a
+ * truncation clears the error, and the last gzread() of an intact file sets the
+ * same error if the file's size is a multiple of zlib's buffer size. */
+typedef struct {
+	int fd;
+	int8_t eof;    // no more bytes in fd
+	int8_t state;  // MB_GZ_*
+	int8_t is_bad; // damaged, or not readable; not set if the input is only truncated
+	z_stream z;    // z.next_in and z.avail_in are the unused part of buf[]
+	char *fn;
+	char *err;     // file name and message of the first error; nothing is read after it
+	uint8_t buf[MB_GZ_BUF];
+} mb_gz_t;
+
+enum { MB_GZ_START, MB_GZ_PLAIN, MB_GZ_BETWEEN, MB_GZ_MEMBER, MB_GZ_END };
+
+static void mb_gz_fail(mb_gz_t *g, const char *msg, int is_bad)
+{
+	kstring_t s = {0,0,0};
+	kom_sprintf_lite(&s, "%s: %s", g->fn, msg);
+	g->err = s.s, g->is_bad = is_bad;
+	g->state = MB_GZ_END;
+}
+
+static void mb_gz_fill(mb_gz_t *g) // read once from fd, keeping the unused bytes
+{
+	ssize_t n;
+	if (g->z.avail_in > 0) memmove(g->buf, g->z.next_in, g->z.avail_in);
+	g->z.next_in = g->buf;
+	do n = read(g->fd, g->buf + g->z.avail_in, MB_GZ_BUF - g->z.avail_in);
+	while (n < 0 && errno == EINTR);
+	if (n < 0) mb_gz_fail(g, strerror(errno), 1);
+	if (n <= 0) g->eof = 1;
+	else g->z.avail_in += n;
+}
+
+/* Return less than len only at the end or on an error. What was read before an
+ * error is returned first. If the input is truncated, the next call returns 0,
+ * as gzread() does; after other errors it returns -1, and the parser drops the
+ * record it is in, which may be wrong. */
+static int mb_gz_read(void *ctx, unsigned char *out, int len)
+{
+	mb_gz_t *g = (mb_gz_t*)ctx;
+	g->z.next_out = out, g->z.avail_out = len;
+	while (g->z.avail_out > 0 && g->state != MB_GZ_END) {
+		if (g->state == MB_GZ_START || g->state == MB_GZ_BETWEEN) { // is there a gzip member next?
+			while (g->z.avail_in < 2 && !g->eof) mb_gz_fill(g);
+			if (g->err) break;
+			if (g->z.avail_in >= 2 && g->z.next_in[0] == 0x1f && g->z.next_in[1] == 0x8b) {
+				if (inflateReset(&g->z) != Z_OK) mb_gz_fail(g, "failed to reset zlib", 1);
+				else g->state = MB_GZ_MEMBER;
+			} else if (g->state == MB_GZ_START) g->state = MB_GZ_PLAIN;
+			else if (g->z.avail_in == 1 && g->z.next_in[0] == 0x1f) mb_gz_fail(g, "unexpected end of file", 0);
+			else g->state = MB_GZ_END; // like gzread(), ignore other bytes after a member
+		} else {
+			if (g->z.avail_in == 0 && !g->eof) mb_gz_fill(g);
+			if (g->err) break;
+			if (g->state == MB_GZ_PLAIN) {
+				uInt n = g->z.avail_in < g->z.avail_out? g->z.avail_in : g->z.avail_out;
+				if (n == 0) { g->state = MB_GZ_END; break; }
+				memcpy(g->z.next_out, g->z.next_in, n);
+				g->z.next_in += n, g->z.avail_in -= n;
+				g->z.next_out += n, g->z.avail_out -= n;
+			} else {
+				int ret = inflate(&g->z, Z_NO_FLUSH);
+				if (ret == Z_STREAM_END) g->state = MB_GZ_BETWEEN;
+				else if (ret == Z_BUF_ERROR && g->z.avail_in == 0 && g->eof) mb_gz_fail(g, "unexpected end of file", 0);
+				else if (ret != Z_OK && ret != Z_BUF_ERROR) mb_gz_fail(g, g->z.msg? g->z.msg : ret == Z_MEM_ERROR? "out of memory" : "invalid gzip data", 1);
+			}
+		}
+	}
+	len -= (int)g->z.avail_out;
+	return len == 0 && g->is_bad? -1 : len;
+}
+
+static mb_gz_t *mb_gz_open(const char *fn)
+{
+	mb_gz_t *g;
+	int is_stdin = fn == 0 || strcmp(fn, "-") == 0;
+	int fd = is_stdin? 0 : open(fn, O_RDONLY);
+	if (fd < 0) return 0;
+	g = (mb_gz_t*)calloc(1, sizeof(mb_gz_t));
+	g->fd = fd;
+	if (inflateInit2(&g->z, 15 + 16) != Z_OK) { // +16: gzip only
+		close(fd); free(g);
+		errno = ENOMEM;
+		return 0;
+	}
+	g->fn = kom_strdup(is_stdin? "stdin" : fn);
+	return g;
+}
+
+static void mb_gz_close(mb_gz_t *g)
+{
+	inflateEnd(&g->z);
+	close(g->fd);
+	free(g->fn); free(g->err); free(g);
+}
+
 struct mb_bseq_file_s {
-	gzFile fp;
+	mb_gz_t *fp;
 	fr_fastq_t *parser;
 	mb_bseq1_t s;
 };
@@ -49,29 +151,25 @@ struct mb_bseq_file_s {
 mb_bseq_file_t *mb_bseq_open(const char *fn)
 {
 	mb_bseq_file_t *fp;
-	gzFile f;
-	f = fn && strcmp(fn, "-")? gzopen(fn, "r") : gzdopen(0, "r");
-	if (f == 0) return 0;
-	gzbuffer(f, KOM_GZ_BUFSIZE);
+	mb_gz_t *g = mb_gz_open(fn);
+	if (g == 0) return 0;
 	fp = (mb_bseq_file_t*)calloc(1, sizeof(mb_bseq_file_t));
-	fp->fp = f;
-	fp->parser = fr_fastq_init(mb_src_read, fp->fp);
+	fp->fp = g;
+	fp->parser = fr_fastq_init(mb_gz_read, g);
 	return fp;
 }
 
 void mb_bseq_close(mb_bseq_file_t *fp)
 {
 	fr_fastq_destroy(fp->parser);
-	gzclose(fp->fp);
+	mb_gz_close(fp->fp);
 	free(fp->s.name); free(fp->s.seq); free(fp->s.qual); free(fp->s.comment);
 	free(fp);
 }
 
 const char *mb_bseq_error(mb_bseq_file_t *fp)
 {
-	int err;
-	const char *msg = gzerror(fp->fp, &err);
-	return err < 0? msg : 0;
+	return fp->fp->err;
 }
 
 /* Length-aware dup: malloc len+1 and NUL-terminate (fr_fastq slices are not

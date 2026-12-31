@@ -1,0 +1,7 @@
+# Fork PR #97. The fixture is far shorter than 2^31, so only this suite runs the changed cases.
+output = "conditional"
+condition = "a hit starts past 2^31 or two mates are further apart than TLEN can hold"
+negative = "align the chrM fixture (16.6 kb); SAM must be byte-identical to stock"
+summary = "print SAM positions past 2^31 in full instead of truncated to 32 bits; TLEN is 0 if it does not fit"
+tests = ["test/sam-pos/test-*.sh"]
+upstream = { status = "unsubmitted" }

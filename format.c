@@ -372,7 +372,8 @@ static void write_sam_cigar(kstring_t *s, int sam_flag, int in_tag, int qlen, co
 void mb_fmt_sam(void *km, kstring_t *s, const l2b_t *l2b, const mb_bseq1_t *t, int32_t n_seg, const int32_t *n_hit, mb_hit_t *const*hit, int32_t hit_idx, const mb_opt_t *opt, int seg_idx, int32_t mate_qlen)
 {
 	int flag, n_h = n_hit[seg_idx];
-	int this_tid = -1, this_pos = -1;
+	int this_tid = -1;
+	int64_t this_pos = -1;
 	const mb_hit_t *h = hit[seg_idx], *r_prev = NULL, *r_next;
 	const mb_hit_t *r = n_h > 0 && hit_idx < n_h && hit_idx >= 0? &h[hit_idx] : NULL;
 	int64_t rec_flag = opt->flag; // per-record clipping/SEQ decision; see below
@@ -426,9 +427,10 @@ void mb_fmt_sam(void *km, kstring_t *s, const l2b_t *l2b, const mb_bseq1_t *t, i
 		if (this_tid >= 0 && r_next) {
 			if (this_tid == r_next->tid) {
 				if (r) {
-					int this_pos5 = r->rev? r->te - 1 : this_pos;
-					int next_pos5 = r_next->rev? r_next->te - 1 : r_next->ts;
-					tlen = next_pos5 - this_pos5;
+					int64_t this_pos5 = r->rev? r->te - 1 : this_pos;
+					int64_t next_pos5 = r_next->rev? r_next->te - 1 : r_next->ts;
+					int64_t d = next_pos5 - this_pos5;
+					tlen = d < INT32_MAX && d > -INT32_MAX? d : 0; // 0 if TLEN doesn't fit in int32
 				}
 				str_puts(s, "\t=\t");
 			} else { str_putc(s, '\t'); str_puts(s, l2b->ctg[r_next->tid].name); str_putc(s, '\t'); }
@@ -520,7 +522,7 @@ void mb_fmt_sam(void *km, kstring_t *s, const l2b_t *l2b, const mb_bseq1_t *t, i
 					for (i = 0; i < n_h; ++i) {
 						const mb_hit_t *q = &h[i];
 						if (i != r - h && q->parent == r - h && q->p->dp_max >= (double)opt->out_s * r->p->dp_max) {
-							kom_sprintf_lite(s, "%s,%c%d,", l2b->ctg[q->tid].name, "+-"[q->rev], q->ts+1);
+							kom_sprintf_lite(s, "%s,%c%ld,", l2b->ctg[q->tid].name, "+-"[q->rev], (long)q->ts+1);
 							write_sam_cigar(s, 0, 0, t->l_seq, q, opt->flag);
 							kom_sprintf_lite(s, ",%d;", q->blen - q->mlen + q->p->n_ambi);
 						}

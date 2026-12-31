@@ -1,0 +1,6 @@
+# Split out of lh3/minibwa#79. The byte-identity gates run this code, but their 151 bp reads cannot show a
+# stale or overrun buffer, so the suite maps long reads with and without buffer reuse.
+output = "identical"
+summary = "reuse the 128-bit ksw_extd2 kernel's working memory across calls on each thread instead of allocating it every call (on x86, the AVX2/AVX-512 gap-fill kernels still allocate); about 1-2% faster on short reads and 0.5-1% on long reads"
+tests = ["test/extd2-thread-scratch.sh"]
+upstream = { status = "unsubmitted" }

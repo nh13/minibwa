@@ -83,6 +83,36 @@ static inline __m128i ksw_i8x4_to_i32x4(const int8_t *x)
 #endif
 }
 
+/* With km == NULL, a call takes its working memory from a block kept per thread rather than allocating it. The block grows to fit
+ * and is freed when the thread exits; on the main thread it lasts until the process ends. It is not part of mb_tbuf_t. A call
+ * needing more than KSW_SCR_MAX bytes, or given a km, allocates and frees its own. If this code is in a library that gets
+ * unloaded, threads that called it with km == NULL must have exited first. */
+#include <pthread.h>
+#include <stdlib.h>
+
+#define KSW_SCR_MAX ((size_t)4<<20)
+
+static pthread_key_t ksw_scr_key;
+static pthread_once_t ksw_scr_once = PTHREAD_ONCE_INIT;
+static int ksw_scr_ok;
+
+static void ksw_scr_init(void) { ksw_scr_ok = pthread_key_create(&ksw_scr_key, free) == 0; }
+
+static void *ksw_scr_get(size_t n) // n bytes left as the last call wrote them, or NULL: then the caller allocates
+{
+	size_t *b, *b0, m = n + (n >> 2); // b[0] is the capacity and b + 2 the memory
+	if (n > KSW_SCR_MAX || pthread_once(&ksw_scr_once, ksw_scr_init) != 0 || !ksw_scr_ok) return 0;
+	b = b0 = (size_t*)pthread_getspecific(ksw_scr_key);
+	if (b0 == 0 || b0[0] < n) {
+		if (m > KSW_SCR_MAX) m = KSW_SCR_MAX;
+		if ((b = (size_t*)malloc(m + 2 * sizeof(size_t))) == 0) return 0;
+		if (pthread_setspecific(ksw_scr_key, b) != 0) { free(b); return 0; }
+		free(b0);
+		b[0] = m;
+	}
+	return b + 2;
+}
+
 void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uint8_t *target, int8_t m, const int8_t *mat,
 				   int8_t q, int8_t e, int8_t q2, int8_t e2, int w, int zdrop, int end_bonus, int flag, ksw_extz_t *ez)
 {
@@ -118,7 +148,8 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 	int r, t, qe = q + e, n_col_, *off = 0, *off_end = 0, tlen_, qlen_, last_st, last_en, last_max_H = 0, wl, wr, max_sc, min_sc, long_thres, long_diff;
 	int with_cigar = !(flag&KSW_EZ_SCORE_ONLY), approx_max = !!(flag&KSW_EZ_APPROX_MAX);
 	int32_t *H = 0, H0 = 0, last_H0_t = 0;
-	uint8_t *qr, *sf, *mem, *mem2 = 0;
+	uint8_t *qr, *sf, *mem, *own = 0;
+	size_t n_mem, n_H, n_p, n_off;
 	__m128i q_, q2_, qe_, qe2_, zero_, sc_mch_, pmat_;
 	int use_lut;
 	__m128i *u, *v, *x, *y, *x2, *y2, *s, *p = 0;
@@ -163,10 +194,17 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 		++long_thres;
 	long_diff = long_thres * (e - e2) - (q2 - q) - e2;
 
-	mem = (uint8_t*)kcalloc(km, tlen_ * 8 + qlen_ + 1, 16);
+	// one block holds the rails, H, the backtrack matrix and the row offsets, in this order
+	n_mem = (size_t)(tlen_ * 8 + qlen_ + 1) * 16; // 16 more than needed: vector reads can run past qr
+	n_H   = approx_max? 0 : (size_t)tlen_ * 16 * 4;
+	n_p   = with_cigar? (size_t)(qlen + tlen - 1) * n_col_ * 16 : 0;
+	n_off = with_cigar? (size_t)(qlen + tlen - 1) * sizeof(int) * 2 : 0;
+	mem = km == 0? (uint8_t*)ksw_scr_get(n_mem + n_H + n_p + n_off + 15) : 0;
+	if (mem == 0) mem = own = (uint8_t*)kmalloc(km, n_mem + n_H + n_p + n_off + 15);
 	u = (__m128i*)(((size_t)mem + 15) >> 4 << 4); // 16-byte aligned
 	v = u + tlen_, x = v + tlen_, y = x + tlen_, x2 = y + tlen_, y2 = x2 + tlen_;
 	s = y2 + tlen_, sf = (uint8_t*)(s + tlen_), qr = sf + tlen_ * 16;
+	memset(s, 0, (size_t)(tlen_ * 2 + qlen_ + 1) * 16); // s, sf and qr; the block may hold an earlier call's values
 	memset(u,  -q  - e,  tlen_ * 16);
 	memset(v,  -q  - e,  tlen_ * 16);
 	memset(x,  -q  - e,  tlen_ * 16);
@@ -174,13 +212,12 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 	memset(x2, -q2 - e2, tlen_ * 16);
 	memset(y2, -q2 - e2, tlen_ * 16);
 	if (!approx_max) {
-		H = (int32_t*)kmalloc(km, tlen_ * 16 * 4);
+		H = (int32_t*)((uint8_t*)u + n_mem);
 		for (t = 0; t < tlen_ * 16; ++t) H[t] = KSW_NEG_INF;
 	}
 	if (with_cigar) {
-		mem2 = (uint8_t*)kmalloc(km, ((size_t)(qlen + tlen - 1) * n_col_ + 1) * 16);
-		p = (__m128i*)(((size_t)mem2 + 15) >> 4 << 4);
-		off = (int*)kmalloc(km, (qlen + tlen - 1) * sizeof(int) * 2);
+		p = (__m128i*)((uint8_t*)u + n_mem + n_H);
+		off = (int*)((uint8_t*)p + n_p);
 		off_end = off + qlen + tlen - 1;
 	}
 
@@ -477,8 +514,6 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 		last_st = st, last_en = en;
 		//for (t = st0; t <= en0; ++t) printf("(%d,%d)\t(%d,%d,%d,%d)\t%d\n", r, t, ((int8_t*)u)[t], ((int8_t*)v)[t], ((int8_t*)x)[t], ((int8_t*)y)[t], H[t]); // for debugging
 	}
-	kfree(km, mem);
-	if (!approx_max) kfree(km, H);
 	if (with_cigar) { // backtrack
 		int rev_cigar = !!(flag & KSW_EZ_REV_CIGAR);
 		if (!ez->zdropped && !(flag&KSW_EZ_EXTZ_ONLY)) {
@@ -489,6 +524,6 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 		} else if (ez->max_t >= 0 && ez->max_q >= 0) {
 			ksw_backtrack(km, 1, rev_cigar, 0, (uint8_t*)p, off, off_end, n_col_*16, ez->max_t, ez->max_q, &ez->m_cigar, &ez->n_cigar, &ez->cigar);
 		}
-		kfree(km, mem2); kfree(km, off);
 	}
+	if (own) kfree(km, own);
 }

@@ -305,19 +305,28 @@ For mixed short and long reads but optimized for short reads. It is equivalent t
 .SS Alignment Options
 .TP 10
 .BI -A \ INT
-Match score [2]
+Match score; must be positive [2]
 .TP
 .BI -B \ INT
-Mismatch penalty [8]
+Mismatch penalty [8]; must be positive and at most
+.RI 2( O + E )
+for either pair of gap penalties
 .TP
 .B -O \fIINT1\fR[,\fIINT2\fR]
 Dual gap open penalty [12,23]. If
 .I INT2
 is not specified, it is set to
 .IR INT1 .
+Penalties can't be negative. The sum of
+.BR -A ,
+both
+.B -O
+and both
+.B -E
+values can't exceed 127.
 .TP
 .B -E \fIINT1\fR[,\fIINT2\fR]
-Dual gap extension penalty [2,1]. If
+Dual gap extension penalty [2,1]; must be positive. If
 .I INT2
 is not specified, it is set to
 .IR INT1 .
@@ -325,6 +334,7 @@ A gap of length
 .I k
 costs
 .RI min( O1 + k * E1 , O2 + k * E2 ).
+A pair that is never the cheaper one has no effect.
 .TP
 .B -L \fIINT1\fR[,\fIINT2\fR]
 5'- and 3'-end soft-clip penalty [0,0]. After the DP extension, the

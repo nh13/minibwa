@@ -909,6 +909,24 @@ int main_map(int argc, char *argv[])
 		if (hdr_ins.s) free(hdr_ins.s);
 		return usage_map(stderr, &mo);
 	}
+	if (mo.a <= 0 || mo.e <= 0 || mo.e2 <= 0) { // both are used as divisors
+		fprintf(stderr, "[ERROR] -A and -E must be positive\n");
+		return 1;
+	}
+	if (mo.q < 0 || mo.q2 < 0 || (int64_t)mo.a + mo.q + mo.e + mo.q2 + mo.e2 > 127) { // ksw2 uses 8-bit scores
+		fprintf(stderr, "[ERROR] -O must be non-negative and the sum of -A and both -O,-E pairs must not exceed 127\n");
+		return 1;
+	}
+	if (mo.q + mo.e > mo.q2 + mo.e2 || (mo.q + mo.e == mo.q2 + mo.e2 && mo.e > mo.e2)) { // order the pairs as ksw2 does
+		int32_t t;
+		t = mo.q, mo.q = mo.q2, mo.q2 = t;
+		t = mo.e, mo.e = mo.e2, mo.e2 = t;
+	}
+	if (mo.e <= mo.e2) mo.q2 = mo.q, mo.e2 = mo.e; // the second pair is never cheaper; ksw_extd2_sse() needs E1>E2
+	if (mo.b <= 0 || mo.b > 2 * (mo.q + mo.e) || mo.b > 2 * (mo.q2 + mo.e2)) { // otherwise no CIGAR from ksw2, or wrong NM
+		fprintf(stderr, "[ERROR] -B must be within [1,2*(O+E)] for each -O,-E pair\n");
+		return 1;
+	}
 
 	is_meth = !!(mo.flag & MB_F_METH);
 	{

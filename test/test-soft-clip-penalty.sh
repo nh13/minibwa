@@ -33,7 +33,8 @@
 #           matrix limit (max_sw_mat) without -L; the wider window -L asks for
 #           does not, and must not cost the extension
 #   over    a match score so large that the tail's score exceeds INT32_MAX. The
-#           window must still span the 30 bp deletion before the tail, as in stock
+#           window must still span the 30 bp deletion before the tail. map
+#           rejects such a score, so check-window.c sets it through the library
 #
 # Run from the repo root after `make`. With BASELINE set to a minibwa built
 # without this change, also require byte-identical SAM when -L is unset.
@@ -246,26 +247,27 @@ for L in none 100 32767; do
 	for n in f_mat3 r_mat3 f_mat5 r_mat5; do expect mat_$L $n "$NOCLIP" "the tail aligned: its window fits without -L"; done
 done
 
-# A window whose score budget exceeds INT32_MAX. The substitution matrix keeps the low byte of -A, i.e. 2; the
-# negative -s keeps the score filter, which uses the full -A, from dropping the reads.
-OVER="-A 22020098 -s -20"
-QLEN=170
-FQ="$TMP/over.fq" map "$MINIBWA" over $OVER
-for n in f_over3 r_over3 f_over5 r_over5; do expect over $n '^[0-9]+M30D[0-9]+M$' "the deletion spanned"; done
+# A window whose score budget exceeds INT32_MAX, through the library built from this checkout.
+SDIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if ! make -s -C "$SDIR/../api-test" -f "$SDIR/soft-clip-penalty/Makefile" "CC=${CC:-cc}" \
+	"WINDOW_SOURCE=$SDIR/soft-clip-penalty/check-window.c" "WINDOW_BINARY=$TMP/check-window" check-window; then
+	bad "check-window.c did not build"
+elif ! "$TMP/check-window" "$TMP/ref.fa" "$TMP/over.fq"; then
+	bad "the window does not span the deletion when its score budget exceeds INT32_MAX"
+fi
 
 # Without -L (or with -L 0) the output must not change at all.
 if [ -n "${BASELINE:-}" ]; then
 	"$BASELINE" index "$TMP/ref.fa" 2> "$TMP/index.err" || { cat "$TMP/index.err" >&2; exit 1; }
 	# "lr ...": the long reads with -x lr, so the long-read window sizing is covered too
-	# "cap", "mat" and "over": the window cases above, with their own options
-	for opt in none "-L 0" "-L 0,0" "-u" "--eqx" lr "lr -L 0" "lr -L 0,0" cap "cap -L 0" mat "mat -L 0" over "over -L 0"; do
+	# "cap" and "mat": the window cases above, with their own options
+	for opt in none "-L 0" "-L 0,0" "-u" "--eqx" lr "lr -L 0" "lr -L 0,0" cap "cap -L 0" mat "mat -L 0"; do
 		set -- ${opt#none}
 		fq= pre=
 		case ${1:-} in
 			lr)   pre="-x lr" ;;
 			cap)  pre=$CAP ;;
 			mat)  pre=$MAT ;;
-			over) pre=$OVER ;;
 		esac
 		if [ -n "$pre" ]; then fq="$TMP/$1.fq"; shift; fi
 		FQ=$fq map "$MINIBWA" new $pre "$@"

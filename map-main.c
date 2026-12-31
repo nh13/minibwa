@@ -191,9 +191,10 @@ static void worker_for_pe(void *data, long i, int tid)
 	mb_pair(mb_tbuf_km(b), s->p->opt, s->p->idx->l2b, &s->n_hit[off], &s->hit[off], s->pes, len, seq);
 }
 
-// Format one superbatch worth of fragments into its own kstring. Each worker
-// touches only s->str[i], so the pass is thread-safe; the SAM/PAF text that was
-// previously built serially in step 2 is produced here in parallel instead.
+// Format one superbatch worth of fragments into its own kstring, and free its
+// reads and hits. Superbatches don't share reads, and each worker writes only
+// s->str[i], so the pass is thread-safe. After it, only l_seq of s->seq[] and
+// n_hit[] are valid.
 static void worker_for_format(void *data, long i, int tid)
 {
 	step_t *s = (step_t*)data;
@@ -202,15 +203,17 @@ static void worker_for_format(void *data, long i, int tid)
 	kstring_t *out = &s->str[i];
 	void *km = s->fmt_km[tid]; // per-thread kalloc pool, reused across this thread's superbatches
 	int64_t est = 0;
+	int32_t n_col = (opt->flag & MB_F_METH) && (opt->meth_tags & MB_METH_TAG_XM)? 3 : 2; // SEQ, QUAL and XM:Z are as long as the read
 	int32_t b, k, j;
 	out->l = 0;
-	// pre-size from the superbatch's bases (SEQ+QUAL ~ 2*l_seq) plus a fixed
-	// per-record allowance for the name and fields, so the per-field appends do
-	// not grow the buffer up from zero (which also rounds up to ~1.7x the size)
+	// pre-size from the superbatch's bases, names and copied comments plus an
+	// allowance for the other fields, which take ~100 bytes in a typical short-read
+	// record. Growing the buffer copies all of it, so the allowance is generous;
+	// memory that stays unused is never touched.
 	for (b = 0; b < s->sb_cnt[i]; ++b) {
 		int32_t frag = s->sb_off[i] + b;
 		for (k = s->seg_off[frag]; k < s->seg_off[frag] + s->seg_cnt[frag]; ++k)
-			est += 2 * (int64_t)s->seq[k].l_seq + 128;
+			est += n_col * (int64_t)s->seq[k].l_seq + strlen(s->seq[k].name) + (s->seq[k].comment? strlen(s->seq[k].comment) : 0) + 256;
 	}
 	if (est + 1 > (int64_t)out->m) { out->m = est + 1; out->s = kom_realloc(char, out->s, out->m); }
 	for (b = 0; b < s->sb_cnt[i]; ++b) {
@@ -251,12 +254,19 @@ static void worker_for_format(void *data, long i, int tid)
 				mb_format(km, out, idx->l2b, t, seg_en - seg_st, &s->n_hit[seg_st], &s->hit[seg_st], -1, opt, k - seg_st, mate_qlen);
 			}
 		}
+		// the reads of this fragment and their hits are not used again; freeing them here spreads that work over the threads
+		for (k = seg_st; k < seg_en; ++k) {
+			mb_bseq1_t *t = &s->seq[k];
+			for (j = 0; j < s->n_hit[k]; ++j) free(s->hit[k][j].p);
+			free(s->hit[k]);
+			free(t->seq); free(t->name); free(t->qual); free(t->comment);
+		}
 	}
 }
 
 static void *worker_pipeline(void *shared, int step, void *in)
 {
-	int i, j, k;
+	int i, j;
     pipeline_t *p = (pipeline_t*)shared;
 	const mb_opt_t *opt = p->opt;
     if (step == 0) { // step 0: read sequences
@@ -363,19 +373,8 @@ static void *worker_pipeline(void *shared, int step, void *in)
 		}
 		free(s->str);
 
-		// free per-read mapping results and sequences
-		for (k = 0; k < s->n_frag; ++k) {
-			int32_t seg_st = s->seg_off[k], seg_en = s->seg_off[k] + s->seg_cnt[k];
-			for (i = seg_st; i < seg_en; ++i) {
-				tot_len += s->seq[i].l_seq;
-				for (j = 0; j < s->n_hit[i]; ++j) free(s->hit[i][j].p);
-				free(s->hit[i]);
-				free(s->seq[i].seq); free(s->seq[i].name);
-				if (s->seq[i].qual) free(s->seq[i].qual);
-				if (s->seq[i].comment) free(s->seq[i].comment);
-			}
-		}
-
+		for (i = 0; i < s->n_seq; ++i)
+			tot_len += s->seq[i].l_seq;
 		free(s->hit); free(s->n_hit); free(s->seq);
 		if (kom_verbose >= 3)
 			fprintf(stderr, "[M::%s::%.3f*%.2f] mapped %ld bp in %ld sequences\n", __func__, kom_realtime(), kom_percent_cpu(), (long)tot_len, (long)s->n_seq);

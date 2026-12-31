@@ -1,0 +1,7 @@
+# Fork PR #99. A plain -O 12 or -E 2 meets the condition, because the other option keeps its dual default.
+output = "conditional"
+condition = "-A, -B, -O or -E is out of range, or the -O/-E pairs lack O1+E1 < O2+E2 and E1 > E2"
+negative = "align the chrM fixture with the default scores; SAM must be byte-identical to stock"
+summary = "reject map scores that crash ksw2 or overflow its 8-bit lanes, and order the -O/-E pairs so that alignments are optimal"
+tests = ["test/map-scoring/test-*.sh"]
+upstream = { status = "unsubmitted" }

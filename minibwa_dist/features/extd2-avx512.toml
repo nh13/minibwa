@@ -1,3 +1,4 @@
 output = "identical"
 summary = "AVX2/AVX-512 ksw_extd2 with runtime dispatch; pays on HiFi/ONT"
+tests = ["test/extd2-wide/test-*.sh"]
 upstream = { pr = 20, status = "open" }

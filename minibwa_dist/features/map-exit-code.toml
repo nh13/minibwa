@@ -1,0 +1,5 @@
+# Fork PR #98. The records are the same as stock's; the exit status and messages on errors are not.
+output = "identical"
+summary = "map and mem exit 1 instead of 0 when a read or write fails, and a bad read path no longer overwrites the -o file"
+tests = ["test/map-exit/test-*.sh"]
+upstream = { status = "unsubmitted" }

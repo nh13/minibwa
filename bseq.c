@@ -65,6 +65,13 @@ void mb_bseq_close(mb_bseq_file_t *fp)
 	free(fp);
 }
 
+const char *mb_bseq_error(mb_bseq_file_t *fp)
+{
+	int err;
+	const char *msg = gzerror(fp->fp, &err);
+	return err < 0? msg : 0;
+}
+
 /* Length-aware dup: malloc len+1 and NUL-terminate (fr_fastq slices are not
  * NUL-terminated). Mirrors the storage kstrdup produced from a kstring_t. */
 static inline char *fr_dup(const char *s, size_t l)

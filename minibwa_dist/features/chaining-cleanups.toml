@@ -1,0 +1,7 @@
+# Fork issues #24, #25 and #26. The code it replaces was inherited from minimap2.
+# The chrM fixture has few reads with several chains, so byte identity hardly checks the
+# order of the chains. The suite does.
+output = "identical"
+summary = "backtrack chains once instead of twice, copy anchors once instead of three times, and stop computing chain peak scores that nothing reads; 0.3-0.5% less wall time on HG002 WGS, HiFi and ONT reads"
+tests = ["test/chain-order/test-*.sh"]
+upstream = { status = "unsubmitted" }

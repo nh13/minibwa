@@ -16,6 +16,23 @@
 #include <immintrin.h>
 #endif
 
+#if defined(__ARM_NEON) && !defined(KSW_LL_NO_NEON) // -DKSW_LL_NO_NEON leaves it out
+// Faster loops for arm64, used if gapo+gape > gape in the width of a score. The 8-bit one also needs a negative lowest score.
+// If gapo+gape is too low in a call, the 8-bit profile is changed for the plain loop, and later calls with it use that loop too.
+#define KSW_LL_NEON
+#define ksw_ll_bias(q) ((q)->sprof? 0 : (q)->shift) // what is added to the scores in the 8-bit profile
+#else
+#define ksw_ll_bias(q) ((q)->shift)
+#endif
+
+#ifndef KSW_LL_SLACK
+#define KSW_LL_SLACK 256 // spare bytes in the memory block of kswq_t; test/ll-neon sets fewer, so that sanitizers find an access past the end
+#endif
+
+#ifndef KSW_LL_ENTER
+#define KSW_LL_ENTER(size) // test/ll-neon counts here the calls that run a CPU-specific loop
+#endif
+
 #ifdef __GNUC__
 #define LIKELY(x) __builtin_expect((x),1)
 #define UNLIKELY(x) __builtin_expect((x),0)
@@ -37,6 +54,9 @@
 typedef struct {
 	int qlen, slen;
 	uint8_t shift, mdiff, max, size;
+#ifdef KSW_LL_NEON
+	int sprof; // 8-bit: the profile holds the signed scores, without the shift; reset to 0 by the fallback
+#endif
 	__m128i *qp, *H0, *H1, *E, *Hmax;
 	__m128i *Y; // AVX2, 32 lanes: H0, H1, E, Hmax, mask, then profile; reset to 0 by the 16-lane fallback
 	void *km;
@@ -66,7 +86,7 @@ void *ksw_ll_qinit(void *km, int size, int qlen, const uint8_t *query, int m, co
 	if (size == 1 && __builtin_cpu_supports("avx2"))
 		y = 32 * (size_t)((slen + 1) >> 1) * (m + 5) + 32;
 #endif
-	q = (kswq_t*)kmalloc(km, sizeof(kswq_t) + 256 + 16 * slen * (m + 4) + y); // a single block of memory
+	q = (kswq_t*)kmalloc(km, sizeof(kswq_t) + KSW_LL_SLACK + 16 * slen * (m + 4) + y); // a single block of memory
 	q->qp = (__m128i*)(((size_t)q + sizeof(kswq_t) + 15) >> 4 << 4); // align memory
 	q->H0 = q->qp + slen * m;
 	q->H1 = q->H0 + slen;
@@ -84,6 +104,9 @@ void *ksw_ll_qinit(void *km, int size, int qlen, const uint8_t *query, int m, co
 	q->max = q->mdiff;
 	q->shift = 256 - q->shift; // NB: q->shift is uint8_t
 	q->mdiff += q->shift; // this is the difference between the min and max scores
+#ifdef KSW_LL_NEON
+	q->sprof = size == 1 && q->shift >= 1 && q->shift <= 128; // i.e. the minimum score is negative
+#endif
 	// An example: p=8, qlen=19, slen=3 and segmentation:
 	//  {{0,3,6,9,12,15,18,-1},{1,4,7,10,13,16,-1,-1},{2,5,8,11,14,17,-1,-1}}
 	if (size == 1) {
@@ -101,7 +124,7 @@ void *ksw_ll_qinit(void *km, int size, int qlen, const uint8_t *query, int m, co
 			const int8_t *ma = mat + a * m;
 			for (i = 0; i < slen; ++i)
 				for (k = i; k < nlen; k += slen) // p iterations
-					*t++ = (k >= qlen? -1 : ma[query[k]]) + q->shift;
+					*t++ = (k >= qlen? -1 : ma[query[k]]) + ksw_ll_bias(q);
 		}
 	} else {
 		int16_t *t = (int16_t*)q->qp;
@@ -149,6 +172,7 @@ static __attribute__((target("avx2"))) ksw_llrst_t ksw_ll_u8_avx2(kswq_t *q, int
 	__m256i gapoe, gape, shift, *H0, *H1, *E, *Hmax, *M;
 	ksw_llrst_t r = { 0, -1, -1, -1, -1 };
 
+	KSW_LL_ENTER(1);
 	minsc = (xtra&KSW_LL_SUBO)? xtra&0xffff : 0x10000;
 	endsc = (xtra&KSW_LL_STOP)? xtra&0xffff : 0x10000;
 	m_b = n_b = 0; b = 0;
@@ -236,6 +260,153 @@ end_loop_avx2:
 }
 #endif
 
+#ifdef KSW_LL_NEON
+// Whether no lane is set in a comparison result, where each byte is 0 or 0xff
+static inline int ksw_none(uint8x16_t x)
+{
+	return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(x), 4)), 0) == 0;
+}
+
+// Add row _i_ with score _sc_ to the list of rows for the 2nd best score; adjacent rows are merged
+static inline uint64_t *ksw_ll_add_row(void *km, uint64_t *b, int *n_b, int *m_b, int sc, int i)
+{
+	if (*n_b == 0 || (int32_t)b[*n_b-1] + 1 != i) {
+		if (*n_b == *m_b) Kgrow(km, uint64_t, b, *n_b, *m_b);
+		b[(*n_b)++] = (uint64_t)sc<<32 | i;
+	} else if ((int)(b[*n_b-1]>>32) < sc) b[*n_b-1] = (uint64_t)sc<<32 | i;
+	return b;
+}
+
+// Find the 2nd best score, away from the best one, in the list made by ksw_ll_add_row()
+static void ksw_ll_2nd(ksw_llrst_t *r, int max_sc, int n_b, const uint64_t *b)
+{
+	int i = (r->score + max_sc - 1) / max_sc, low = r->te - i, high = r->te + i;
+	for (i = 0; i < n_b; ++i) {
+		int e = (int32_t)b[i];
+		if ((e < low || e > high) && (int)(b[i]>>32) > r->score2)
+			r->score2 = b[i]>>32, r->te2 = e;
+	}
+}
+
+/* ksw_ll_u8_core() for arm64; only used if (uint8_t)(gapo+gape) > (uint8_t)gape and the lowest score is negative, such
+ * that the profile has the signed scores (q->sprof). The output is the same because:
+ *  - M is H'(i-1,j-1)+S(i,j) in one saturating addition of the signed score. It differs from adding the shift and
+ *    subtracting it only above 255-shift, and a row with such a cell ends the loop with score 255 either way.
+ *  - F'(i,j+1) reads max(M,E), not H'(i,j): as o>0, F'(i,j)-o-e never exceeds F'(i,j)-e. The row maximum doesn't need F' either.
+ *  - F'(i,j+2) comes from F'(i,j) directly. Saturating subtraction distributes over max, so this equals two single steps:
+ *      F'(i,j+2) = max{F'(i,j)-2e, max(M,E)(i,j)-o-2e, max(M,E)(i,j+1)-o-e}
+ *  - Once the lazy-F test holds, more lazy-F can't change H', so testing every other segment is enough.
+ * The main loop loads first and stores last. Apple clang then uses load-pair and store-pair instructions, and on an M3 Ultra
+ * the speed varies by at most 4% with the address of the loop, not by up to 20%. GCC 16 doesn't use them here. */
+static ksw_llrst_t ksw_ll_u8_neon(kswq_t *q, int tlen, const uint8_t *target, int _gapo, int _gape, int xtra)
+{
+	int slen = q->slen, i, j, k, m_b = 0, n_b = 0, gmax = 0, minsc, endsc, pending = 0;
+	uint64_t *b = 0;
+	uint8x16_t gapoe, gape, gape2, hl, *H0, *H1, *E, *Hmax;
+	const uint8_t *hm;
+	ksw_llrst_t r = { 0, -1, -1, -1, -1 };
+
+	KSW_LL_ENTER(1);
+	minsc = (xtra&KSW_LL_SUBO)? xtra&0xffff : 0x10000;
+	endsc = (xtra&KSW_LL_STOP)? xtra&0xffff : 0x10000;
+	gapoe = vdupq_n_u8(_gapo + _gape);
+	gape = vdupq_n_u8(_gape);
+	gape2 = vqaddq_u8(gape, gape);
+	H0 = q->H0; H1 = q->H1; E = q->E; Hmax = q->Hmax;
+	memset(H0, 0, slen * sizeof(*H0)); memset(E, 0, slen * sizeof(*E));
+	memset(Hmax, 0, slen * sizeof(*Hmax));
+	hl = vdupq_n_u8(0); // H'(i-1,slen-1); reading it from H0 in each row was up to 1.4x slower for short queries on an M3 Ultra
+	for (i = 0; i < tlen; ++i) {
+		const int8_t *S = (const int8_t*)(q->qp + target[i] * slen);
+		uint8x16_t h, e, me, t, f, max, *tmp;
+		int imax;
+		f = max = vdupq_n_u8(0);
+		h = _mm_slli_si128(hl, 1); // h=H'(i-1,-1)
+		j = 0;
+		if (slen & 1) { // the first segment alone, so that the pairs end at slen-1, which is kept in hl
+			h = vsqaddq_u8(h, vld1q_s8(S)); // h=M
+			e = E[0]; // e=E'(i,0)
+			me = max = hl = vmaxq_u8(h, e); // me=max(M,E), which is H'(i,0) as F'(i,0)=0
+			t = vqsubq_u8(me, gapoe);
+			H1[0] = me, E[0] = vmaxq_u8(vqsubq_u8(e, gape), t);
+			f = t; // f=F'(i,1)
+			h = H0[0];
+			j = 1;
+		}
+		for (; LIKELY(j < slen); j += 2) {
+			uint8x16_t e1, f1, h1, t0;
+			e = E[j], e1 = E[j+1]; // e=E'(i,j), e1=E'(i,j+1)
+			h = vsqaddq_u8(h, vld1q_s8(S + 16 * j)); // h=M(i,j)
+			h1 = vsqaddq_u8(H0[j], vld1q_s8(S + 16 * j + 16)); // h1=M(i,j+1)
+			me = vmaxq_u8(h, e); // me=max(M,E)
+			h = vmaxq_u8(me, f); // h=H'(i,j)
+			max = vmaxq_u8(max, me);
+			t0 = vqsubq_u8(me, gapoe);
+			f1 = vmaxq_u8(vqsubq_u8(f, gape), t0); // f1=F'(i,j+1)
+			me = vmaxq_u8(h1, e1); // the same for j+1
+			hl = vmaxq_u8(me, f1); // hl=H'(i,j+1)
+			max = vmaxq_u8(max, me);
+			t = vmaxq_u8(vqsubq_u8(me, gapoe), vqsubq_u8(t0, gape));
+			f = vmaxq_u8(vqsubq_u8(f, gape2), t); // f=F'(i,j+2)
+			e = vmaxq_u8(vqsubq_u8(e, gape), vqsubq_u8(h, gapoe)); // e=E'(i+1,j)
+			e1 = vmaxq_u8(vqsubq_u8(e1, gape), vqsubq_u8(hl, gapoe)); // e1=E'(i+1,j+1)
+			t = H0[j+1]; // H'(i-1,j+1)
+			H1[j] = h, H1[j+1] = hl;
+			E[j] = e, E[j+1] = e1;
+			h = t;
+		}
+		if (ksw_none(vtstq_u8(f, f))) goto end_loop_neon8; // lazy-F would stop at once and change nothing
+		for (k = 0; LIKELY(k < 16); ++k) { // lazy-F; the test takes H' before the update, which is the same as o>0
+			f = _mm_slli_si128(f, 1);
+			h = H1[0]; // the first segment alone, where most passes end
+			H1[0] = vmaxq_u8(h, f);
+			f = vqsubq_u8(f, gape);
+			if (LIKELY(ksw_none(vcgtq_u8(f, vqsubq_u8(h, gapoe))))) { j = 0; break; }
+			for (j = 1; LIKELY(j + 1 < slen); j += 2) {
+				H1[j] = vmaxq_u8(H1[j], f);
+				f = vqsubq_u8(f, gape);
+				h = H1[j+1];
+				H1[j+1] = vmaxq_u8(h, f);
+				f = vqsubq_u8(f, gape);
+				if (UNLIKELY(ksw_none(vcgtq_u8(f, vqsubq_u8(h, gapoe))))) goto end_lazy_neon8;
+			}
+			if (j < slen) {
+				h = H1[j];
+				H1[j] = vmaxq_u8(h, f);
+				f = vqsubq_u8(f, gape);
+				if (UNLIKELY(ksw_none(vcgtq_u8(f, vqsubq_u8(h, gapoe))))) break;
+			}
+		}
+end_lazy_neon8:
+		if (k > 0 || j + 2 >= slen) hl = H1[slen-1]; // lazy-F may have changed the last segment
+end_loop_neon8:
+		imax = vmaxvq_u8(max);
+		if (imax >= minsc) b = ksw_ll_add_row(q->km, b, &n_b, &m_b, imax, i);
+		if (imax > gmax) {
+			gmax = imax; r.te = i;
+			pending = 1; // copy H' to Hmax only when the next row isn't better
+			if (gmax + q->shift >= 255 || gmax >= endsc) { H0 = H1; break; }
+		} else if (pending) {
+			for (j = 0; LIKELY(j < slen); ++j) Hmax[j] = H0[j];
+			pending = 0;
+		}
+		tmp = H1; H1 = H0; H0 = tmp;
+	}
+	if (pending)
+		for (j = 0; j < slen; ++j) Hmax[j] = H0[j];
+	r.score = gmax + q->shift < 255? gmax : 255;
+	if (r.score != 255) {
+		int max = -1, tmp;
+		for (i = 0, hm = (uint8_t*)Hmax; i < slen * 16; ++i) // as in ksw_ll_u8_core()
+			if (hm[i] > max) max = hm[i], r.qe = i / 16 + i % 16 * slen;
+			else if (hm[i] == max && (tmp = i / 16 + i % 16 * slen) < r.qe) r.qe = tmp;
+		if (b) ksw_ll_2nd(&r, q->max, n_b, b);
+	}
+	kfree(q->km, b);
+	return r;
+}
+#endif
+
 ksw_llrst_t ksw_ll_u8_core(void *q_, int tlen, const uint8_t *target, int _gapo, int _gape, int xtra)
 {
 	kswq_t *q = (kswq_t*)q_;
@@ -255,6 +426,15 @@ ksw_llrst_t ksw_ll_u8_core(void *q_, int tlen, const uint8_t *target, int _gapo,
 				for (k = i; k < q->slen * 16; k += q->slen)
 					*t++ = u[k % s * 32 + k / s];
 		q->Y = 0; // q is 16-lane from now on
+	}
+#endif
+#ifdef KSW_LL_NEON
+	if (q->sprof) {
+		uint8_t *t;
+		if ((uint8_t)(_gapo + _gape) > (uint8_t)_gape)
+			return ksw_ll_u8_neon(q, tlen, target, _gapo, _gape, xtra);
+		for (t = (uint8_t*)q->qp; t < (uint8_t*)q->H0; ++t) *t += q->shift; // otherwise add the shift to the profile
+		q->sprof = 0;
 	}
 #endif
 	// initialization
@@ -382,6 +562,100 @@ static inline int ksw_max_i16(__m128i x)
 #endif
 }
 
+#ifdef KSW_LL_NEON
+// ksw_ll_i16_core() for arm64; only used if (uint16_t)(gapo+gape) > (uint16_t)gape. See ksw_ll_u8_neon()
+static ksw_llrst_t ksw_ll_i16_neon(kswq_t *q, int tlen, const uint8_t *target, int _gapo, int _gape, int xtra)
+{
+	int slen = q->slen, i, j, k, m_b = 0, n_b = 0, gmax = 0, minsc, endsc, pending = 0;
+	uint64_t *b = 0;
+	__m128i gapoe, gape, gape2, *H0, *H1, *E, *Hmax;
+	const int16_t *hm;
+	ksw_llrst_t r = { 0, -1, -1, -1, -1 };
+
+	KSW_LL_ENTER(2);
+	minsc = (xtra&KSW_LL_SUBO)? xtra&0xffff : 0x10000;
+	endsc = (xtra&KSW_LL_STOP)? xtra&0xffff : 0x10000;
+	gapoe = _mm_set1_epi16(_gapo + _gape);
+	gape = _mm_set1_epi16(_gape);
+	gape2 = vreinterpretq_u8_u16(vqaddq_u16(vreinterpretq_u16_u8(gape), vreinterpretq_u16_u8(gape)));
+	H0 = q->H0; H1 = q->H1; E = q->E; Hmax = q->Hmax;
+	memset(E,    0, slen * sizeof(__m128i));
+	memset(H0,   0, slen * sizeof(__m128i));
+	memset(Hmax, 0, slen * sizeof(__m128i));
+	for (i = 0; i < tlen; ++i) {
+		__m128i h, e, me, t, f, max, *S = q->qp + target[i] * slen;
+		int imax;
+		f = max = _mm_setzero_si128();
+		h = _mm_slli_si128(H0[slen-1], 2);
+		for (j = 0; LIKELY(j + 1 < slen); j += 2) {
+			__m128i e1, f1, h1, t0;
+			e = E[j], e1 = E[j+1]; // e=E'(i,j), e1=E'(i,j+1)
+			h = _mm_adds_epi16(h, S[j]); // h=M(i,j)
+			h1 = _mm_adds_epi16(H0[j], S[j+1]); // h1=M(i,j+1)
+			me = _mm_max_epi16(h, e); // me=max(M,E)
+			h = _mm_max_epi16(me, f); // h=H'(i,j)
+			max = _mm_max_epi16(max, me);
+			t0 = _mm_subs_epu16(me, gapoe);
+			f1 = _mm_max_epi16(_mm_subs_epu16(f, gape), t0); // f1=F'(i,j+1)
+			me = _mm_max_epi16(h1, e1); // the same for j+1
+			h1 = _mm_max_epi16(me, f1); // h1=H'(i,j+1)
+			max = _mm_max_epi16(max, me);
+			t = _mm_max_epi16(_mm_subs_epu16(me, gapoe), _mm_subs_epu16(t0, gape));
+			f = _mm_max_epi16(_mm_subs_epu16(f, gape2), t); // f=F'(i,j+2)
+			e = _mm_max_epi16(_mm_subs_epu16(e, gape), _mm_subs_epu16(h, gapoe)); // e=E'(i+1,j)
+			e1 = _mm_max_epi16(_mm_subs_epu16(e1, gape), _mm_subs_epu16(h1, gapoe)); // e1=E'(i+1,j+1)
+			t = H0[j+1]; // H'(i-1,j+1)
+			H1[j] = h, H1[j+1] = h1;
+			E[j] = e, E[j+1] = e1;
+			h = t;
+		}
+		if (j < slen) { // the last segment when slen is odd
+			h = _mm_adds_epi16(h, S[j]);
+			e = E[j];
+			me = _mm_max_epi16(h, e);
+			h = _mm_max_epi16(me, f);
+			max = _mm_max_epi16(max, me);
+			H1[j] = h;
+			E[j] = _mm_max_epi16(_mm_subs_epu16(e, gape), _mm_subs_epu16(h, gapoe));
+			f = _mm_max_epi16(_mm_subs_epu16(f, gape), _mm_subs_epu16(me, gapoe));
+		}
+		if (ksw_none(vtstq_u8(f, f))) goto end_loop_neon16;
+		for (k = 0; LIKELY(k < 16); ++k) {
+			f = _mm_slli_si128(f, 2);
+			for (j = 0; LIKELY(j < slen); ++j) {
+				h = H1[j];
+				H1[j] = _mm_max_epi16(h, f);
+				f = _mm_subs_epu16(f, gape);
+				if (UNLIKELY(ksw_none(_mm_cmpgt_epi16(f, _mm_subs_epu16(h, gapoe))))) goto end_loop_neon16;
+			}
+		}
+end_loop_neon16:
+		imax = ksw_max_i16(max);
+		if (imax >= minsc) b = ksw_ll_add_row(q->km, b, &n_b, &m_b, imax, i);
+		if (imax > gmax) {
+			gmax = imax; r.te = i;
+			pending = 1;
+			if (gmax >= endsc) { H0 = H1; break; }
+		} else if (pending) {
+			memcpy(Hmax, H0, slen * sizeof(__m128i));
+			pending = 0;
+		}
+		S = H1; H1 = H0; H0 = S;
+	}
+	if (pending) memcpy(Hmax, H0, slen * sizeof(__m128i));
+	r.score = gmax;
+	{
+		int max = -1, tmp;
+		for (i = 0, hm = (int16_t*)Hmax; i < slen * 8; ++i) // as in ksw_ll_i16_core()
+			if (hm[i] > max) max = hm[i], r.qe = i / 8 + i % 8 * slen;
+			else if (hm[i] == max && (tmp = i / 8 + i % 8 * slen) < r.qe) r.qe = tmp;
+		if (b) ksw_ll_2nd(&r, q->max, n_b, b);
+	}
+	kfree(q->km, b);
+	return r;
+}
+#endif
+
 ksw_llrst_t ksw_ll_i16_core(void *q_, int tlen, const uint8_t *target, int _gapo, int _gape, int xtra)
 {
 	kswq_t *q = (kswq_t*)q_;
@@ -390,6 +664,10 @@ ksw_llrst_t ksw_ll_i16_core(void *q_, int tlen, const uint8_t *target, int _gapo
 	__m128i gapoe, gape, *H0, *H1, *E, *Hmax;
 	ksw_llrst_t r = { 0, -1, -1, -1, -1 };
 
+#ifdef KSW_LL_NEON
+	if ((uint16_t)(_gapo + _gape) > (uint16_t)_gape)
+		return ksw_ll_i16_neon(q, tlen, target, _gapo, _gape, xtra);
+#endif
 	// initialization
 	minsc = (xtra&KSW_LL_SUBO)? xtra&0xffff : 0x10000;
 	endsc = (xtra&KSW_LL_STOP)? xtra&0xffff : 0x10000;

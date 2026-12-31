@@ -1,0 +1,5 @@
+# Split out of lh3/minibwa#79. Builds on extd2-max-on-demand.
+output = "identical"
+summary = "stop a dual-gap extension once no later cell can raise the maximum or reach the read end with a better score"
+tests = ["test/extd2-exact/test-exact.sh"]
+upstream = { status = "unsubmitted" }

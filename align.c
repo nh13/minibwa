@@ -448,11 +448,14 @@ void mb_align_pair(void *km, const mb_opt_t *opt, int qlen, const uint8_t *qseq,
 		ez->zdropped = 1;
 	} else {
 		int bonus = eff_end_bonus, pass;
+		// KSW_EZ_EXTZ_BOUND stops an extension earlier, leaving ez->score, mte and zdropped incomplete: no caller of an
+		// extension reads them, but --dbg-aln-seq prints the score
+		int bound = (ksw_flag & KSW_EZ_EXTZ_ONLY) && !(kom_dbg_flag & MB_DBG_ALN_SEQ)? KSW_EZ_EXTZ_BOUND : 0;
 		for (pass = 0; pass < 2; ++pass) {
 			if (opt->q == opt->q2 && opt->e == opt->e2) { // affine gap
 				ksw_extz2_sse(km, qlen, qseq, tlen, tseq, 5, mat, opt->q, opt->e, w, zdrop * opt->a, bonus, ksw_flag, ez);
 			} else { // dual affine gap
-				ksw_extd2_sse(km, qlen, qseq, tlen, tseq, 5, mat, opt->q, opt->e, opt->q2, opt->e2, w, zdrop * opt->a, bonus, ksw_flag, ez);
+				ksw_extd2_sse(km, qlen, qseq, tlen, tseq, 5, mat, opt->q, opt->e, opt->q2, opt->e2, w, zdrop * opt->a, bonus, ksw_flag|bound, ez);
 				//fprintf(stderr, "D2\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", tlen, qlen, !!(ksw_flag&KSW_EZ_EXTZ_ONLY), ez->max_t, ez->max_q, ez->max, ez->zdropped);
 			}
 			// -L must not buy an insertion at the read end: mb_fix_cigar would rewrite it to a clip that the score

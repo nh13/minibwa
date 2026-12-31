@@ -5,11 +5,12 @@
  *
  * Only the path minibwa's aligner actually uses for gap filling is widened:
  *   cigar (not SCORE_ONLY) + APPROX_MAX + left-alignment (not RIGHT) +
- *   exact match/mismatch scoring (not GENERIC_SC) + not EXTZ_ONLY.
+ *   exact match/mismatch scoring (not GENERIC_SC) + not EXTZ_ONLY + not APPROX_DROP.
  * Everything else dispatches to the unmodified original (extd2_ref_impl).
  *
- * Correctness is bit-identical to the 128-bit kernel by construction: the band
- * is rounded to 16 bytes exactly as the original, and that 16-aligned byte range
+ * Correctness is bit-identical to the 128-bit kernel by construction: the scores
+ * are written and the band is rounded in 16-byte steps exactly as the original,
+ * because cells just outside the band can affect cells in it. The band
  * is processed in W-byte chunks + a 16-byte SSE tail, with the three
  * anti-diagonal carries (x1, x21, v1) threaded as scalars. The direction byte
  * `d` is computed identically and stored W-at-a-time at the same byte offsets in
@@ -118,7 +119,7 @@ static inline void d_step_128(int q, int q2, int qe, int qe2, int schi,
     _mm_storeu_si128((__m128i*)(pr + tb), d);
 }
 
-/* wide match/mismatch score-setup chunk (may overshoot into the 128-byte pad) */
+/* wide match/mismatch score-setup chunk */
 static inline void score_step_wide(uint8_t *s, const uint8_t *sf, const uint8_t *qrr,
                                    ksw_vec m1, ksw_vec mch, ksw_vec mis, ksw_vec scN) {
     ksw_vec sq = KSW_LDU(sf), sti = KSW_LDU(qrr);
@@ -135,13 +136,24 @@ static inline void score_step_wide(uint8_t *s, const uint8_t *sf, const uint8_t 
     KSW_STU(s, r);
 }
 
+/* 16-byte version of score_step_wide */
+static inline void score_step_128(uint8_t *s, const uint8_t *sf, const uint8_t *qrr,
+                                  int m1, int mch, int mis, int scN) {
+    __m128i sq = _mm_loadu_si128((const __m128i*)sf), sti = _mm_loadu_si128((const __m128i*)qrr);
+    __m128i m1_ = _mm_set1_epi8(m1);
+    __m128i mask = _mm_or_si128(_mm_cmpeq_epi8(sq, m1_), _mm_cmpeq_epi8(sti, m1_));
+    __m128i r = _mm_blendv_epi8(_mm_set1_epi8(mis), _mm_set1_epi8(mch), _mm_cmpeq_epi8(sq, sti));
+    _mm_storeu_si128((__m128i*)s, _mm_blendv_epi8(r, _mm_set1_epi8(scN), mask));
+}
+
 void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uint8_t *target,
                    int8_t m, const int8_t *mat, int8_t q, int8_t e, int8_t q2, int8_t e2,
                    int w, int zdrop, int end_bonus, int flag, ksw_extz_t *ez)
 {
     /* widen only minibwa's gap-fill path: cigar + approx + left + exact-sc + !extz */
     if ((flag & KSW_EZ_SCORE_ONLY) || !(flag & KSW_EZ_APPROX_MAX) ||
-        (flag & KSW_EZ_GENERIC_SC) || (flag & KSW_EZ_RIGHT) || (flag & KSW_EZ_EXTZ_ONLY)) {
+        (flag & KSW_EZ_GENERIC_SC) || (flag & KSW_EZ_RIGHT) || (flag & KSW_EZ_EXTZ_ONLY) ||
+        (flag & KSW_EZ_APPROX_DROP)) {
         extd2_ref_impl(km, qlen, query, tlen, target, m, mat, q, e, q2, e2, w,
                        zdrop, end_bonus, flag, ez);
         return;
@@ -182,7 +194,7 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
     ksw_vec Wm1 = KSW_SET1((int8_t)(m - 1)), Wmch = KSW_SET1((int8_t)mat0);
     ksw_vec Wmis = KSW_SET1((int8_t)matmis), WN = KSW_SET1((int8_t)scN);
 
-    /* padded arrays (128B pad per array so wide chunks can overshoot safely) */
+    /* padded arrays (128B pad per array) */
     int tcap = tlen_ * 16 + 128, qcap = qlen_ * 16 + 128;
     mem = (uint8_t*)kmalloc(km, (size_t)7 * tcap);
     u8 = mem; v8 = u8+tcap; x8 = v8+tcap; y8 = x8+tcap; x28 = y8+tcap; y28 = x28+tcap;
@@ -224,9 +236,12 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
             y8[r] = -q - e, y28[r] = -q2 - e2;
             u8[r] = r == 0 ? -q - e : r < long_thres ? -e : r == long_thres ? long_diff : -e2;
         }
-        /* set scores (wide; may overshoot into pad) */
-        for (t = st0; t <= en0; t += KSW_VBYTES)
+        /* set scores, in the same 16-byte steps from st0 as the 128-bit kernel. Writing further
+         * changes scores just past en0, which reach the band through the rounding to 16 bytes. */
+        for (t = st0; t + KSW_VBYTES - 16 <= en0; t += KSW_VBYTES)
             score_step_wide(s8 + t, sf + t, qrr + t, Wm1, Wmch, Wmis, WN);
+        for (; t <= en0; t += 16)
+            score_step_128(s8 + t, sf + t, qrr + t, m - 1, mat0, matmis, scN);
         /* cigar core: wide chunks over 16-aligned [st,en], then 16-byte tail */
         {
             uint8_t *pr = pp + ((size_t)r * n_col_ - (st/16)) * 16;  /* byte base */
@@ -247,7 +262,6 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
                 H0 += (int8_t)v8[last_H0_t];
             } else { ++last_H0_t, H0 += (int8_t)u8[last_H0_t]; }
         } else H0 = (int8_t)v8[0] - qe, last_H0_t = 0;
-        if ((flag & KSW_EZ_APPROX_DROP) && ksw_apply_zdrop(ez, 1, H0, r, last_H0_t, zdrop, e2)) break;
         if (r == qlen + tlen - 2 && en0 == tlen - 1) ez->score = H0;
         last_st = st, last_en = en;
     }

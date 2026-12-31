@@ -1,0 +1,5 @@
+# Split out of lh3/minibwa#79. Builds on extd2-early-stop. x86 only: s2n-lite.h lacks the 16-bit operations for arm64.
+output = "identical"
+summary = "on x86, keep the scores of ksw_extd2's exact-maximum mode in 16 bits, 8 cells per SSE instruction, until one leaves the 16-bit range"
+tests = ["test/extd2-exact/test-exact.sh"]
+upstream = { status = "unsubmitted" }

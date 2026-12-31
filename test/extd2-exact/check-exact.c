@@ -81,6 +81,41 @@ static int check_edges(void) // calls whose best path runs along the edge of the
 	return n_early;
 }
 
+static void check_answer(const char *what, int ql, const uint8_t *qs, int tl, const uint8_t *ts, int a, int b, int q, int e, int q2, int e2, int w, int flag, int max, int max_t, int mqe, int mte, int score)
+{ // the values are those of the kernel in lh3/minibwa, which keeps every score in 32 bits
+	static ksw_extz_t z;
+	int8_t mat[25];
+	ksw_gen_nt4_mat(mat, a, b, 0, 0, 0);
+	ksw_extd2_sse(0, ql, qs, tl, ts, 5, mat, q, e, q2, e2, w, -1, -1, flag, &z);
+	if ((int)z.max == max && z.max_t == max_t && z.mqe == mqe && z.mte == mte && z.score == score) return;
+	++n_bad;
+	printf("FAIL: %s: max %d, want %d; max_t %d, want %d; mqe %d, want %d; mte %d, want %d; score %d, want %d\n", what, (int)z.max, max, z.max_t, max_t, z.mqe, mqe, z.mte, mte, z.score, score);
+}
+
+static void check_large(void) // scores and lengths around the limits of 16 bits, which the calls above never reach
+{
+	static uint8_t a[16384], c[16384], s[16384], x[16384]; // a: all A; c: all C; s: random; x: s with 60 mismatches in a row
+	int8_t mat[25];
+	int i, w;
+	memset(c, 1, sizeof(c));
+	ksw_gen_nt4_mat(mat, 2, 8, 0, 0, 0);
+	for (i = 0; i < 16384; ++i) s[i] = rnd(4), x[i] = i >= 300 && i < 360? 3 - s[i] : s[i];
+	check_answer("just above 32767 at the end", 656, a, 656, a, 50, 8, 6, 2, 20, 1, 50, 0, 32800, 655, 32800, 32800, 32800);
+	check_answer("far above 32767", 700, a, 700, a, 50, 8, 6, 2, 20, 1, 50, 0, 35000, 699, 35000, 35000, 35000);
+	check_answer("exactly 32768", 16384, s, 16384, s, 2, 8, 12, 2, 23, 1, 100, 0, 32768, 16383, 32768, 32768, 32768);
+	check_answer("far below -32768", 4000, a, 4000, c, 1, 20, 20, 10, 40, 8, 50, 0, 0, -1, -65344, -65352, -65752);
+	check_answer("a long insertion", 2000, a, 20, a, 2, 8, 10, 20, 20, 19, -1, 0, 40, 19, -37600, 40, -37600);
+	check_answer("a long deletion", 20, a, 2000, a, 2, 8, 10, 20, 20, 19, -1, 0, 40, 19, 40, -37600, -37600);
+	diff_bound("long", 9000, x, 9000, s, mat, 12, 2, 23, 1, 100, -1, 10, KSW_EZ_EXTZ_ONLY);
+	// The early stop, with matches left worth more than 32767: a run of A against C, so long that only cells near the main
+	// diagonal can still raise the maximum. Those at the edges of the band, which the bound always reads one at a time, would
+	// hide a mistake in the others. The width decides how the cells are grouped.
+	ksw_gen_nt4_mat(mat, 20, 40, 0, 0, 0);
+	memcpy(x, s, 3150), memset(&x[500], 0, 900), memset(&s[500], 1, 900);
+	for (w = 96; w < 112; ++w)
+		diff_bound("large scores left", 3150, x, 3150, s, mat, 20, 20, 20, 20, w, -1, 0, KSW_EZ_EXTZ_ONLY);
+}
+
 static int check_caller(void) // mb_align_pair() has to pass the flag; return the number of its extensions that stopped earlier
 {
 	ksw_extz_t z, y;
@@ -138,7 +173,7 @@ int main(int argc, char *argv[])
 		n_drop += z.zdropped, n_end += z.reach_end;
 		if (flag & KSW_EZ_EXTZ_ONLY) n_early += diff_bound("random", ql, qs, tl, ts, mat, q, e, q2, e2, w, zdrop, eb, flag);
 	}
-	n_edge = check_edges(), n_caller = check_caller(); // after the calls above, so that the checksum does not depend on them
+	n_edge = check_edges(), n_caller = check_caller(), check_large(); // after the calls above, so that the checksum does not depend on them
 	if (n_early < n / 20 || n_edge < 1000) ++n_bad, printf("FAIL: KSW_EZ_EXTZ_BOUND stopped only %d and %d calls earlier\n", n_early, n_edge);
 	if (n_caller == 0) ++n_bad, printf("FAIL: mb_align_pair() does not use KSW_EZ_EXTZ_BOUND\n");
 	free(z.cigar);

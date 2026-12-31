@@ -1,0 +1,8 @@
+# Fork PR #85. Its own feature rather than part of soft-clip-penalty, because it builds on later
+# pe.c features (rescue-kmer-bound, mate-rescue-log-gap).
+output = "conditional"
+condition = "-L is set and a mate is placed by mate rescue"
+negative = "align the chrM fixture without -L; SAM must be byte-identical to stock"
+summary = "apply the 5'/3' soft-clip penalty (-L) to mates placed by mate rescue"
+tests = ["test/test-soft-clip-penalty-rescue.sh"]
+upstream = { status = "unsubmitted" }

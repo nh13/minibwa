@@ -113,6 +113,14 @@ static void *ksw_scr_get(size_t n) // n bytes left as the last call wrote them, 
 	return b + 2;
 }
 
+/* Whether ksw_apply_zdrop(ez, 1, max_H, r, max_t, zdrop, e) reads max_t: it stores it when max_H > ez->max, and otherwise
+ * uses it only in a Z-drop test that cannot pass unless ez->max - max_H > zdrop (zd_all covers e < 0 and overflow). When
+ * this is 0, that call returns 0 and changes nothing, so ksw_extd2_sse finds max_t and makes the call only when it is 1. */
+static inline int ksw_extd2_need_max_t(const ksw_extz_t *ez, int32_t max_H, int zdrop, int zd_all)
+{
+	return zd_all || max_H > (int32_t)ez->max || (zdrop >= 0 && (int32_t)ez->max - max_H > zdrop);
+}
+
 void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uint8_t *target, int8_t m, const int8_t *mat,
 				   int8_t q, int8_t e, int8_t q2, int8_t e2, int w, int zdrop, int end_bonus, int flag, ksw_extz_t *ez)
 {
@@ -146,7 +154,7 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 	b2= _mm_sub_epi8(b2, tmp);
 
 	int r, t, qe = q + e, n_col_, *off = 0, *off_end = 0, tlen_, qlen_, last_st, last_en, last_max_H = 0, wl, wr, max_sc, min_sc, long_thres, long_diff;
-	int with_cigar = !(flag&KSW_EZ_SCORE_ONLY), approx_max = !!(flag&KSW_EZ_APPROX_MAX);
+	int with_cigar = !(flag&KSW_EZ_SCORE_ONLY), approx_max = !!(flag&KSW_EZ_APPROX_MAX), zd_all;
 	int32_t *H = 0, H0 = 0, last_H0_t = 0;
 	uint8_t *qr, *sf, *mem, *own = 0;
 	size_t n_mem, n_H, n_p, n_off;
@@ -193,6 +201,8 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 	if (q2 + e2 + long_thres * e2 > q + e + long_thres * e)
 		++long_thres;
 	long_diff = long_thres * (e - e2) - (q2 - q) - e2;
+	// for ksw_extd2_need_max_t: whether zdrop + l * e2, with l <= max(qlen, tlen), can be below zdrop
+	zd_all = zdrop >= 0 && (e2 < 0 || zdrop > INT32_MAX - (int64_t)(qlen > tlen? qlen : tlen) * e2);
 
 	// one block holds the rails, H, the backtrack matrix and the row offsets, in this order
 	n_mem = (size_t)(tlen_ * 8 + qlen_ + 1) * 16; // 16 more than needed: vector reads can run past qr
@@ -420,69 +430,63 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 			}
 		}
 		if (!approx_max) { // find the exact max with a 32-bit score array
-			int32_t max_H, max_t;
+			// max_t is found only if ksw_apply_zdrop reads it (need_t). It is -1 until then, unless a scalar tail cell raises max_H
+			int32_t max_H, max_t, need_t;
 			// compute H[], max_H and max_t
 			if (r > 0) {
-				int32_t HH[4], tt[4], en1 = st0 + (en0 - st0) / 4 * 4, i;
-				__m128i max_H_, max_t_, t_, t4_ = _mm_set1_epi32(4);
+				int32_t HH[4], en1 = st0 + (en0 - st0) / 4 * 4, i;
+				__m128i max_H_;
 				max_H = H[en0] = en0 > 0? H[en0-1] + u8[en0] : H[en0] + v8[en0]; // special casing the last element
-				max_t = en0;
 				max_H_ = _mm_set1_epi32(max_H);
-				max_t_ = _mm_set1_epi32(max_t);
-				t_ = _mm_set1_epi32(st0);
-				// the four-lane accumulator and the update order are what keep max_t
-				// reproducible; only the widening changes here
-#define __ksw_hmax_step(HT, W) do { \
-					__m128i H1 = _mm_loadu_si128((__m128i*)(HT)), msk; \
+#define __ksw_hmax_step(HT, W, MAX) do { \
+					__m128i H1 = _mm_loadu_si128((__m128i*)(HT)); \
 					H1 = _mm_add_epi32(H1, (W)); \
 					_mm_storeu_si128((__m128i*)(HT), H1); \
-					msk = _mm_cmpgt_epi32(H1, max_H_); \
-					_ksw_hmax_sel(H1, msk); \
-					t_ = _mm_add_epi32(t_, t4_); \
+					MAX = _mm_max_epi32(MAX, H1); \
 				} while (0)
-#ifdef __SSE4_1__
-#define _ksw_hmax_sel(H1, msk) do { \
-					max_H_ = _mm_max_epi32(max_H_, (H1)); \
-					max_t_ = _mm_blendv_epi8(max_t_, t_, (msk)); \
-				} while (0)
-#else
-#define _ksw_hmax_sel(H1, msk) do { \
-					max_H_ = _mm_or_si128(_mm_and_si128((msk), (H1)), _mm_andnot_si128((msk), max_H_)); \
-					max_t_ = _mm_or_si128(_mm_and_si128((msk), t_), _mm_andnot_si128((msk), max_t_)); \
-				} while (0)
-#endif
 				{
+					// a maximum per step: updating one four times in a row is slow where max takes 2 cycles (Apple silicon)
 					int en16 = st0 + (en0 - st0) / 16 * 16;
+					__m128i m1_ = max_H_, m2_ = max_H_, m3_ = max_H_;
 					for (t = st0; t < en16; t += 16) {
 						__m128i w[4];
 						ksw_widen_i8x16_pair(&v8[t], w);
-						__ksw_hmax_step(&H[t],      w[0]);
-						__ksw_hmax_step(&H[t +  4], w[1]);
-						__ksw_hmax_step(&H[t +  8], w[2]);
-						__ksw_hmax_step(&H[t + 12], w[3]);
+						__ksw_hmax_step(&H[t],      w[0], max_H_);
+						__ksw_hmax_step(&H[t +  4], w[1], m1_);
+						__ksw_hmax_step(&H[t +  8], w[2], m2_);
+						__ksw_hmax_step(&H[t + 12], w[3], m3_);
 					}
+					max_H_ = _mm_max_epi32(_mm_max_epi32(max_H_, m1_), _mm_max_epi32(m2_, m3_));
 				}
-				for (; t < en1; t += 4) { // this implements: H[t]+=v8[t]-qe; if(H[t]>max_H) max_H=H[t],max_t=t;
-					__ksw_hmax_step(&H[t], ksw_i8x4_to_i32x4(&v8[t]));
+				for (; t < en1; t += 4) { // this implements: H[t]+=v8[t]-qe; and the lanes' maximum
+					__ksw_hmax_step(&H[t], ksw_i8x4_to_i32x4(&v8[t]), max_H_);
 				}
 #undef __ksw_hmax_step
-#undef _ksw_hmax_sel
 				_mm_storeu_si128((__m128i*)HH, max_H_);
-				_mm_storeu_si128((__m128i*)tt, max_t_);
 				for (i = 0; i < 4; ++i)
-					if (max_H < HH[i]) max_H = HH[i], max_t = tt[i] + i;
+					max_H = max_H > HH[i]? max_H : HH[i];
+				max_t = -1;
 				for (; t < en0; ++t) { // for the rest of values that haven't been computed with SSE
 					H[t] += (int32_t)v8[t];
 					if (H[t] > max_H)
 						max_H = H[t], max_t = t;
 				}
-			} else H[0] = v8[0] - qe, max_H = H[0], max_t = 0; // special casing r==0
+				need_t = ksw_extd2_need_max_t(ez, max_H, zdrop, zd_all);
+				if (need_t && max_t < 0 && max_H == H[en0]) max_t = en0; // no lane is above the last element
+				else if (need_t && max_t < 0) { // the first position of the maximum in the lowest lane i that holds it
+					for (i = 0; HH[i] != max_H; ++i) {}
+					for (max_t = st0 + i; H[max_t] != max_H; max_t += 4) {}
+				}
+			} else {
+				H[0] = v8[0] - qe, max_H = H[0], max_t = 0; // special casing r==0
+				need_t = ksw_extd2_need_max_t(ez, max_H, zdrop, zd_all);
+			}
 			// update ez
 			if (en0 == tlen - 1 && H[en0] > ez->mte)
 				ez->mte = H[en0], ez->mte_q = r - en0;
 			if (r - st0 == qlen - 1 && H[st0] > ez->mqe)
 				ez->mqe = H[st0], ez->mqe_t = st0;
-			if (ksw_apply_zdrop(ez, 1, max_H, r, max_t, zdrop, e2)) break;
+			if (need_t && ksw_apply_zdrop(ez, 1, max_H, r, max_t, zdrop, e2)) break; // !need_t: it would return 0 and change nothing
 			if (r == qlen + tlen - 2 && en0 == tlen - 1)
 				ez->score = H[tlen - 1];
 			// early stopping in the extension-only mode; this block should not change the alignment

@@ -178,6 +178,7 @@ static inline void ksw_reset_extz(ksw_extz_t *ez)
 	ez->n_cigar = 0, ez->zdropped = 0, ez->reach_end = 0;
 }
 
+// ksw_extd2_need_max_t() in ksw2_extd2_sse.c repeats the conditions under which this reads the position
 static inline int ksw_apply_zdrop(ksw_extz_t *ez, int is_rot, int32_t H, int a, int b, int zdrop, int8_t e)
 {
 	int r, t;

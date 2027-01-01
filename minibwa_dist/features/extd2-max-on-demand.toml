@@ -1,0 +1,5 @@
+# Split out of lh3/minibwa#79. The suite checks the kernel's results on random calls against a recorded checksum.
+output = "identical"
+summary = "in ksw_extd2's exact-maximum mode, find the position of an anti-diagonal's maximum only when the maximum rises or the Z-drop test could pass"
+tests = ["test/extd2-exact/test-exact.sh"]
+upstream = { status = "unsubmitted" }

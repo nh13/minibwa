@@ -220,9 +220,9 @@ and can safely ask for
 Minimum seed length [19]. Like bwa-mem, minibwa uses variable-length seeds.
 .TP
 .BI -c \ NUM
-Maximum seed occurrence [250]. Minibwa samples up to
+Maximum seed occurrence [250]; can't be negative. Minibwa samples up to
 .I NUM
-occurrences if there are too many.
+occurrences if there are too many. With 0, no read maps.
 .TP
 .BI -g \ NUM
 Stop chain enlongation if there are no minimizers within

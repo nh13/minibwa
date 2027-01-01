@@ -704,6 +704,21 @@ static int mb_load_alt(mb_idx_t *idx, const char *prefix, const char *alt_fn, in
 	return 0;
 }
 
+// Parse -c, shared by `map` and `mem`. mb_anchor() compares it with an unsigned interval size, so a negative value,
+// or one that wraps to a negative, would lift the cap and overrun its buffers.
+static int set_max_occ(mb_opt_t *opt, const char *arg)
+{
+	char *num, *end;
+	double x = strtod(arg, &num); // kom_parse_num() rounds -1 to 0 and reads a bare "k" as 0
+	int64_t v = num > arg && x >= 0 && x <= INT32_MAX? kom_parse_num(arg, &end) : -1; // NaN gives -1 too
+	if (v < 0 || v > INT32_MAX || *end != '\0') {
+		fprintf(stderr, "[ERROR] -c must be a number between 0 and %d; got '%s'\n", INT32_MAX, arg);
+		return -1;
+	}
+	opt->max_occ = v;
+	return 0;
+}
+
 int main_map(int argc, char *argv[])
 {
 	const char *opt_str = "x:o:k:c:m:p:A:B:U:b:O:E:L:t:K:N:PyYR:H:aul:w:W:g:5s:fI:";
@@ -742,7 +757,7 @@ int main_map(int argc, char *argv[])
 	o = KETOPT_INIT;
 	while ((c = ketopt(&o, argc, argv, 1, opt_str, long_options)) >= 0) {
 		if (c == 'k') mo.min_len = atoi(o.arg);
-		else if (c == 'c') mo.max_occ = kom_parse_num(o.arg, 0);
+		else if (c == 'c') { if (set_max_occ(&mo, o.arg) < 0) return 1; }
 		else if (c == 'p') mo.pri_ratio = atof(o.arg);
 		else if (c == 'm') mo.min_chain_score = atoi(o.arg);
 		else if (c == 'N') mo.best_n = atoi(o.arg);
@@ -1143,7 +1158,7 @@ int main_mem(int argc, char *argv[])
 		else if (c == 'w') mo.bw = kom_parse_num(o.arg, 0);
 		else if (c == 'r' || c == 'y') {}
 		else if (c == 'W') mo.min_chain_score = atoi(o.arg);
-		else if (c == 'c') mo.max_occ = kom_parse_num(o.arg, 0);
+		else if (c == 'c') { if (set_max_occ(&mo, o.arg) < 0) return 1; }
 		else if (c == 'D') mo.mask_level = atof(o.arg);
 		else if (c == 'm') mo.max_rescue = atoi(o.arg);
 		else if (c == 'S') mo.max_rescue = 0;

@@ -1,0 +1,6 @@
+output = "conditional"
+condition = "-c is negative, above 2147483647 or not a number"
+negative = "align the chrM fixture without -c; SAM must be byte-identical to stock"
+summary = "reject a -c (max seed occurrences) that is out of range or not a number; a negative one could corrupt memory while mapping"
+tests = ["test/max-occ-range.sh"]
+upstream = { status = "unsubmitted" }

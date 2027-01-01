@@ -57,22 +57,7 @@ static uint64_t *mb_chain_backtrack(void *km, int64_t n, const int32_t *f, const
 	radix_sort_mb128x_b4(z, z + n_z);
 
 	memset(t, 0, n * 4);
-	for (k = n_z - 1, n_v = n_u = 0; k >= 0; --k) { // precompute n_u
-		if (t[z[k].y] == 0) {
-			int64_t n_v0 = n_v, end_i;
-			int32_t sc;
-			end_i = mb_chain_bk_end(max_drop, z, f, p, t, k);
-			for (i = z[k].y; i != end_i; i = p[i])
-				++n_v, t[i] = 1;
-			sc = i < 0? z[k].x : (int32_t)z[k].x - f[i];
-			if (sc >= min_sc && n_v > n_v0)
-				++n_u;
-			else n_v = n_v0;
-		}
-	}
-	u = Kmalloc(km, uint64_t, n_u);
-	memset(t, 0, n * 4);
-	for (k = n_z - 1, n_v = n_u = 0; k >= 0; --k) { // populate u[]
+	for (k = n_z - 1, n_v = n_u = 0; k >= 0; --k) { // populate v[] and collect u[] at the end of z[]
 		if (t[z[k].y] == 0) {
 			int64_t n_v0 = n_v, end_i;
 			int32_t sc;
@@ -81,10 +66,13 @@ static uint64_t *mb_chain_backtrack(void *km, int64_t n, const int32_t *f, const
 				v[n_v++] = i, t[i] = 1;
 			sc = i < 0? z[k].x : (int32_t)z[k].x - f[i];
 			if (sc >= min_sc && n_v > n_v0)
-				u[n_u++] = (uint64_t)sc << 32 | (n_v - n_v0);
+				z[n_z - ++n_u].x = (uint64_t)sc << 32 | (n_v - n_v0); // n_z-n_u>=k, so z[] not visited yet is intact
 			else n_v = n_v0;
 		}
 	}
+	u = Kmalloc(km, uint64_t, n_u);
+	for (i = 0; i < n_u; ++i)
+		u[i] = z[n_z - 1 - i].x;
 	kfree(km, z);
 	assert(n_v < INT32_MAX);
 	*n_u_ = n_u, *n_v_ = n_v;
@@ -95,37 +83,30 @@ static mb_anchor_t *compact_a(void *km, const l2b_t *l2b, int32_t n_u, uint64_t 
 {
 	mb_anchor_t *b;
 	mb128_t *w;
-	uint64_t *u2;
 	int64_t i, j, k;
 
-	// write the result to b[]
-	b = Kmalloc(km, mb_anchor_t, n_v);
-	for (i = 0, k = 0; i < n_u; ++i) {
-		int32_t k0 = k, ni = (int32_t)u[i];
-		for (j = 0; j < ni; ++j)
-			b[k++] = a[v[k0 + (ni - j - 1)]];
-	}
-	kfree(km, v);
-
-	// sort u[] and a[] by the target position, such that adjacent chains may be joined
+	// sort chains by the target position, such that adjacent chains may be joined
 	w = Kmalloc(km, mb128_t, n_u);
 	for (i = k = 0; i < n_u; ++i) {
-		const l2b_ctg_t *ctg = &l2b->ctg[b[k].sid>>1];
-		w[i].x = b[k].tpos + ctg->off * 2 + ctg->len * (b[k].sid&1);
+		int32_t ni = (int32_t)u[i];
+		const mb_anchor_t *s = &a[v[k + ni - 1]]; // v[] keeps each chain from the last anchor to the first
+		const l2b_ctg_t *ctg = &l2b->ctg[s->sid>>1];
+		w[i].x = s->tpos + ctg->off * 2 + ctg->len * (s->sid&1);
 		w[i].y = (uint64_t)k<<32 | i;
-		k += (int32_t)u[i];
+		k += ni;
 	}
 	radix_sort_mb128x_b5(w, w + n_u);
-	u2 = Kmalloc(km, uint64_t, n_u);
+
+	// write u[] and a[] in the sorted order; a[] goes to a new array because _a_ is oversized, sometimes a lot
+	b = Kmalloc(km, mb_anchor_t, n_v);
 	for (i = k = 0; i < n_u; ++i) {
-		int32_t j = (int32_t)w[i].y, n = (int32_t)u[j];
-		u2[i] = u[j];
-		memcpy(&a[k], &b[w[i].y>>32], n * sizeof(mb_anchor_t));
-		k += n;
+		w[i].x = u[(int32_t)w[i].y]; // the sort key is no longer needed
+		for (j = (int32_t)w[i].x - 1; j >= 0; --j)
+			b[k++] = a[v[(w[i].y>>32) + j]];
 	}
-	memcpy(u, u2, n_u * 8);
-	memcpy(b, a, k * sizeof(mb_anchor_t)); // write _a_ to _b_ and deallocate _a_ because _a_ is oversized, sometimes a lot
-	kfree(km, u2); kfree(km, w); kfree(km, a);
+	for (i = 0; i < n_u; ++i)
+		u[i] = w[i].x;
+	kfree(km, w); kfree(km, v); kfree(km, a);
 	return b;
 }
 
@@ -214,7 +195,6 @@ mb_anchor_t *mb_lchain_dp(void *km, const l2b_t *l2b, int max_dist_x, int max_di
 				max_f = tmp + f[max_ii], max_j = max_ii;
 		}
 		f[i] = max_f, p[i] = max_j;
-		v[i] = max_j >= 0 && v[max_j] > max_f? v[max_j] : max_f; // v[] keeps the peak score up to i; f[] is the score ending at i, not always the peak
 		if (max_ii < 0 || (a[i].tpos - a[max_ii].tpos <= max_dist_x + a[i].len && f[max_ii] < f[i]))
 			max_ii = i;
 		if (mmax_f < max_f) mmax_f = max_f;

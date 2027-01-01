@@ -1,4 +1,4 @@
 output = "identical"
-summary = "default the SA sample rate to 1/8 (-u 3); ~5-6% faster mapping for ~+3 GB RAM on hg38, all native densities byte-identical"
+summary = "default the SA sample rate to 1/8 (-u 3); the mapping phase is ~12% faster on hg38 for ~+3 GB RAM, all native densities byte-identical"
 tests = ["test/sa-default-u3.sh"]
 upstream = { status = "unsubmitted" }

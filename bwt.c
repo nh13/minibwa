@@ -879,9 +879,19 @@ mb_bwt_t *mb_bwt_load_nosa(const char *fn)
 	bwt->data_len = mb_bwt_data_len(bwt->seq_len);
 	bwt->data = kom_calloc(uint64_t, bwt->data_len);
 	read_huge(fp, bwt->data_len << 3, bwt->data);
-	// n_sa is read for format completeness but discarded: this loader never
-	// attaches the bundled SA (sidecar SA is attached later via mb_bwt_load_sa).
+	// This loader never attaches the bundled SA (sidecar SA is attached later via
+	// mb_bwt_load_sa), but it must be complete, as in mb_bwt_load: a file cut short
+	// by a failed write must not be reused. Reading the last entry is enough.
 	if (fread(&bwt->n_sa, 8, 1, fp) != 1) { mb_bwt_destroy(bwt); fclose(fp); return 0; }
+	if (bwt->sa_bit != (uint32_t)-1 && bwt->n_sa > 0) {
+		uint64_t last;
+		if (bwt->sa_bit >= 32 // corrupt: guards 1ULL<<sa_bit
+			|| bwt->n_sa != (bwt->seq_len + (1ULL << bwt->sa_bit)) >> bwt->sa_bit
+			|| fseek(fp, (bwt->n_sa - 1) * 8, SEEK_CUR) != 0 || fread(&last, 8, 1, fp) != 1)
+		{
+			mb_bwt_destroy(bwt); fclose(fp); return 0;
+		}
+	}
 	bwt->sa = 0; bwt->n_sa = 0; bwt->sa_bit = (uint32_t)-1;
 	fclose(fp);
 	return bwt;

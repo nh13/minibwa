@@ -1,3 +1,5 @@
+#define _DEFAULT_SOURCE // expose lstat() and realpath() under -std=c99 (glibc >= 2.19)
+#define _BSD_SOURCE     // ditto on older glibc (e.g. CentOS 7 / glibc 2.17)
 #include <stdlib.h>
 #include <assert.h>
 #include <stdio.h>
@@ -5,6 +7,8 @@
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include "libsais.h"
 #include "libsais64.h"
 #ifdef LIBSAIS_OPENMP
@@ -438,7 +442,8 @@ static uint64_t mb_fp_hash_pac(const l2b_t *l2b)
 // Write <fn> = MB_FP_MAGIC(4) + seq_len(8) + hash(8). Plain write with checked
 // returns, matching mb_bwt_save/l2b_save; a torn/short file reads back as a
 // mismatch (below) and forces a rebuild, so no temp+rename is needed. Must be
-// called only after the matching .mbw was saved. Returns 0 on success, -1 else.
+// called only after the matching .mbw was saved, and mb_fp_clear() before its
+// first byte was written. Returns 0 on success, -1 else.
 static int mb_fp_write(const char *fn, uint64_t seq_len, uint64_t hash)
 {
 	FILE *fp = fopen(fn, "wb");
@@ -470,7 +475,7 @@ static int mb_fp_matches(const char *fn, uint64_t seq_len, uint64_t hash)
 }
 
 // Remove every <prefix>.sa.u<N> sidecar (N in [0,32), the range index accepts).
-// Called only on a detected reference change: those sidecars were built against
+// Called before every rebuild of the .mbw: those sidecars were built against
 // the old BWT and must not be paired with the rebuilt one. Returns 0 on success;
 // -1 if any sidecar could not be removed (other than not existing) -- the caller
 // must then abort rather than publish a new BWT beside a stale sidecar, which
@@ -478,8 +483,16 @@ static int mb_fp_matches(const char *fn, uint64_t seq_len, uint64_t hash)
 static int mb_fp_remove_stale_sidecars(const char *prefix)
 {
 	char *side = kom_calloc(char, strlen(prefix) + 32);
+	struct stat st;
 	int i, rc = 0;
-	for (i = 0; i < 32; ++i) {
+	for (i = 0; i < 32; ++i) { // unlink() can't remove a directory; find it before the others are gone
+		sprintf(side, "%s.sa.u%d", prefix, i);
+		if (lstat(side, &st) == 0 && S_ISDIR(st.st_mode)) {
+			fprintf(stderr, "ERROR: cannot remove stale SA sidecar \"%s\": %s\n", side, strerror(EISDIR));
+			rc = -1;
+		}
+	}
+	for (i = 0; i < 32 && rc == 0; ++i) {
 		sprintf(side, "%s.sa.u%d", prefix, i);
 		if (unlink(side) != 0 && errno != ENOENT) {
 			fprintf(stderr, "ERROR: cannot remove stale SA sidecar \"%s\": %s\n", side, strerror(errno));
@@ -490,13 +503,79 @@ static int mb_fp_remove_stale_sidecars(const char *prefix)
 	return rc;
 }
 
-// Empty a BWT file that this run wrote, so that no loader accepts it; the next index run rebuilds it.
-// This is done on purpose even if the .l2b beside it is of the same reference, which is not checked.
-// Unlike unlink(), this needs no write access to the directory and keeps a symlink in place.
-static void mb_empty_file(const char *fn)
+// Check that <prefix><ext> can be written, or created if it is missing, and leave it as it was.
+// Returns 0 on success, -1 else, after printing an error.
+static int mb_check_output(const char *prefix, const char *ext)
+{
+	char *fn = kom_calloc(char, strlen(prefix) + strlen(ext) + 1), *path;
+	int fd, rc = 0;
+	strcat(strcpy(fn, prefix), ext);
+	fd = open(fn, O_WRONLY);
+	if (fd < 0 && errno == ENOENT && (fd = open(fn, O_WRONLY | O_CREAT, 0666)) >= 0) {
+		// remove what was just created; if fn is a dangling symlink, that is its target, not the link
+		path = realpath(fn, 0);
+		if (path == 0 || unlink(path) != 0) {
+			fprintf(stderr, "ERROR: cannot remove the empty file \"%s\": %s\n", fn, strerror(errno));
+			rc = -1;
+		}
+		free(path);
+	}
+	if (fd < 0) {
+		fprintf(stderr, "ERROR: cannot open \"%s\" for writing: %s\n", fn, strerror(errno));
+		rc = -1;
+	} else close(fd);
+	free(fn);
+	return rc;
+}
+
+// Call this before anything of an old index is overwritten, emptied or removed: if the run can't write
+// one of its files, it must stop while that index is still usable. sa_bits has the densities of the
+// sidecars to be written. With rebuild, .mbw and its fingerprint are checked too, and then the stale
+// sidecars are removed. Returns 0 on success, -1 else, after printing an error.
+static int mb_prepare_outputs(const char *prefix, int is_meth, int rebuild, int n_sa_bits, const int *sa_bits)
+{
+	int i;
+	if (mb_check_output(prefix, ".l2b") != 0) return -1;
+	if (is_meth && mb_check_output(prefix, ".meth.mbw") != 0) return -1;
+	if (rebuild && (mb_check_output(prefix, ".mbw") != 0 || mb_check_output(prefix, ".mbw.fp") != 0)) return -1;
+	for (i = 0; i < n_sa_bits; ++i) {
+		char ext[32];
+		sprintf(ext, ".sa.u%d", sa_bits[i]);
+		if (rebuild) { // an old one is removed below, so it doesn't matter if it can be written
+			char *side = kom_calloc(char, strlen(prefix) + 32);
+			struct stat st;
+			int found = lstat(strcat(strcpy(side, prefix), ext), &st) == 0;
+			free(side);
+			if (found) continue;
+		}
+		if (mb_check_output(prefix, ext) != 0) return -1;
+	}
+	return rebuild? mb_fp_remove_stale_sidecars(prefix) : 0;
+}
+
+// Truncate a file. Unlike unlink(), this needs no write access to the directory and keeps a symlink in
+// place. Returns 0 on success, -1 else, with errno set.
+static int mb_truncate(const char *fn)
 {
 	FILE *fp = fopen(fn, "wb");
-	if (fp == 0 || fclose(fp) != 0)
+	return fp == 0 || fclose(fp) != 0? -1 : 0;
+}
+
+// Empty the fingerprint. Call this right before the first byte of a new .mbw is written, so that however
+// the run ends, the old fingerprint can't vouch for the new file. Returns 0 on success, -1 else; the
+// caller must then not write the .mbw.
+static int mb_fp_clear(const char *fn)
+{
+	if (mb_truncate(fn) == 0) return 0;
+	fprintf(stderr, "ERROR: cannot empty fingerprint sidecar \"%s\": %s\n", fn, strerror(errno));
+	return -1;
+}
+
+// Empty a BWT file that this run wrote, so that no loader accepts it; the next index run rebuilds it.
+// This is done on purpose even if the .l2b beside it is of the same reference, which is not checked.
+static void mb_empty_file(const char *fn)
+{
+	if (mb_truncate(fn) != 0)
 		fprintf(stderr, "ERROR: cannot empty \"%s\", which may not match the .l2b file beside it; delete it: %s\n", fn, strerror(errno));
 	else
 		fprintf(stderr, "WARNING: emptied \"%s\" because indexing failed; run index again\n", fn);
@@ -574,18 +653,17 @@ int main_index(int argc, char *argv[])
 	}
 	if (low_mem) {
 #ifdef USE_GPL
+		if (mb_prepare_outputs(prefix, is_meth, 1, 0, 0) != 0) { rc = 1; goto cleanup; }
 		if (l2b_save_pac(fn_l2b, l2b, 1) != 0) { rc = 1; goto cleanup; } // writer already reported the error
+		if (mb_fp_clear(fn_fp) != 0) { rc = 1; goto cleanup; }
 		mb_bwtgen(fn_l2b, fn_bwt, block_size);
 		if (l2b_save(fn_l2b, l2b) != 0) { rc = 1; goto cleanup; }
 		bwt = mb_bwt_load_raw(fn_bwt);
 		mb_bwt_gen_sa(bwt, sa_bits[0]);
 		if (mb_bwt_save(fn_bwt, bwt) != 0) { rc = 1; goto cleanup; } // writer already reported the error
 		mb_bwt_destroy(bwt); bwt = 0;
-		// -l always rebuilds the .mbw, so pair it with a matching fingerprint and drop any
-		// sidecar SA left by a previous build. Skipping this lets a later (non -l) run see a
-		// stale-but-matching .fp, reuse this .mbw against a fresh .l2b, and mis-coordinate
+		// -l always rebuilds the .mbw, so pair it with a matching fingerprint
 		// (l2b->pac is not mutated by the save_pac* calls, so hashing it here is the ref identity).
-		if (mb_fp_remove_stale_sidecars(prefix) != 0) { rc = 1; goto cleanup; }
 		if (mb_fp_write(fn_fp, l2b->tot_len, mb_fp_hash_pac(l2b)) != 0) { rc = 1; goto cleanup; }
 		if (is_meth) {
 			if (l2b_save_pac_meth(fn_l2b, l2b, 1) != 0) { rc = 1; goto cleanup; }
@@ -619,29 +697,30 @@ int main_index(int argc, char *argv[])
 		if (have_mbw && !reused)
 			fprintf(stderr, "WARNING: \"%s\" exists but its fingerprint is missing, unreadable, or "
 				"doesn't match the current reference; rebuilding the BWT from scratch\n", fn_bwt);
-		// A fresh build publishes a new BWT, so any pre-existing .sa.u<N> sidecars were
-		// sampled from a previous reference and must not survive beside it. Do this on
-		// EVERY fresh build, not only when a .mbw exists -- a deleted .mbw or a
-		// partially-copied index dir can leave sidecars with no .mbw, and those would
-		// otherwise be attached by mb_bwt_load_sa with wrong SA coordinates (the exact
-		// failure the fingerprint guards against). Abort if one can't be removed, before
-		// the new BWT is published.
-		if (!reused && mb_fp_remove_stale_sidecars(prefix) != 0) { rc = 1; goto cleanup; }
 		if (reused) peek_bundled_sa_bit(fn_bwt, &bundled_sa_bit); // best-effort; a failure here just disables the dedup below
 		bwt = reused? mb_bwt_load_nosa(fn_bwt) : NULL;
 		if (bwt == NULL) {
-			// A matching-fingerprint .mbw that fails to load falls through to a fresh
-			// rebuild, but the pre-load removal above ran only for !reused. Drop stale
-			// sidecars here too before publishing the replacement, or a leftover
-			// .sa.u<N> would be attached to it with wrong SA coordinates.
-			if (reused && mb_fp_remove_stale_sidecars(prefix) != 0) { rc = 1; goto cleanup; }
-			bwt = mb_bwt_libsais(l2b, sa_bits[0], 1, 0, n_thread);
+			if (reused)
+				fprintf(stderr, "WARNING: \"%s\" is incomplete or unreadable; rebuilding the BWT from scratch "
+					"and removing existing .sa.u<N> files\n", fn_bwt);
 			reused = 0;
+			// Any pre-existing .sa.u<N> sidecars were sampled from the BWT that is replaced here
+			// and must not survive beside the new one, or mb_bwt_load_sa would attach them with
+			// wrong SA coordinates. This goes for every rebuild, even if there is no .mbw: a
+			// deleted .mbw or a partially-copied index dir can leave sidecars behind.
+			if (mb_prepare_outputs(prefix, is_meth, 1, n_sa_bits - 1, sa_bits + 1) != 0) { rc = 1; goto cleanup; }
+			bwt = mb_bwt_libsais(l2b, sa_bits[0], 1, 0, n_thread);
+		} else {
+			int new_bits[8], n_new = 0;
+			for (i = 0; i < n_sa_bits; ++i)
+				if ((uint32_t)sa_bits[i] != bundled_sa_bit) new_bits[n_new++] = sa_bits[i];
+			if (mb_prepare_outputs(prefix, is_meth, 0, n_new, new_bits) != 0) { rc = 1; goto cleanup; }
 		}
 		if (!reused) { // fresh build: densest requested density is bundled into the .mbw
 			// mb_bwt_libsais() already returned bwt with its SA sampled at sa_bits[0]
 			// (bwt->sa/sa_bit/n_sa are set there), so no mb_bwt_gen_sa is needed here --
 			// regenerating it would repeat a full large-index pass and allocation.
+			if (mb_fp_clear(fn_fp) != 0) { rc = 1; goto cleanup; }
 			if (mb_bwt_save(fn_bwt, bwt) != 0) { rc = 1; goto cleanup; }
 			new_bwt = 1;
 			if (mb_fp_write(fn_fp, l2b->tot_len, cur_hash) != 0) { rc = 1; goto cleanup; } // record identity; must follow the .mbw save

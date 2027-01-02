@@ -3,6 +3,7 @@
 #include <string.h>
 #include <assert.h>
 #include <stdint.h>
+#include <errno.h>
 #ifdef LIBSAIS_OPENMP
 #include <omp.h>
 #endif
@@ -743,7 +744,10 @@ int mb_bwt_save(const char *fn, const mb_bwt_t *bwt)
 	FILE *fp;
 	int ok = 1;
 	fp = fopen(fn, "wb");
-	if (fp == 0) return -1;
+	if (fp == 0) {
+		fprintf(stderr, "ERROR: cannot open BWT/index file \"%s\" for writing: %s\n", fn, strerror(errno));
+		return -1;
+	}
 	ok = ok && fwrite(MB_MAGIC, 1, 4, fp) == 4;
 	ok = ok && fwrite(&bwt->sa_bit, 4, 1, fp) == 1;
 	ok = ok && fwrite(&bwt->primary, 8, 1, fp) == 1;
@@ -807,7 +811,10 @@ int mb_bwt_save_sa(const char *fn, const mb_bwt_t *bwt)
 {
 	FILE *fp = fopen(fn, "wb");
 	int ok = 1;
-	if (fp == 0) return -1;
+	if (fp == 0) {
+		fprintf(stderr, "ERROR: cannot open SA sidecar file \"%s\" for writing: %s\n", fn, strerror(errno));
+		return -1;
+	}
 	ok = ok && fwrite(MB_SA_MAGIC, 1, 4, fp) == 4;
 	ok = ok && fwrite(&bwt->sa_bit, 4, 1, fp) == 1;
 	ok = ok && fwrite(&bwt->n_sa,   8, 1, fp) == 1;

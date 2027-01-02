@@ -164,6 +164,12 @@ jobs:
           esac
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Require benchmark numbers for this version
+        # Before the gates, which take much longer.
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: python -m minibwa_dist.cli check-bench --version "$VERSION"
+
   # `dist` passed these before it was published, unless someone published it by hand.
   gate:
     needs: base
@@ -221,6 +227,7 @@ jobs:
               --json body --jq .body > /tmp/upstream-notes.md
           fi
           python -m minibwa_dist.cli notes \
+            --version "$VERSION" \
             --upstream-notes /tmp/upstream-notes.md \
             --upstream-tag "$NEAREST_TAG" ${UPSTREAM_REF:+--upstream-ref "$UPSTREAM_REF"} \
             > /tmp/notes.md

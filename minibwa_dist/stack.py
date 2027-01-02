@@ -16,6 +16,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from minibwa_dist.bench import load_benchmarks
 from minibwa_dist.gitutil import GitError, blob, git, resolve, stdout
 from minibwa_dist.manifest import (
     FEATURES_DIR,
@@ -98,6 +99,8 @@ def check_stack(repo: Path, commits: Sequence[StackCommit]) -> Manifest:
 
     Each feature needs a settings file that only its own commits touch. Dropping the
     commits then drops the settings, and neither can exist without the other.
+
+    The benchmark files are parsed too, because a bad one would stop every later sync.
     """
     if not commits:
         raise StackError("the stack is empty")
@@ -113,6 +116,7 @@ def check_stack(repo: Path, commits: Sequence[StackCommit]) -> Manifest:
     names = list(dict.fromkeys(c.feature for c in commits))
     if odd := set(listed.splitlines()) ^ {_settings(n) for n in names}:
         raise StackError(f"features and settings files do not match: {', '.join(sorted(odd))}")
+    load_benchmarks(repo, tip)
     return build_manifest(
         (parse_feature(n, blob(repo, tip, _settings(n))) for n in names),
         parse_withdrawn(blob(repo, tip, WITHDRAWN_FILE)),

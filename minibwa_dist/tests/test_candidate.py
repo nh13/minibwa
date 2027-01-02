@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from minibwa_dist.bench import BENCH_DIR
 from minibwa_dist.candidate import (
     _MAX_RANGE_DIFF,
     Candidate,
@@ -17,9 +18,9 @@ from minibwa_dist.candidate import (
     publish,
     report,
 )
-from minibwa_dist.render import CTA_ARTEFACT, ReadmeError
+from minibwa_dist.render import ReadmeError
 from minibwa_dist.stack import StackConflict
-from minibwa_dist.tests.conftest import add, commit_file, run
+from minibwa_dist.tests.conftest import add, benchmark_file, commit_file, run
 
 
 def built(repo: Path, **kwargs: str | None) -> Candidate:
@@ -48,7 +49,7 @@ def test_a_candidate_is_the_stack_plus_one_generated_commit(stack: Path) -> None
     tip = run(stack, "rev-parse", "stack")
     assert (c.source, run(stack, "rev-parse", f"{c.head}^")) == (tip, tip)
     changed = run(stack, "diff", "--name-only", c.source, c.head).split()
-    assert changed == ["GRAVEYARD.md", "README.md", "dist-manifest.json", "minibwa.h"]
+    assert changed == ["FEATURES.md", "README.md", "dist-manifest.json", "minibwa.h"]
     assert json.loads(run(stack, "show", f"{c.head}:dist-manifest.json")) == {
         "base": run(stack, "rev-parse", "master"),
         "source": tip,
@@ -57,7 +58,9 @@ def test_a_candidate_is_the_stack_plus_one_generated_commit(stack: Path) -> None
     }
     assert c.version in run(stack, "show", f"{c.head}:minibwa.h")
     readme = run(stack, "show", f"{c.head}:README.md")
-    assert "about two" in readme and "Upstream prose." in readme
+    assert "plus 3 changes" in readme and "Upstream prose." in readme
+    page = run(stack, "show", f"{c.head}:FEATURES.md")
+    assert "about two." in page and f"minibwa/commit/{run(stack, 'rev-parse', 'master')}" in page
     assert not c.needs_review
     assert run(stack, "status", "--porcelain") == ""
 
@@ -151,10 +154,12 @@ def test_a_readme_that_is_not_utf8_reaches_dist_unchanged(stack: Path) -> None:
     assert readme.endswith(b"\ncaf\xe9\r\n")
 
 
-def test_the_benchmark_headline_reaches_the_readme(stack: Path) -> None:
-    cta = "<!-- CTA:FEATURES tooling, one, two -->\nMuch faster.\n"
-    add(stack, "tooling", {CTA_ARTEFACT: cta})
-    assert "Much faster." in run(stack, "show", f"{built(stack).head}:README.md")
+def test_the_newest_release_measured_reaches_the_readme(stack: Path) -> None:
+    text = benchmark_file("a" * 40)
+    releases = {f"{BENCH_DIR}/0.7-nh13.{n}.toml": text for n in (9, 10)}
+    add(stack, "tooling", releases)
+    readme = run(stack, "show", f"{built(stack).head}:README.md")
+    assert "release `v0.7-nh13.10`" in readme and "v0.7-nh13.9" not in readme
 
 
 def test_a_damaged_readme_is_an_expected_failure(stack: Path) -> None:

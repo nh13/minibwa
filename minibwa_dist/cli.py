@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from minibwa_dist import candidate as candidates
+from minibwa_dist.bench import check_measured
 from minibwa_dist.gates import run_gates
 from minibwa_dist.gitutil import GitError, stdout
 from minibwa_dist.manifest import ManifestError, load_manifest
@@ -102,6 +103,13 @@ def _stamp(args: argparse.Namespace) -> int:
     return 0
 
 
+def _check_bench(args: argparse.Namespace) -> int:
+    """Check that the release about to be tagged has its own benchmark numbers."""
+    found = check_measured(Path(args.repo), "HEAD", args.version)
+    print(f"{args.version} was measured on {found.measured.isoformat()}")
+    return 0
+
+
 def _reconcile(args: argparse.Namespace) -> int:
     manifest = load_manifest(Path(args.repo))
     states = json.loads(Path(args.pr_states).read_text())
@@ -134,6 +142,7 @@ def _notes(args: argparse.Namespace) -> int:
             Path(args.upstream_notes).read_text(),
             args.upstream_tag,
             upstream_ref=args.upstream_ref,
+            benchmark=check_measured(repo, "HEAD", args.version),
         )
     )
     return 0
@@ -189,7 +198,12 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("upstream-prs", help="list the upstream PRs that features record")
     p.set_defaults(func=_upstream_prs)
 
+    p = sub.add_parser("check-bench", help="check that a release has benchmark numbers")
+    p.add_argument("--version", required=True, help="version to release, without a leading 'v'")
+    p.set_defaults(func=_check_bench)
+
     p = sub.add_parser("notes", help="render release notes for a published build")
+    p.add_argument("--version", required=True, help="version to release, without a leading 'v'")
     p.add_argument("--upstream-notes", required=True, help="file holding upstream's own notes")
     p.add_argument(
         "--upstream-tag",

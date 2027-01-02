@@ -8,9 +8,10 @@ from pathlib import Path
 
 import pytest
 
+from minibwa_dist.bench import BENCH_DIR
 from minibwa_dist.cli import EXIT_CONFLICT, EXIT_STALE, main
 from minibwa_dist.manifest import FEATURES_DIR, WITHDRAWN_FILE
-from minibwa_dist.tests.conftest import add, commit_file, run, stub_aligner
+from minibwa_dist.tests.conftest import add, benchmark_file, commit_file, run, stub_aligner
 
 SAM = "@HD\tVN:1.6\nr1\t0\tchrM\t1\t60\t5M\n"
 
@@ -145,16 +146,38 @@ def test_reconcile_reports_stale_statuses_and_nominations(
     }
 
 
-def test_notes_list_features_in_the_order_the_build_recorded(
-    checkout: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_notes_hold_the_release_numbers_and_the_features_in_build_order(
+    stack: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    (checkout / "dist-manifest.json").write_text('{"features": ["b", "a"]}')
+    numbers = benchmark_file(run(stack, "rev-parse", "HEAD"))
+    add(stack, "tooling", {f"{BENCH_DIR}/0.7-nh13.1.toml": numbers})
+    (stack / "dist-manifest.json").write_text('{"features": ["tooling", "two", "one"]}')
     (tmp_path / "up.md").write_text("upstream's notes")
-    argv = ["--repo", str(checkout), "notes", "--upstream-notes", str(tmp_path / "up.md")]
-    assert main([*argv, "--upstream-tag", "v0.7"]) == 0
+    argv = ["--repo", str(stack), "notes", "--upstream-notes", str(tmp_path / "up.md")]
+    argv += ["--upstream-tag", "v0.7", "--version"]
+    assert main([*argv, "0.7-nh13.1"]) == 0
     out = capsys.readouterr().out
-    assert "upstream's notes" in out
-    assert out.index("`b`") < out.index("`a`")
+    assert "upstream's notes" in out and "1.73x" in out
+    assert out.index("`two`") < out.index("`one`")
+    assert main([*argv, "0.7-nh13.2"]) == 1
+    capsys.readouterr()
+    add(stack, "one", {"one.c": "changed\n"})
+    assert main([*argv, "0.7-nh13.1"]) == 1
+    assert "changed since: one.c" in capsys.readouterr().err
+
+
+def test_check_bench_passes_only_a_release_that_was_measured(
+    stack: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    numbers = benchmark_file(run(stack, "rev-parse", "HEAD"))
+    add(stack, "tooling", {f"{BENCH_DIR}/0.7-nh13.1.toml": numbers})
+    argv = ["--repo", str(stack), "check-bench", "--version"]
+    assert main([*argv, "0.7-nh13.1"]) == 0
+    assert main([*argv, "0.7-nh13.2"]) == 1
+    assert "ERROR: no benchmark numbers for 0.7-nh13.2" in capsys.readouterr().err
+    add(stack, "one", {"one.c": "changed\n"})
+    assert main([*argv, "0.7-nh13.1"]) == 1
+    assert "changed since: one.c" in capsys.readouterr().err
 
 
 def test_stamp_and_upstream_version(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:

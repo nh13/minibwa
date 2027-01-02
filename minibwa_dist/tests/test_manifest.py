@@ -19,6 +19,10 @@ from minibwa_dist.manifest import (
 )
 
 MINIMAL = 'output = "identical"\nsummary = "s"\nupstream = { status = "unsubmitted" }\n'
+SORTED = (
+    MINIMAL.replace("identical", "conditional")
+    + 'condition = "c"\nnegative = "n"\ntitle = "t"\nkind = "fix"\ntrigger = "default"\n'
+)
 WITHDRAWN = '[[withdrawn]]\nname = "old"\nbranch = "b"\nreport = "r"\nsummary = "s"\n'
 
 
@@ -31,6 +35,8 @@ def test_a_minimal_feature_gets_the_defaults() -> None:
 def test_every_field_is_read() -> None:
     text = (
         'output = "conditional"\nsummary = "s"\ncondition = "-L is set"\nnegative = "no -L"\n'
+        'title = "t"\nkind = "option"\ntrigger = "new-option"\noptions = ["-L", "--alt"]\n'
+        'restore = "leave it out"\nbehaviour = "slower"\n'
         'tests = ["test/x/*.sh"]\nupstreamable = false\nupstream = { status = "open", pr = 7 }\n'
     )
     assert parse_feature("a", text) == Feature(
@@ -42,6 +48,12 @@ def test_every_field_is_read() -> None:
         negative="no -L",
         tests=("test/x/*.sh",),
         upstreamable=False,
+        title="t",
+        kind="option",
+        trigger="new-option",
+        options=("-L", "--alt"),
+        restore="leave it out",
+        behaviour="slower",
     )
 
 
@@ -64,6 +76,21 @@ def test_every_field_is_read() -> None:
         (MINIMAL + 'tests = ["."]\n', "must be a list of patterns"),
         (MINIMAL.replace('"unsubmitted"', '"rejected", prs = 7'), "upstream: unknown key.*: prs"),
         (MINIMAL.replace("unsubmitted", "open"), "needs the number of the PR"),
+        (MINIMAL + 'title = "t"\n', "must be given together"),
+        (MINIMAL + 'kind = "fix"\n', "must be given together"),
+        (MINIMAL + f'title = "{"t" * 81}"\nkind = "fix"\n', "longer than 80"),
+        (MINIMAL + 'title = "t"\nkind = "fix"\ntrigger = "default"\n', "only for output="),
+        (MINIMAL + 'options = ["alt"]\n', "'options' must be"),
+        (MINIMAL + 'options = "--alt"\n', "'options' must be"),
+        (MINIMAL + 'behaviour = ""\n', "'behaviour' must be"),
+        (SORTED.replace('"fix"', '"bug"'), "unknown kind 'bug'"),
+        (SORTED.replace('"default"', '"always"'), "unknown trigger 'always'"),
+        (SORTED.replace('trigger = "default"\n', ""), "'kind' and 'trigger' together"),
+        (SORTED.replace('title = "t"\nkind = "fix"\n', ""), "'kind' and 'trigger' together"),
+        (MINIMAL.replace('"s"', '" "'), "'summary' must be"),
+        (MINIMAL.replace('"unsubmitted"', '"open", pr = true'), "'pr' must be a number"),
+        (MINIMAL + 'options = ["--alt FILE"]\n', "'options' must be"),
+        (SORTED.replace('"default"', '"new-option"'), "must name the option"),
     ],
 )
 def test_a_bad_feature_is_refused(text: str, message: str) -> None:
@@ -71,10 +98,24 @@ def test_a_bad_feature_is_refused(text: str, message: str) -> None:
         parse_feature("a", text)
 
 
+def test_text_is_put_on_one_line_and_a_title_can_have_80_characters() -> None:
+    text = (
+        MINIMAL.replace('"s"', '"""\nfirst\nsecond.\n"""') + f'title = "{"t" * 80}"\nkind = "fix"\n'
+    )
+    feature = parse_feature("a", text)
+    assert (feature.summary, feature.title) == ("first second.", "t" * 80)
+
+
 def test_withdrawn_entries_are_read_and_checked() -> None:
     assert [w.name for w in parse_withdrawn(WITHDRAWN)] == ["old"]
     assert parse_withdrawn("") == ()
-    with pytest.raises(ManifestError, match="'report' must be"):
+    fork_pr = parse_withdrawn(WITHDRAWN.replace('branch = "b"\nreport = "r"', "pr = 5"))[0]
+    assert (fork_pr.pr, fork_pr.branch, fork_pr.report) == (5, None, None)
+    with pytest.raises(ManifestError, match="'pr' must be a number"):
+        parse_withdrawn(WITHDRAWN + 'pr = "5"\n')
+    with pytest.raises(ManifestError, match="'pr' must be a number"):
+        parse_withdrawn(WITHDRAWN + "pr = true\n")
+    with pytest.raises(ManifestError, match="needs a 'report' or a 'pr'"):
         parse_withdrawn(WITHDRAWN.replace('report = "r"\n', ""))
     with pytest.raises(ManifestError, match="unknown key.*: withdrawm"):
         parse_withdrawn(WITHDRAWN.replace("[[withdrawn", "[[withdrawm"))

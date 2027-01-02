@@ -1,5 +1,6 @@
-# Ideas investigated and deliberately not shipped, so nobody has to disprove them twice.
-# GRAVEYARD.md is generated from this file.
+# Ideas investigated and not shipped, so nobody has to try them twice. They become the last
+# section of FEATURES.md. Each needs a `report` in reports/ or the `pr` on the fork. Don't
+# delete a branch named here.
 
 [[withdrawn]]
 name = "pe-mapq-low-copy-repeats"
@@ -19,8 +20,8 @@ wrong experiment. The Hi-C half is void too: that arm ran without --hic, which a
 mate rescue, so it timed a configuration nobody should use for the assay (5.9-7.9x on 100k HG002 \
 pairs; proper-paired 88,411 -> 0). The idea it was said to leave behind -- skip rescue when the \
 insert-size distribution is uninformative -- is already implemented twice: --hic for the whole \
-assay, and the per-read futility gate at pe.c:358, whose constants (10, 0.33) match bwa-mem3's \
---rescue-skip. See reports/2026-08-08-hic-mate-rescue-futility.md."""
+assay, and the per-read futility gate in pe.c, whose constants (10, 0.33) match bwa-mem3's \
+--rescue-skip."""
 
 [[withdrawn]]
 name = "pe-encode-vectorize"
@@ -32,3 +33,29 @@ auto-vectorize, identically on both architectures -- but the split makes loop 2 
 16-byte vector loads what scalar loop 1 just wrote byte-by-byte, which defeats x86 \
 store-to-load forwarding. Moot regardless: the nt4 encode is absent from a profile, under 0.1% \
 of runtime, so nothing here was worth optimizing."""
+
+[[withdrawn]]
+name = "l2b-o1-contig"
+branch = "perf/l2b-o1-contig"
+pr = 49
+summary = """A bucket table sized to the number of contigs, to find the contig that holds a position. \
+Output was the same as stock's, and short reads took about 1% less time. Superseded by \
+`l2b-bucket`, which does it in about a third of the diff and also speeds up the lookup of \
+ambiguous intervals."""
+
+[[withdrawn]]
+name = "l2b-getseq-lut"
+branch = "perf/l2b-getseq-lut"
+pr = 50
+summary = """Decode the packed reference four bases at a time through a 256-entry table. Output was \
+the same as stock's, and short reads took 0-1% less time on arm64 and about 1.3% less on x86. \
+Superseded by `l2b-decode`, the same idea in a smaller diff that works on any byte order."""
+
+[[withdrawn]]
+name = "meth-md-scoring"
+pr = 51
+summary = """Make MD leave out bisulfite conversions under `--meth`, as NM does. The two tags \
+disagree on purpose, here and in stock. MD describes the genome: with SEQ and CIGAR it rebuilds \
+the reference, and conversions can be read from it. NM leaves conversions out, because a count \
+that includes them is no use for filtering. bwa-mem3 and BISCUIT do the same. The cost is that \
+`samtools calmd` and Picard's `ValidateSamFile` report a different NM."""

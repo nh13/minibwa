@@ -121,6 +121,40 @@ static inline int ksw_extd2_need_max_t(const ksw_extz_t *ez, int32_t max_H, int 
 	return zd_all || max_H > (int32_t)ez->max || (zdrop >= 0 && (int32_t)ez->max - max_H > zdrop);
 }
 
+#define KSW_BOUND_GAP  64 // KSW_EZ_EXTZ_BOUND: the most anti-diagonals between two tries of the bound
+#define KSW_BOUND_DROP 2  // and the fall per anti-diagonal it assumes when spacing them; the result does not depend on either
+
+/* KSW_EZ_EXTZ_BOUND: the largest H + m * (matches left) over the in-band cells of anti-diagonals r and r-1. A cell (r,t) has
+ * a + t query and b - t target bases left, with a = qlen-1-r and b = tlen-1, and every cell's H is at most its diagonal
+ * predecessor's plus m, so this bounds every cell those cells lead to by diagonal moves. Cells of r are t in [st0, en0], at
+ * H[t]; cells of r-1 are t in [lo1, hi1] (lo1 >= st0-1, hi1 <= en0), at H[t] - v8[t] (the update this anti-diagonal made),
+ * except t = st0-1, which this anti-diagonal did not update. In 32-bit lanes, exact while H + m * (a + b + 1) fits. */
+static __attribute__((noinline)) int32_t ksw_extd2_bound32(const int32_t *H, const int8_t *v8, int32_t st0, int32_t en0, int32_t lo1, int32_t hi1, int32_t a, int32_t b, int32_t m)
+{
+	int32_t t = st0, M = KSW_NEG_INF, en = hi1 < en0? hi1 : en0, end = st0 + (en - st0 + 1) / 4 * 4, i, mm[4], p;
+	if (t < end) {
+		__m128i o_ = _mm_setr_epi32(0, m, 2 * m, 3 * m), m_ = _mm_set1_epi32(m), m4_ = _mm_set1_epi32(4 * m), mx_ = _mm_set1_epi32(KSW_NEG_INF), mx1_ = mx_;
+		__m128i A_ = _mm_add_epi32(_mm_set1_epi32(m * (a + t)), o_), B_ = _mm_sub_epi32(_mm_set1_epi32(m * (b - t)), o_);
+		for (; t < end; t += 4) { // the cells of r and r-1 at t..t+3
+			__m128i h_ = _mm_loadu_si128((const __m128i*)&H[t]), p_;
+			p_ = _mm_add_epi32(h_, _mm_min_epi32(A_, B_));
+			mx_ = _mm_max_epi32(mx_, p_);
+			p_ = _mm_add_epi32(_mm_sub_epi32(h_, ksw_i8x4_to_i32x4(&v8[t])), _mm_min_epi32(_mm_add_epi32(A_, m_), B_));
+			mx1_ = _mm_max_epi32(mx1_, p_);
+			A_ = _mm_add_epi32(A_, m4_), B_ = _mm_sub_epi32(B_, m4_);
+		}
+		_mm_storeu_si128((__m128i*)mm, _mm_max_epi32(mx_, mx1_));
+		for (i = 0; i < 4; ++i) M = M > mm[i]? M : mm[i];
+	}
+	for (; t <= en; ++t) {
+		p = H[t] + m * (a + t < b - t? a + t : b - t), M = M > p? M : p;
+		p = H[t] - v8[t] + m * (a + 1 + t < b - t? a + 1 + t : b - t), M = M > p? M : p;
+	}
+	if (en < en0) p = H[en0] + m * (a + en0 < b - en0? a + en0 : b - en0), M = M > p? M : p; // en0 of r only
+	if (lo1 < st0) p = H[lo1] + m * (a + 1 + lo1 < b - lo1? a + 1 + lo1 : b - lo1), M = M > p? M : p; // st0-1 of r-1 only
+	return M;
+}
+
 void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uint8_t *target, int8_t m, const int8_t *mat,
 				   int8_t q, int8_t e, int8_t q2, int8_t e2, int w, int zdrop, int end_bonus, int flag, ksw_extz_t *ez)
 {
@@ -153,8 +187,9 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 	a2= _mm_sub_epi8(a2, tmp); \
 	b2= _mm_sub_epi8(b2, tmp);
 
-	int r, t, qe = q + e, n_col_, *off = 0, *off_end = 0, tlen_, qlen_, last_st, last_en, last_max_H = 0, wl, wr, max_sc, min_sc, long_thres, long_diff;
-	int with_cigar = !(flag&KSW_EZ_SCORE_ONLY), approx_max = !!(flag&KSW_EZ_APPROX_MAX), zd_all;
+	int r, t, qe = q + e, n_col_, *off = 0, *off_end = 0, tlen_, qlen_, last_st, last_en, last_st0 = 0, last_en0 = -1, last_max_H = 0, wl, wr, max_sc, min_sc, long_thres, long_diff;
+	int with_cigar = !(flag&KSW_EZ_SCORE_ONLY), approx_max = !!(flag&KSW_EZ_APPROX_MAX), zd_all, bound, bnext = 0;
+	int32_t eb0 = end_bonus > 0? end_bonus : 0, bmax = -1;
 	int32_t *H = 0, H0 = 0, last_H0_t = 0;
 	uint8_t *qr, *sf, *mem, *own = 0;
 	size_t n_mem, n_H, n_p, n_off;
@@ -203,6 +238,12 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 	long_diff = long_thres * (e - e2) - (q2 - q) - e2;
 	// for ksw_extd2_need_max_t: whether zdrop + l * e2, with l <= max(qlen, tlen), can be below zdrop
 	zd_all = zdrop >= 0 && (e2 < 0 || zdrop > INT32_MAX - (int64_t)(qlen > tlen? qlen : tlen) * e2);
+	// KSW_EZ_EXTZ_BOUND, only where the argument at its stop below holds: gap costs >= 0 and a positive largest score, so that
+	// the boundary row and column fall and the differences stay well inside int8; w >= 2 and qlen < tlen + w - 1, so that no
+	// anti-diagonal's band is a single cell at the lowest offset, t-i = -w, the one kind of cell whose H the exact-max block takes from
+	// a stale H[en0-1]; and lengths for which the bound's int32 sums cannot overflow
+	bound = (flag & KSW_EZ_EXTZ_BOUND) && (flag & KSW_EZ_EXTZ_ONLY) && !approx_max && max_sc > 0 && q >= 0 && e >= 0 && q2 >= 0 && e2 >= 0
+		&& max_sc + q2 + e2 <= 63 && w >= 2 && (int64_t)tlen + w - 1 > qlen && qlen + tlen < 1<<22;
 
 	// one block holds the rails, H, the backtrack matrix and the row offsets, in this order
 	n_mem = (size_t)(tlen_ * 8 + qlen_ + 1) * 16; // 16 more than needed: vector reads can run past qr
@@ -496,6 +537,27 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 				// 3 conditions: hitting bottom of the DP matrix, hitting the right boundary of the matrix, and bracketing the diagonal
 				int32_t rm = rq >= tlen - st0? tlen - st0 : rt >= qlen - (r - en0)? qlen - (r - en0) : tlen + qlen - 1 - r;
 				if (rH + rm * max_sc + end_bonus < ez->max) break;
+				// KSW_EZ_EXTZ_BOUND: every in-band cell's H is its diagonal predecessor's plus z, the core's z capped at mat[0] <= max_sc,
+				// and that predecessor is in band too (same offset t-i), so a later cell, k diagonal moves after the cell of r or r-1
+				// it leads back to, scores at most that cell's H + k * max_sc, k at most the cell's min(query, target bases left);
+				// chains that reach row or column -1 after r-2 are bounded by the boundary's -min(q+l*e, q2+l*e2). When none of
+				// that, plus end_bonus, reaches max, no later cell changes max, max_t, max_q, reach_end, or mqe/mqe_t if reach_end.
+				// The bound is at least rH, so it is tried only below max; it is a scan of two anti-diagonals, so after one that does
+				// not stop the loop, the next waits for it to fall by the excess at KSW_BOUND_DROP per anti-diagonal, unless max rises
+				if (bound && rH + eb0 < (int32_t)ez->max) {
+					if ((int32_t)ez->max > bmax) bmax = ez->max, bnext = r;
+					if (r >= bnext) {
+						int32_t B, x, g = q + (r + 1) * e < q2 + (r + 1) * e2? q + (r + 1) * e : q2 + (r + 1) * e2;
+						B = ksw_extd2_bound32(H, v8, st0, en0, last_st0, last_en0, qlen - 1 - r, tlen - 1, max_sc);
+						if (r + 1 <= w && r + 1 <= tlen - 1) // later cells at offset t-i > r lead back to row -1
+							x = -g + max_sc * (qlen < tlen - 1 - r? qlen : tlen - 1 - r), B = B > x? B : x;
+						if (r + 1 <= w && r + 1 <= qlen - 1) // later cells at offset t-i < -r lead back to column -1
+							x = -g + max_sc * (tlen < qlen - 1 - r? tlen : qlen - 1 - r), B = B > x? B : x;
+						if (B + eb0 < (int32_t)ez->max) break;
+						x = (B + eb0 - (int32_t)ez->max) / KSW_BOUND_DROP;
+						bnext = r + (x < 1? 1 : x < KSW_BOUND_GAP? x : KSW_BOUND_GAP);
+					}
+				}
 			}
 			last_max_H = max_H; // need this for calculating rH
 		} else { // find approximate max; Z-drop might be inaccurate, too.
@@ -516,6 +578,7 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 				ez->score = H0;
 		}
 		last_st = st, last_en = en;
+		last_st0 = st0, last_en0 = en0;
 		//for (t = st0; t <= en0; ++t) printf("(%d,%d)\t(%d,%d,%d,%d)\t%d\n", r, t, ((int8_t*)u)[t], ((int8_t*)v)[t], ((int8_t*)x)[t], ((int8_t*)y)[t], H[t]); // for debugging
 	}
 	if (with_cigar) { // backtrack

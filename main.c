@@ -6,10 +6,12 @@
 #include "kommon.h"
 #include "mbpriv.h"
 #include "ketopt.h"
-#if defined(MB_HAVE_B2) && !defined(HAVE_KALLOC) // HAVE_KALLOC: built with mimalloc=0
+#ifndef HAVE_KALLOC // HAVE_KALLOC: built with mimalloc=0
 #include "mimalloc/mimalloc.h"
+#ifdef MB_HAVE_B2
 #include "b2idx.h"
 #define USE_B2_ALLOC_ERROR
+#endif
 #endif
 
 int main_index(int argc, char *argv[]);
@@ -62,6 +64,11 @@ int main(int argc, char *argv[])
 	int ret = 0;
 #ifdef USE_B2_ALLOC_ERROR
 	mi_register_error(mb_b2_alloc_error, 0); // mimalloc's operator new abort()s without a message
+#endif
+#ifndef HAVE_KALLOC
+	// Each batch reuses the memory the last one freed, so never return it to the OS. MIMALLOC_PURGE_DELAY overrides.
+	if (argc > 1 && (strcmp(argv[1], "map") == 0 || strcmp(argv[1], "mem") == 0))
+		mi_option_set_default(mi_option_purge_delay, -1);
 #endif
 	kom_realtime();
 	if (argc == 1) return usage(stdout, 0);

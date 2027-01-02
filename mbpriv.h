@@ -168,7 +168,12 @@ void radix_sort_mb128x_b4(mb128_t *st, mb128_t *en); // 4-byte key: int32 chain 
 // --meth, so every such coordinate stays below 2^MB_COORD_BITS when this returns
 // true. The index builders (index, genbwt) reject references that fail it, and the
 // index loaders refuse an index built elsewhere that fails it.
+#ifndef MB_COORD_BITS // test/idx-len-load.sh lowers it
 #define MB_COORD_BITS 40
+#endif
+#if MB_COORD_BITS > 40
+#error "MB_COORD_BITS must fit the 5-byte sort keys"
+#endif
 static inline int mb_idx_len_ok(uint64_t tot_len, int is_meth)
 {
 	return tot_len < (1ULL << MB_COORD_BITS) / (is_meth? 4 : 2);

@@ -193,6 +193,7 @@ mb_idx_t *mb_idx_load_regime(const char *prefix, const mb_regime_t *rg, int use_
 	strcat(strcpy(buf, prefix), ".l2b");
 	l2b = use_mmap? l2b_load_mmap(buf, preload) : l2b_load(buf);
 	if (!l2b) { free(buf); return 0; }
+	if (!mb_idx_len_check(prefix, l2b, rg->is_meth)) { l2b_destroy(l2b); free(buf); return 0; }
 	/* A meth regime loads the converted <prefix>.meth.mbw; a normal one <prefix>.mbw.
 	 * A meth index is always bundled (no sidecars), so it takes the bundled path. */
 	strcat(strcpy(buf, prefix), rg->is_meth? ".meth.mbw" : ".mbw");

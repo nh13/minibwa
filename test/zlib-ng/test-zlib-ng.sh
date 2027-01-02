@@ -1,7 +1,8 @@
 #!/bin/sh
-# minibwa must give the same alignments however the reads are compressed, exit 1 on damage past the
-# first gzip member, and still align the reads before the damage, whichever zlib it is linked with.
-# `make ZLIBNG=` must link the library it names and refuse what can't work.
+# 1. `make ZLIBNG=` must compile against and link the zlib-ng it names, rebuild when ZLIBNG or the
+#    library changes, and refuse what can't work. This uses a stand-in compiler, so it needs no zlib-ng.
+# 2. minibwa must give the same alignments for uncompressed, single-member, multi-member and BGZF reads.
+# Damaged input is not tested here: the gate also runs the test/map-exit suites on the zlib-ng build.
 # ZLIBNG names the zlib-ng that minibwa was built with, if any: the binary must then contain it.
 # MB_STOCK names a stock minibwa to compare with as well. Needs python3.
 # Usage: test-zlib-ng.sh [minibwa]
@@ -18,33 +19,83 @@ fail() { echo "FAIL $*"; n_fail=$((n_fail + 1)); }
 ZNG=${ZLIBNG:-}
 unset ZLIBNG # the make calls below set their own
 if [ -n "$ZNG" ]; then
-	grep -aq '\.zlib-ng' "$MINIBWA" || fail "no zlib-ng in $MINIBWA"
+	# the library's own text; "1.3.1.zlib-ng" comes from the header
+	LC_ALL=C grep -aq 'zlib-ng [0-9]' "$MINIBWA" || fail "no zlib-ng in $MINIBWA"
 	if command -v otool > /dev/null 2>&1; then otool -L "$MINIBWA" > "$TMPD/libs"
 	else ldd "$MINIBWA" > "$TMPD/libs" || fail "can't list the libraries $MINIBWA loads"; fi
 	if grep 'libz[.-]' "$TMPD/libs"; then fail "also loads a shared zlib"; fi
 fi
 
-# Dry runs against empty stand-ins for an installed zlib-ng and a built bwa-mem3.
-dry() { make -n -B -C "$TDIR/.." "$@" minibwa > "$TMPD/dry" 2>&1; }
+# Build a copy of the source with a compiler that only writes its arguments to the output file, so
+# that minibwa and each .o say how they were made.
+TREE=$TMPD/tree
+mkdir -p "$TREE" "$TMPD/b3"
+cp "$TDIR"/../*.[ch] "$TDIR/../Makefile" "$TREE"
+cp -R "$TDIR/../mimalloc" "$TREE"
+touch "$TMPD/b3/libbwa.a"
+cat > "$TMPD/cc" <<'EOF'
+#!/bin/sh
+args=$*
+while [ "$1" != -o ]; do shift; done
+echo "$args" > "$2"
+EOF
+printf '#!/bin/sh\ntouch "$2"\n' > "$TMPD/ar"
+chmod +x "$TMPD/cc" "$TMPD/ar"
+
+build() { # <make arguments...>; everything that exists is made equally old first, so only what this changes is newer
+	find "$TREE" "$TMPD"/*prefix -type f -exec touch -t 202001010000 {} +
+	[ -z "$NEWER" ] || touch "$NEWER"
+	make -C "$TREE" "CC=$TMPD/cc" "AR=$TMPD/ar" "$@" minibwa < /dev/null > "$TMPD/log" 2>&1
+}
+NEWER=
+prefix() { # <name> <zlib.h line> <library directory> <library text>; a file without its line or text is not made
+	mkdir -p "$TMPD/$1-prefix/include" "$TMPD/$1-prefix/${3:-lib}"
+	[ -z "$2" ] || echo "$2" > "$TMPD/$1-prefix/include/zlib.h"
+	[ -z "$4" ] || echo "$4" > "$TMPD/$1-prefix/$3/libz.a"
+}
 refuses() { # <expected message> <make arguments...>
 	want=$1; shift
-	if dry "$@"; then fail "make $* was accepted"; fi
-	grep -q -- "$want" "$TMPD/dry" || { fail "make $*: no '$want' in the error"; cat "$TMPD/dry"; }
+	if build "$@"; then fail "make $* was accepted"; fi
+	grep -q -- "$want" "$TMPD/log" || { fail "make $*: no '$want' in the error"; cat "$TMPD/log"; }
 }
-mkdir -p "$TMPD/none" "$TMPD/b3"
-touch "$TMPD/b3/libbwa.a"
-dry || fail "make -n"
-grep -q -- ' -o minibwa .* -lz ' "$TMPD/dry" || fail "a plain make does not link -lz"
+system_zlib() { # <when>
+	grep -q -- ' -lz ' "$TREE/minibwa" || fail "$1: does not link -lz"
+	if grep -q 'prefix' "$TREE/minibwa" "$TREE"/*.o; then fail "$1: still uses zlib-ng"; fi
+}
+ng_h='#define ZLIBNG_VERSION "2.3.3"'
+ng_lib=' zlib-ng 2.3.3'
+prefix lib "$ng_h" lib "$ng_lib"
+prefix lib64 "$ng_h" lib64 "$ng_lib"
+prefix none "" lib ""
+prefix header-only "$ng_h" lib ""
+prefix library-only "" lib "$ng_lib"
+prefix other-header '#define ZLIB_VERSION "1.3.1"' lib "$ng_lib"
+prefix other-library "$ng_h" lib ' inflate 1.3.1 Copyright 1995-2024 Mark Adler 1.3.1.zlib-ng'
+
+build || { fail "make"; cat "$TMPD/log"; }
+system_zlib "a plain make"
 for lib in lib lib64; do
 	p=$TMPD/$lib-prefix
-	mkdir -p "$p/include" "$p/$lib"
-	touch "$p/include/zlib.h" "$p/$lib/libz.a"
-	dry "ZLIBNG=$p" || fail "make -n with $lib/libz.a"
-	grep -q -- " -o minibwa .*/$lib-prefix/$lib/libz.a " "$TMPD/dry" || fail "$lib/libz.a is not linked"
-	if grep -q -- ' -lz ' "$TMPD/dry"; then fail "$lib: still links -lz"; fi
-	grep -q -- "-I[^ ]*/$lib-prefix/include .*bseq\.c" "$TMPD/dry" || fail "$lib: its zlib.h is not used"
+	build "ZLIBNG=$p" || { fail "make with $lib/libz.a"; cat "$TMPD/log"; }
+	grep -q -- "/$lib-prefix/$lib/libz.a " "$TREE/minibwa" || fail "$lib/libz.a is not linked"
+	if grep -q -- ' -lz ' "$TREE/minibwa"; then fail "$lib: still links -lz"; fi
+	for o in bseq fastmap l2bit main map-main; do
+		grep -q -- "-I[^ ]*/$lib-prefix/include " "$TREE/$o.o" || fail "$lib: $o.c does not use its zlib.h"
+	done
+	build "ZLIBNG=$p" || fail "make again with $lib/libz.a"
+	if grep -q -- ' -o ' "$TMPD/log"; then fail "$lib: rebuilds when nothing changed"; fi
+	NEWER=$p/$lib/libz.a
+	build "ZLIBNG=$p" || fail "make with a newer $lib/libz.a"
+	NEWER=
+	grep -q -- ' -o minibwa ' "$TMPD/log" || fail "$lib: a newer libz.a is not linked"
 done
-refuses 'needs include/zlib.h' "ZLIBNG=$TMPD/none"
+build "ZLIBNG=$TMPD/lib-prefix" "CPPFLAGS=-I$TMPD/other-header-prefix/include" || fail "make with CPPFLAGS"
+grep -q -- '/lib-prefix/include .*/other-header-prefix/include' "$TREE/bseq.o" || fail "zlib-ng's zlib.h is not found first"
+build || fail "make without ZLIBNG again"
+system_zlib "make without ZLIBNG again"
+for p in none header-only library-only; do refuses 'needs include/zlib.h and lib/libz.a' "ZLIBNG=$TMPD/$p-prefix"; done
+refuses 'is not zlib-ng: its include/zlib.h' "ZLIBNG=$TMPD/other-header-prefix"
+refuses 'other-library-prefix/lib/libz.a is another zlib' "ZLIBNG=$TMPD/other-library-prefix"
 refuses "can't be combined with B2=1" "ZLIBNG=$TMPD/lib-prefix" B2=1 "BWAMEM3_DIR=$TMPD/b3"
 
 # Each read file, compressed as: one member (.one.gz), many (.many.gz) and BGZF (.bgzf.gz).
@@ -72,17 +123,6 @@ assert len(many) > 3
 write(".one.gz", gzip.compress(data))
 write(".many.gz", b"".join(many))
 write(".bgzf.gz", b"".join(map(bgzf, split(65280))) + bgzf(b""))
-bad = bytearray(b"".join(many))
-bad[-5] ^= 1  # the last member's checksum
-write(".bad-crc.gz", bad)
-write(".bad-trunc.gz", b"".join(many)[: -len(many[-1]) // 2])
-# minibwa reads 1 MiB at a time. Member 16 starts 4 KiB before the end of the first MiB and its
-# checksum, damaged here, is in the second. zlib-ng's default buffer would read that far to finish
-# the first MiB, and then lose all of it.
-data *= 8
-late = bytearray(b"".join(map(gzip.compress, split(65280)[:17])))
-late[-5] ^= 1
-write(".bad-late.gz", late + gzip.compress(data[17 * 65280 :]))
 EOF
 done
 
@@ -108,14 +148,6 @@ if [ -n "${MB_STOCK:-}" ]; then
 	align "$MB_STOCK" "$TMPD/out.sam" "$TMPD/r1.many.gz" "$TMPD/r2.many.gz"
 	same "$TMPD/out.sam" "$TMPD/pe.sam" "stock minibwa"
 fi
-
-for z in bad-crc bad-trunc bad-late; do
-	rc=0
-	"$MINIBWA" map "$TMPD/ref" "$TMPD/r1.$z.gz" > "$TMPD/$z.sam" 2> "$TMPD/err" || rc=$?
-	[ $rc -eq 1 ] || fail "$z: exit $rc, expected 1"
-	grep -q "failed to read file: .*$z" "$TMPD/err" || fail "$z: read error not reported"
-done
-[ "$(grep -vc '^@' "$TMPD/bad-late.sam")" -gt 5000 ] || fail "bad-late: lost the reads before the damage"
 
 [ $n_fail -eq 0 ] || exit 1
 echo "ok   zlib-ng"

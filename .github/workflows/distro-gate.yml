@@ -21,6 +21,7 @@ env:
   BWAMEM3_SHA: 36131819a32dc4c226e601570dfd866038ec9ac1
   # zlib-ng 2.3.3, the release README.md tells users to build.
   ZLIBNG_SHA: 12731092979c6d07f42da27da673a9f6c7b13586
+  ZLIBNG_FLAGS: --static --zlib-compat
 
 # `-o pipefail` is not in the default shell, and a failure hidden by a pipe would pass.
 defaults:
@@ -73,15 +74,35 @@ jobs:
       - name: Build without OpenMP
         run: make clean && make -j"$(nproc)" omp=0
 
-      - name: Build with zlib-ng and run its suite
-        # Optional for users, so nothing above links it.
+      # Without this, every gate would depend on a download from the zlib-ng repository. A key
+      # also matches longer ones that start with it, so the part of fixed length is last.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/zlib-ng
+          key: zlib-ng-${{ matrix.os }}-${{ env.ZLIBNG_FLAGS }}-${{ env.ZLIBNG_SHA }}
+      - name: Build with zlib-ng and test it
+        # Optional for users, so nothing above links it. The presence check is here and not
+        # in an `if:`, which no step of this job may have.
         run: |
-          git init -q /tmp/zlib-ng-src
-          git -C /tmp/zlib-ng-src fetch -q --depth 1 https://github.com/zlib-ng/zlib-ng.git "$ZLIBNG_SHA"
-          git -C /tmp/zlib-ng-src checkout -q FETCH_HEAD
-          (cd /tmp/zlib-ng-src && ./configure --static --zlib-compat --prefix=/tmp/zlib-ng && make -j"$(nproc)" && make install)
+          if [ ! -f minibwa_dist/features/zlib-ng.toml ]; then
+            echo "::notice::zlib-ng is not on this stack, so there is nothing to test"
+            exit 0
+          fi
+          if [ ! -f /tmp/zlib-ng/lib/libz.a ]; then # not in the cache
+            git init -q /tmp/zlib-ng-src
+            git -C /tmp/zlib-ng-src fetch -q --depth 1 https://github.com/zlib-ng/zlib-ng.git "$ZLIBNG_SHA"
+            git -C /tmp/zlib-ng-src checkout -q FETCH_HEAD
+            # shellcheck disable=SC2086 # several flags
+            (cd /tmp/zlib-ng-src && ./configure $ZLIBNG_FLAGS --prefix=/tmp/zlib-ng && make -j"$(nproc)" && make install)
+          fi
           make -j"$(nproc)" ZLIBNG=/tmp/zlib-ng
           ZLIBNG=/tmp/zlib-ng MB_STOCK=/tmp/stock/minibwa sh test/zlib-ng/test-zlib-ng.sh
+          # Damaged input. These suites belong to map-exit-code. Without that feature there may
+          # still be some, if upstream took it; with it, `sh` fails if the pattern matches nothing.
+          for suite in test/map-exit/test-*.sh; do
+            if [ -f "$suite" ] || [ -f minibwa_dist/features/map-exit-code.toml ]; then sh "$suite"
+            else echo "::notice::no map-exit suite on this stack, so zlib-ng is not tested on damaged input"; fi
+          done
 
   # The cp_occ backend is left out of a normal build, so nothing above compiles it.
   cp-occ:

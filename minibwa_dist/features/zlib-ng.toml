@@ -3,6 +3,6 @@
 # Overlaps with single-copy-parser: both speed up reading, so their gains do not add up.
 # Off by default and not bundled: the gain is small and only at high thread counts.
 output = "identical"
-summary = "optional `make ZLIBNG=<prefix>` to link zlib-ng instead of the system's zlib, for faster gzip input; lh3/minibwa#28 measured 7% less wall time at -t 96 and none at -t 32 or below, on upstream without single-copy-parser"
+summary = "optional `make ZLIBNG=<prefix>` to link zlib-ng instead of the system's zlib, for faster gzip input; lh3/minibwa#28 measured 7% faster mapping (6.3% less time) at -t 96 and no gain at -t 32, on upstream with gzread and zlib-ng's default buffer; not measured on this fork"
 tests = ["test/zlib-ng/test-*.sh"]
 upstream = { status = "unsubmitted" }

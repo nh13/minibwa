@@ -106,11 +106,13 @@ This produces a single binary `minibwa` which you can copy to your `PATH`.
 
 Minibwa can read gzip'd files with [zlib-ng][zlib-ng], which decompresses
 faster than zlib on Linux. Alignments are the same. It only helps when
-decompression can't keep up with the mapping threads: on a 96-core Graviton4
-with one interleaved `.gz`, upstream minibwa took 7% less time at `-t 96`, 1%
-less at `-t 64` and the same at `-t 32` or fewer. This fork reads FASTQ faster
-than upstream, so expect less. On macOS, keep the system zlib, which was faster
-than zlib-ng on Apple silicon.
+decompression can't keep up with the mapping threads. On a 96-core Graviton4
+with one interleaved `.gz`, [upstream minibwa][zlib-ng-speed] was 7% faster at
+`-t 96` (40.70 s instead of 43.45 s), 1% faster at `-t 64` and no faster at
+`-t 32` or `-t 16`. That was with `gzread()` and zlib-ng's default buffer. It
+has not been measured on this fork, which reads FASTQ faster than upstream, so
+expect less. On macOS, keep the system zlib, which was faster than zlib-ng on
+Apple silicon.
 
 Minibwa does not include zlib-ng. Build it as a static library with zlib's API
 (`--zlib-compat`) and give `make` the directory you installed it in:
@@ -119,11 +121,12 @@ curl -L https://github.com/zlib-ng/zlib-ng/archive/refs/tags/2.3.3.tar.gz | tar 
 (cd zlib-ng-2.3.3 && ./configure --static --zlib-compat --prefix="$HOME/zlib-ng" && make -j8 && make install)
 make ZLIBNG="$HOME/zlib-ng"
 ```
-The directory needs `include/zlib.h` and `lib/libz.a` (or `lib64/libz.a`), and
-its path can't contain spaces. zlib-ng is then part of the `minibwa` binary, so
-it isn't needed at run time. To check, `strings minibwa | grep zlib-ng` prints a
-version. Running `make` without `ZLIBNG` goes back to the system zlib. `ZLIBNG`
-can't be combined with `B2=1`.
+The directory needs zlib-ng's `include/zlib.h` and `lib/libz.a` (or
+`lib64/libz.a`), and its path can't contain spaces. zlib-ng is then part of the
+`minibwa` binary, so it isn't needed at run time. To check,
+`strings minibwa | grep 'zlib-ng [0-9]'` prints its version. Running `make`
+without `ZLIBNG` goes back to the system zlib. `ZLIBNG` can't be combined with
+`B2=1`.
 
 ### Usage
 
@@ -213,6 +216,7 @@ include GPL'd source code.
 [apache2]: https://github.com/lh3/minibwa/tree/Apache2
 [zlib]: https://zlib.net/
 [zlib-ng]: https://github.com/zlib-ng/zlib-ng
+[zlib-ng-speed]: https://github.com/lh3/minibwa/issues/28
 [mimalloc]: https://github.com/microsoft/mimalloc
 [libsais]: https://github.com/IlyaGrebnov/libsais
 [bwa]: https://github.com/lh3/bwa

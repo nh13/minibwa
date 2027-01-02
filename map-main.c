@@ -100,6 +100,10 @@ typedef struct {
 	mb_input_t *in;
 	const mb_idx_t *idx;
 	FILE *fp_out;
+	char *last_name;       // if reads are paired by name, the name of the last read of the last batch
+	int32_t n_last;        // how many reads in a row had that name, up to 2
+	char *err_name;        // the name of a read after two others with the same name; no reads are mapped from there on
+	const char *err_fn;    // the file with that read
 } pipeline_t;
 
 typedef struct {
@@ -254,6 +258,35 @@ static void worker_for_format(void *data, long i, int tid)
 	}
 }
 
+static void mb_free_reads(mb_bseq1_t *seq, int32_t st, int32_t en)
+{
+	int32_t i;
+	for (i = st; i < en; ++i) {
+		free(seq[i].seq); free(seq[i].name);
+		free(seq[i].qual); free(seq[i].comment);
+	}
+}
+
+// Find the first read after two others with the same name, and drop the reads from there on. Return the number of reads
+// left. The names at the end of the last batch count too, as a batch may end between two reads with the same name.
+static int32_t mb_check_names(pipeline_t *p, int32_t n_seq, mb_bseq1_t *seq)
+{
+	int32_t i;
+	const char *last = p->last_name;
+	for (i = 0; i < n_seq; last = seq[i++].name) {
+		p->n_last = last && mb_qname_same(last, seq[i].name)? p->n_last + 1 : 1;
+		if (p->n_last > 2) {
+			p->err_name = kom_strdup(seq[i].name);
+			p->err_fn = p->in->fn[i % p->n_fp]; // a batch has the same number of reads from each file
+			mb_free_reads(seq, i, n_seq);
+			return i;
+		}
+	}
+	free(p->last_name);
+	p->last_name = kom_strdup(seq[n_seq - 1].name); // a copy, as the batch may be freed before the next one is read
+	return n_seq;
+}
+
 static void *worker_pipeline(void *shared, int step, void *in)
 {
 	int i, j, k;
@@ -262,13 +295,17 @@ static void *worker_pipeline(void *shared, int step, void *in)
     if (step == 0) { // step 0: read sequences
 		int frag_mode = (p->n_fp > 1 || !!(opt->flag & MB_F_PE));
         step_t *s;
-		if (ferror(p->fp_out)) return 0; // stop reading if the output has failed
+		if (ferror(p->fp_out) || p->err_name) return 0; // stop reading if the output or the last batch has failed
         s = kom_calloc(step_t, 1);
 		if (p->n_batch == 0 && p->in->is_running) {
 			mb_input_join(p->in);
 			s->seq = p->in->seq, s->n_seq = p->in->n_seq;
 		} else s->seq = mb_read_batch(opt, p->n_fp, p->fp, p->n_batch, &s->n_seq);
 		++p->n_batch;
+		if (s->seq && frag_mode && (s->n_seq = mb_check_names(p, s->n_seq, s->seq)) == 0) {
+			free(s->seq);
+			s->seq = 0;
+		}
 		if (s->seq) {
 			int32_t sb_len, sb_off;
 			s->p = p;
@@ -370,11 +407,9 @@ static void *worker_pipeline(void *shared, int step, void *in)
 				tot_len += s->seq[i].l_seq;
 				for (j = 0; j < s->n_hit[i]; ++j) free(s->hit[i][j].p);
 				free(s->hit[i]);
-				free(s->seq[i].seq); free(s->seq[i].name);
-				if (s->seq[i].qual) free(s->seq[i].qual);
-				if (s->seq[i].comment) free(s->seq[i].comment);
 			}
 		}
+		mb_free_reads(s->seq, 0, s->n_seq);
 
 		free(s->hit); free(s->n_hit); free(s->seq);
 		if (kom_verbose >= 3)
@@ -384,7 +419,8 @@ static void *worker_pipeline(void *shared, int step, void *in)
     return 0;
 }
 
-static int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, mb_input_t *in, const char *hdr, const char *fn_out)
+// has_pe_opt: whether the command has option --pe, for an error message
+static int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, mb_input_t *in, const char *hdr, const char *fn_out, int has_pe_opt)
 {
 	int32_t i, n = in->n, pl_thread, err;
 	pipeline_t pl;
@@ -416,6 +452,14 @@ static int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, mb_input_t 
 	if (pl.fp_out != stdout && fclose(pl.fp_out) != 0) err = 1;
 	if (err && kom_verbose >= 1)
 		fprintf(stderr, "ERROR: failed to write output file '%s': %s\n", fn_out && strcmp(fn_out, "-")? fn_out : "stdout", errno? strerror(errno) : "write error");
+	if (pl.err_name) {
+		err = 1;
+		if (kom_verbose >= 1)
+			fprintf(stderr, "ERROR: failed to read file: %s: more than two reads in a row are named '%.*s'%s\n",
+					strcmp(pl.err_fn, "-")? pl.err_fn : "stdin", mb_qname_len(pl.err_name), pl.err_name, // without /1 or /2
+					has_pe_opt && n == 1? "; use --pe=no if the reads are not paired" : ""); // it has no effect here with 2+ files
+	}
+	free(pl.err_name); free(pl.last_name);
 	if (in->is_running) return -1; // the output failed before the first batch was needed; as above, don't wait
 	for (i = 0; i < n; ++i) {
 		const char *msg = mb_bseq_error(pl.fp[i]);
@@ -1127,7 +1171,7 @@ int main_map(int argc, char *argv[])
 	}
 	if (hdr_ins.s) free(hdr_ins.s);
 
-	ret = mb_map_file(&mo, idx, in, hdr.s, fn_out);
+	ret = mb_map_file(&mo, idx, in, hdr.s, fn_out, 1);
 	free(hdr.s);
 	mb_idx_destroy(idx);
 	return ret < 0? 1 : 0;
@@ -1300,7 +1344,7 @@ int main_mem(int argc, char *argv[])
 	if (ret < 0) return 1; // TODO: free idx and out.s
 	if (hdr_ins.l > 0) kom_sprintf_lite(&hdr, "%s", hdr_ins.s);
 	if (hdr_ins.s) free(hdr_ins.s);
-	ret = mb_map_file(&mo, idx, in, hdr.s, fn_out);
+	ret = mb_map_file(&mo, idx, in, hdr.s, fn_out, 0);
 	free(hdr.s);
 	mb_idx_destroy(idx);
 	return ret < 0? 1 : 0;

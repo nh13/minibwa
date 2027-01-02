@@ -140,6 +140,7 @@ mb_bseq1_t *mb_bseq_read(mb_bseq_file_t *fp, int64_t chunk_size, int with_qual, 
 					if (mb_qname_same(fp->s.name, a.a[a.n-1].name)) {
 						kv_push(mb_bseq1_t, a, fp->s);
 						memset(&fp->s, 0, sizeof(mb_bseq1_t));
+						if (a.n > 2 && mb_qname_same(a.a[a.n-3].name, a.a[a.n-1].name)) break; // an error in map, so don't read on
 					} else break;
 				}
 			}

@@ -216,6 +216,19 @@ static void mm_update_cigar_eqx(mb_hit_t *r, const uint8_t *qseq, const uint8_t 
 	r->p = p;
 }
 
+static inline uint32_t mb_exact_run(const uint8_t *a, const uint8_t *b, uint32_t len) // number of leading bases that are equal and not ambiguous
+{
+	uint32_t l;
+	for (l = 0; l + 8 <= len; l += 8) {
+		uint64_t x, y;
+		memcpy(&x, &a[l], 8), memcpy(&y, &b[l], 8);
+		x = (x ^ y) | (x & 0xfcfcfcfcfcfcfcfcULL); // a nonzero byte is a mismatch or an ambiguous base
+		if (x) return l + (__builtin_ctzll(x) >> 3); // little-endian: the lowest byte comes first
+	}
+	while (l < len && a[l] == b[l] && a[l] < 4) ++l;
+	return l;
+}
+
 void mb_update_extra(void *km, mb_hit_t *r, const uint8_t *qseq, const uint8_t *tseq, const int8_t *mat, int8_t q, int8_t e, uint64_t opt_flag, int log_gap)
 {
 	uint32_t k, l;
@@ -235,9 +248,9 @@ void mb_update_extra(void *km, mb_hit_t *r, const uint8_t *qseq, const uint8_t *
 			for (l = 0; l < len; ++l) {
 				int cq = qseq[qoff + l], ct = tseq[toff + l];
 				if (run && cq == ct && cq < 4) {
-					uint32_t l0 = l;
-					while (l + 1 < len && qseq[qoff + l + 1] == tseq[toff + l + 1] && tseq[toff + l + 1] < 4) ++l;
-					s += (double)(l + 1 - l0) * mat[0], max = max > s? max : s;
+					uint32_t n = mb_exact_run(&qseq[qoff + l], &tseq[toff + l], len - l);
+					s += (double)n * mat[0], max = max > s? max : s;
+					l += n - 1;
 					continue;
 				}
 				if (ct > 3 || cq > 3) ++n_ambi;

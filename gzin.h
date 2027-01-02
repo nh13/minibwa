@@ -1,7 +1,7 @@
 /*
  * gzin.h -- read a gzip'd or plain file with inflate(), as static functions.
  *
- * bseq.c reads the query files with it, and l2bit.c the reference FASTA.
+ * bseq.c and fastmap.c read the query files with it, l2bit.c the reference FASTA and map-main.c the file of -H.
  */
 #ifndef MB_GZIN_H
 #define MB_GZIN_H
@@ -108,6 +108,21 @@ static int mb_gz_read(void *ctx, unsigned char *out, int len)
 	}
 	len -= (int)g->z.avail_out;
 	return len == 0 && g->is_bad? -1 : len;
+}
+
+// mb_gz_read() for kseq.h, which takes a negative count for a buffer length: 0 on an error. Check mb_gz_drain() or g->err at the end.
+static inline int mb_gz_read_ks(mb_gz_t *g, unsigned char *out, int len)
+{
+	int n = mb_gz_read(g, out, len);
+	return n > 0? n : 0;
+}
+
+// A parser can stop before the end, at a malformed record. Read what is left, and return the first error of the whole input.
+static inline const char *mb_gz_drain(mb_gz_t *g)
+{
+	unsigned char buf[0x4000];
+	while (mb_gz_read(g, buf, sizeof(buf)) > 0) {}
+	return g->err;
 }
 
 static mb_gz_t *mb_gz_open(const char *fn)

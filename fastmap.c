@@ -1,11 +1,10 @@
-#include <zlib.h>
 #include <stdio.h>
 #include "mbpriv.h"
 #include "ketopt.h"
 #include "kommon.h"
-#include "kseq.h"
+#include "fr_fastq.h"
+#include "gzin.h"
 #include "kalloc.h"
-KSEQ_INIT(gzFile, gzread);
 
 typedef struct {
 	char *name;
@@ -70,6 +69,13 @@ static void process_batch(const mb_idx_t *idx, int32_t n, batch_seq1_t *t, int32
 	}
 }
 
+static void copy_field(kstring_t *s, const char *field, size_t len) // the parser's fields are read-only and not NUL-terminated
+{
+	kom_grow(char, s->s, len, s->m);
+	memcpy(s->s, field, len);
+	s->s[len] = 0, s->l = len;
+}
+
 static int usage_fastmap(FILE *fp, int min_len, int min_occ, int max_size_out, int max_seq)
 {
 	fprintf(fp, "Usage: minibwa fastmap [options] <idx-prefix> <in.fq>\n");
@@ -87,12 +93,13 @@ int main_fastmap(int argc, char *argv[])
 	mb_idx_t *idx;
 	mb_bwt_t *bwt;
 	ketopt_t o = KETOPT_INIT;
-	gzFile fp;
-	kseq_t *ks;
-	int c, min_len = 19, min_occ = 1, max_size_out = 20, max_seq = 1;
+	mb_gz_t *fp;
+	fr_fastq_t *parser;
+	fr_fastq_rec_t rec;
+	int c, min_len = 19, min_occ = 1, max_size_out = 20, max_seq = 1, ret = 0;
 	uint64_t *sa, m_a = 0;
 	mb_sai_t *a = 0;
-	kstring_t out = {0};
+	kstring_t out = {0}, name = {0}, nt = {0};
 	int32_t n_seq = 0;
 	batch_seq1_t *seq = 0;
 	static ko_longopt_t long_opts[] = {
@@ -110,18 +117,23 @@ int main_fastmap(int argc, char *argv[])
 
 	if (argc - o.ind < 2) return usage_fastmap(stderr, min_len, min_occ, max_size_out, max_seq);
 
+	fp = mb_gz_open(argv[o.ind+1]); // not strict: like map, ignore other bytes after the last gzip member
+	if (fp == 0) {
+		if (kom_verbose >= 1) fprintf(stderr, "ERROR: failed to open file '%s': %s\n", argv[o.ind+1], strerror(errno));
+		return 1;
+	}
 	idx = mb_idx_load(argv[o.ind], 0);
 	bwt = idx->bwt;
 	kom_assert(bwt, "failed to open the BWT file.");
-	fp = strcmp(argv[o.ind+1], "-")? gzopen(argv[o.ind+1], "rb") : gzdopen(0, "rb");
-	gzbuffer(fp, KOM_GZ_BUFSIZE);
-	ks = kseq_init(fp);
+	parser = fr_fastq_init(mb_gz_read, fp); // as in map, so that both keep the same records of a damaged file
 	sa = kom_calloc(uint64_t, max_size_out);
 	if (max_seq > 1) seq = kom_calloc(batch_seq1_t, max_seq);
-	while (kseq_read(ks) >= 0) {
+	while (fr_fastq_next(parser, &rec) == 1) { // stop at a malformed record
 		int64_t i;
-		for (i = 0; i < ks->seq.l; ++i)
-			ks->seq.s[i] = kom_nt4_table[(uint8_t)ks->seq.s[i]];
+		copy_field(&name, rec.name, rec.name_l);
+		copy_field(&nt, rec.seq, rec.seq_l);
+		for (i = 0; i < nt.l; ++i)
+			nt.s[i] = kom_nt4_table[(uint8_t)nt.s[i]];
 		if (max_seq > 1) {
 			batch_seq1_t *s;
 			if (n_seq == max_seq) {
@@ -129,22 +141,22 @@ int main_fastmap(int argc, char *argv[])
 				n_seq = 0;
 			}
 			s = &seq[n_seq++];
-			s->l_seq = ks->seq.l;
-			s->name = kom_strdup(ks->name.s);
+			s->l_seq = nt.l;
+			s->name = kom_strdup(name.s);
 			s->seq = kom_malloc(uint8_t, s->l_seq);
-			memcpy(s->seq, ks->seq.s, s->l_seq);
+			memcpy(s->seq, nt.s, s->l_seq);
 		} else {
 			int64_t x = 0, n_a = 0;
 			mb_sai_t p;
 			out.l = 0;
-			kom_sprintf_lite(&out, "SQ\t%s\t%ld\n", ks->name.s, ks->seq.l);
+			kom_sprintf_lite(&out, "SQ\t%s\t%ld\n", name.s, nt.l);
 			do {
-				x = mb_bwt_smem(bwt, ks->seq.l, (uint8_t*)ks->seq.s, x, min_len, min_occ, &p);
+				x = mb_bwt_smem(bwt, nt.l, (uint8_t*)nt.s, x, min_len, min_occ, &p);
 				if (p.size > 0) {
 					kom_grow(mb_sai_t, a, n_a, m_a);
 					a[n_a++] = p;
 				}
-			} while (x < ks->seq.l);
+			} while (x < nt.l);
 			for (i = 0; i < n_a; ++i)
 				write_intv(idx, &a[i], max_size_out, sa, &out);
 			kom_sprintf_lite(&out, "//\n");
@@ -154,8 +166,13 @@ int main_fastmap(int argc, char *argv[])
 	if (max_seq > 1)
 		process_batch(idx, n_seq, seq, min_len, min_occ, max_size_out, sa, &out); // TODO: then free seq[]
 	free(sa);
-	kseq_destroy(ks);
-	gzclose(fp);
+	free(name.s); free(nt.s);
+	fr_fastq_destroy(parser);
+	if (mb_gz_drain(fp)) {
+		if (kom_verbose >= 1) fprintf(stderr, "ERROR: failed to read file: %s\n", fp->err); // err has the file name
+		ret = 1;
+	}
+	mb_gz_close(fp);
 	mb_bwt_destroy(bwt);
-	return 0;
+	return ret;
 }

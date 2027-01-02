@@ -12,12 +12,7 @@
 #include "gzin.h"
 #include "kseq.h"
 
-static int l2b_read(mb_gz_t *fp, unsigned char *buf, int len) // kseq.h takes a negative count for a buffer length; l2b_import checks fp->err
-{
-	int n = mb_gz_read(fp, buf, len);
-	return n > 0? n : 0;
-}
-KSEQ_INIT(mb_gz_t*, l2b_read)
+KSEQ_INIT(mb_gz_t*, mb_gz_read_ks)
 
 #define L2B_BKT_SHIFT 20
 
@@ -302,9 +297,8 @@ l2b_t *l2b_import(const char *fn, uint64_t seed)
 		l2b_format_seq(ks->seq.l, ks->seq.s, &rng);
 		l2b_add_seq(l2b, ks->seq.l, ks->seq.s, ks->name.s, ks->comment.l? ks->comment.s : 0, &rng);
 	}
-	while (mb_gz_read(fp, ks->f->buf, ks->f->bufsize) > 0) {} // kseq_read() also stops at a malformed record; find any error after it
 	kseq_destroy(ks);
-	if (fp->err) { // l2b holds what came before the error
+	if (mb_gz_drain(fp)) { // l2b holds what came before the error
 		if (kom_verbose >= 1) fprintf(stderr, "ERROR: failed to read file: %s\n", fp->err); // err has the file name
 		mb_gz_close(fp);
 		l2b_destroy_uncollated(l2b);

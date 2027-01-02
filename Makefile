@@ -309,8 +309,8 @@ fr_fastq.o: fr_fastq.h
 bwt.o: kommon.h kalloc.h bwt.h
 bwtgen.o: QSufSort.h
 cs.o: mbpriv.h minibwa.h l2bit.h bwt.h kommon.h bseq.h kalloc.h
-fastmap.o: mbpriv.h minibwa.h l2bit.h bwt.h kommon.h bseq.h ketopt.h kseq.h
-fastmap.o: kalloc.h
+fastmap.o: mbpriv.h minibwa.h l2bit.h bwt.h kommon.h bseq.h ketopt.h
+fastmap.o: fr_fastq.h gzin.h kalloc.h
 format.o: mbpriv.h minibwa.h l2bit.h bwt.h kommon.h bseq.h
 index.o: libsais.h libsais64.h kommon.h ketopt.h mbpriv.h minibwa.h l2bit.h
 index.o: bwt.h bseq.h
@@ -326,7 +326,7 @@ libsais64.o: libsais.h libsais64.h
 main.o: kommon.h mbpriv.h minibwa.h l2bit.h bwt.h bseq.h ketopt.h
 map-algo.o: mbpriv.h minibwa.h l2bit.h bwt.h kommon.h bseq.h kalloc.h ksort.h
 map-main.o: kommon.h mbpriv.h minibwa.h l2bit.h bwt.h bseq.h kalloc.h
-map-main.o: kthread.h ketopt.h kseq.h
+map-main.o: kthread.h ketopt.h kseq.h gzin.h
 options.o: minibwa.h
 pe.o: mbpriv.h minibwa.h l2bit.h bwt.h kommon.h bseq.h kalloc.h ksw2.h
 seed.o: mbpriv.h minibwa.h l2bit.h bwt.h kommon.h bseq.h kalloc.h ksort.h

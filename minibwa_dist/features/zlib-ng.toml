@@ -1,0 +1,8 @@
+# Proposed in fork issue #21. lh3/minibwa#28 is an issue, not a PR: it reported the timings
+# below and lh3 declined to document zlib-ng, so no change was ever offered upstream.
+# Overlaps with single-copy-parser: both speed up reading, so their gains do not add up.
+# Off by default and not bundled: the gain is small and only at high thread counts.
+output = "identical"
+summary = "optional `make ZLIBNG=<prefix>` to link zlib-ng instead of the system's zlib, for faster gzip input; lh3/minibwa#28 measured 7% less wall time at -t 96 and none at -t 32 or below, on upstream without single-copy-parser"
+tests = ["test/zlib-ng/test-*.sh"]
+upstream = { status = "unsubmitted" }

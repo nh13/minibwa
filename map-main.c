@@ -392,6 +392,7 @@ static void mb_insert_hdr(kstring_t *out, const char *str)
 		kstream_t *ks;
 		fp = gzopen(str, "r");
 		if (fp == 0) return;
+		gzbuffer(fp, KOM_GZ_BUFSIZE);
 		ks = ks_init(fp);
 		while (ks_getuntil(ks, KS_SEP_LINE, &tmp, &dret) >= 0)
 			if (tmp.s[0] == '@' && tmp.l > 4 && tmp.s[3] == '\t')

@@ -16,6 +16,10 @@
 		} \
 	} while (0)
 
+// Pass to gzbuffer() after opening a file for reading. This is zlib's default. zlib-ng's is 128 KB,
+// and after an error in a damaged file it drops the good data it has read ahead.
+#define KOM_GZ_BUFSIZE 8192
+
 #define kom_roundup32(x) (--(x), (x)|=(x)>>1, (x)|=(x)>>2, (x)|=(x)>>4, (x)|=(x)>>8, (x)|=(x)>>16, ++(x))
 #define kom_roundup64(x) (--(x), (x)|=(x)>>1, (x)|=(x)>>2, (x)|=(x)>>4, (x)|=(x)>>8, (x)|=(x)>>16, (x)|=(x)>>32, ++(x))
 

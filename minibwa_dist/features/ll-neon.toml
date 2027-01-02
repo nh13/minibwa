@@ -1,0 +1,6 @@
+# Fork PR #45, moved onto the stack. The suite compares the kernels call by call, in every field of the result.
+# On arm64, the loops it compares with include ll-affine-reassoc, which now runs only in calls that can't use these kernels.
+output = "identical"
+summary = "faster ksw_ll for mate rescue on arm64 (1.53-1.77x rescue kernel when most windows don't match, 1.28-1.47x when all do; about 3% less wall time on 150 bp WGS; M3 Ultra, Apple clang); the 16-bit loop also serves the inversion checks in align.c; arm64-only, so the code for x86 is unchanged"
+tests = ["test/ll-neon/test-*.sh"]
+upstream = { status = "unsubmitted" }

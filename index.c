@@ -197,7 +197,7 @@ int main_fa2bit(int argc, char *argv[])
 	int out_pac = 0, both_strand = 0;
 	uint64_t seed = 11;
 	ketopt_t o = KETOPT_INIT;
-	int c;
+	int c, rc;
 	while ((c = ketopt(&o, argc, argv, 1, "s:p2", long_opts)) >= 0) {
 		if (c == 's') seed = atol(o.arg);
 		else if (c == 'p') out_pac = 1;
@@ -211,11 +211,11 @@ int main_fa2bit(int argc, char *argv[])
 	// both output formats hold longer references. genbwt, index and the index
 	// loaders enforce the mapping limit.
 	if (out_pac)
-		l2b_save_pac(argv[o.ind+1], l2b, both_strand);
+		rc = l2b_save_pac(argv[o.ind+1], l2b, both_strand);
 	else
-		l2b_save(argv[o.ind+1], l2b);
+		rc = l2b_save(argv[o.ind+1], l2b);
 	l2b_destroy(l2b);
-	return 0;
+	return rc != 0; // writer already reported the error
 }
 
 #ifdef USE_GPL
@@ -490,10 +490,23 @@ static int mb_fp_remove_stale_sidecars(const char *prefix)
 	return rc;
 }
 
+// Empty a BWT file that this run wrote, so that no loader accepts it; the next index run rebuilds it.
+// This is done on purpose even if the .l2b beside it is of the same reference, which is not checked.
+// Unlike unlink(), this needs no write access to the directory and keeps a symlink in place.
+static void mb_empty_file(const char *fn)
+{
+	FILE *fp = fopen(fn, "wb");
+	if (fp == 0 || fclose(fp) != 0)
+		fprintf(stderr, "ERROR: cannot empty \"%s\", which may not match the .l2b file beside it; delete it: %s\n", fn, strerror(errno));
+	else
+		fprintf(stderr, "WARNING: emptied \"%s\" because indexing failed; run index again\n", fn);
+}
+
 int main_index(int argc, char *argv[])
 {
 	ketopt_t o = KETOPT_INIT;
 	int c, low_mem = 0, n_thread = 4, is_meth = 0, rc = 0;
+	int new_bwt = 0, new_meth_bwt = 0; // set once a run without -l has written .mbw or .meth.mbw
 	int sa_bits[8] = {3}, n_sa_bits = 0; // sa_bits[0] carries the -u default until a -u arg overrides it; single source for both --help and the build
 	int64_t block_size = 10000000;
 	uint64_t seed = 11;
@@ -561,9 +574,9 @@ int main_index(int argc, char *argv[])
 	}
 	if (low_mem) {
 #ifdef USE_GPL
-		l2b_save_pac(fn_l2b, l2b, 1);
+		if (l2b_save_pac(fn_l2b, l2b, 1) != 0) { rc = 1; goto cleanup; } // writer already reported the error
 		mb_bwtgen(fn_l2b, fn_bwt, block_size);
-		l2b_save(fn_l2b, l2b);
+		if (l2b_save(fn_l2b, l2b) != 0) { rc = 1; goto cleanup; }
 		bwt = mb_bwt_load_raw(fn_bwt);
 		mb_bwt_gen_sa(bwt, sa_bits[0]);
 		if (mb_bwt_save(fn_bwt, bwt) != 0) { rc = 1; goto cleanup; } // writer already reported the error
@@ -575,9 +588,9 @@ int main_index(int argc, char *argv[])
 		if (mb_fp_remove_stale_sidecars(prefix) != 0) { rc = 1; goto cleanup; }
 		if (mb_fp_write(fn_fp, l2b->tot_len, mb_fp_hash_pac(l2b)) != 0) { rc = 1; goto cleanup; }
 		if (is_meth) {
-			l2b_save_pac_meth(fn_l2b, l2b, 1);
+			if (l2b_save_pac_meth(fn_l2b, l2b, 1) != 0) { rc = 1; goto cleanup; }
 			mb_bwtgen(fn_l2b, fn_meth_bwt, block_size);
-			l2b_save(fn_l2b, l2b); // restore the real .l2b; the meth pac above overwrote it (cf. the regular pass)
+			if (l2b_save(fn_l2b, l2b) != 0) { rc = 1; goto cleanup; } // restore the real .l2b; the meth pac above overwrote it (cf. the regular pass)
 			bwt = mb_bwt_load_raw(fn_meth_bwt);
 			mb_bwt_gen_sa(bwt, sa_bits[0]);
 			if (mb_bwt_save(fn_meth_bwt, bwt) != 0) { rc = 1; goto cleanup; }
@@ -592,9 +605,11 @@ int main_index(int argc, char *argv[])
 		uint32_t bundled_sa_bit = (uint32_t)-1; // valid only when reused is true
 		uint64_t cur_hash;
 		cur_hash = mb_fp_hash_pac(l2b); // l2b is resident; one cheap pass over pac
-		// NB: .l2b is written last (end of this branch), not here, so a mid-rebuild
-		// abort leaves the old .l2b beside the old .mbw rather than a new .l2b
-		// paired with a stale BWT (which map would silently mis-coordinate).
+		// NB: .l2b is written last (end of this branch), not here, so a run that stops
+		// before it saves the .mbw leaves the old .l2b beside the old .mbw rather than a
+		// new .l2b paired with a stale BWT (which map would silently mis-coordinate).
+		// If a write fails after that, the cleanup below empties the new .mbw. A run that
+		// is killed or crashes in between can still leave it beside the old .l2b.
 		// incremental: reuse an existing .mbw ONLY if its fingerprint sidecar proves it
 		// was built from the reference we just encoded. A missing/corrupt/mismatched .fp
 		// forces a full rebuild -- reusing an unverifiable .mbw is exactly the bug this
@@ -628,6 +643,7 @@ int main_index(int argc, char *argv[])
 			// (bwt->sa/sa_bit/n_sa are set there), so no mb_bwt_gen_sa is needed here --
 			// regenerating it would repeat a full large-index pass and allocation.
 			if (mb_bwt_save(fn_bwt, bwt) != 0) { rc = 1; goto cleanup; }
+			new_bwt = 1;
 			if (mb_fp_write(fn_fp, l2b->tot_len, cur_hash) != 0) { rc = 1; goto cleanup; } // record identity; must follow the .mbw save
 		}
 		// on an incremental run the .mbw's bundled density is fixed and left untouched, so every
@@ -644,13 +660,19 @@ int main_index(int argc, char *argv[])
 		if (is_meth) {
 			bwt = mb_bwt_libsais(l2b, sa_bits[0], 1, 1, n_thread);
 			if (mb_bwt_save(fn_meth_bwt, bwt) != 0) { rc = 1; goto cleanup; }
+			new_meth_bwt = 1;
 			mb_bwt_destroy(bwt); bwt = 0;
 		}
 		// Publish the reference layer only now that the .mbw/sidecars/meth writes
 		// have all succeeded (see the note where cur_hash is computed).
-		l2b_save(fn_l2b, l2b);
+		if (l2b_save(fn_l2b, l2b) != 0) { rc = 1; goto cleanup; }
 	}
 cleanup:
+	// The old .l2b is still there if a write failed before this run opened .l2b, and map would
+	// load it with the new BWT. A run that is killed or crashes does not get here. With -l, an
+	// old .l2b can't be left beside a new BWT, because .l2b is overwritten first.
+	if (rc != 0 && new_bwt) mb_empty_file(fn_bwt);
+	if (rc != 0 && new_meth_bwt) mb_empty_file(fn_meth_bwt);
 	if (bwt) mb_bwt_destroy(bwt);
 	free(side);
 	if (l2b) l2b_destroy(l2b);

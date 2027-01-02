@@ -264,6 +264,7 @@ int main_raw2bwt(int argc, char *argv[])
 		if (strcmp(argv[i], "--help") == 0) return usage_raw2bwt(stdout);
 	if (argc < 3) return usage_raw2bwt(stderr);
 	bwt = mb_bwt_load_raw(argv[1]);
+	if (bwt == 0) return 1; // loader already reported the error
 	if (mb_bwt_save(argv[2], bwt) != 0) { mb_bwt_destroy(bwt); return 1; } // writer already reported the error
 	mb_bwt_destroy(bwt);
 	return 0;
@@ -311,6 +312,14 @@ int main_genbwt(int argc, char *argv[])
 	return 0;
 }
 
+// mb_bwt_gen_sa() for the BWT read from or written to fn; prints an error and returns -1 if it is corrupt
+static int mb_gen_sa_checked(mb_bwt_t *bwt, int sa_bit, const char *fn)
+{
+	if (mb_bwt_gen_sa(bwt, sa_bit) == 0) return 0;
+	fprintf(stderr, "ERROR: cannot generate the suffix array: the BWT in \"%s\" is corrupt\n", fn);
+	return -1;
+}
+
 static int usage_gensa(FILE *fp, int sa_bit)
 {
 	fprintf(fp, "Usage: minibwa gensa [options] <in.bwt> <out.bwt>\n");
@@ -335,10 +344,13 @@ int main_gensa(int argc, char *argv[])
 	if (sa_bit < 0 || sa_bit >= 32) { fprintf(stderr, "ERROR: -u must be in [0,32)\n"); return 1; }
 	if (argc - o.ind < 2) return usage_gensa(stderr, sa_bit);
 	bwt = is_raw? mb_bwt_load_raw(argv[o.ind]) : mb_bwt_load(argv[o.ind]);
-	// mb_bwt_load() returns NULL for a missing/unreadable/corrupt BWT; guard before
-	// mb_bwt_gen_sa() dereferences it. (mb_bwt_load_raw has a different contract.)
-	if (bwt == NULL) { fprintf(stderr, "ERROR: failed to load the input BWT file \"%s\"\n", argv[o.ind]); return 1; }
-	mb_bwt_gen_sa(bwt, sa_bit);
+	// both loaders return NULL for a missing/unreadable/corrupt BWT; guard before
+	// mb_bwt_gen_sa() dereferences it. Only mb_bwt_load_raw() reports the error itself.
+	if (bwt == NULL) {
+		if (!is_raw) fprintf(stderr, "ERROR: failed to load the input BWT file \"%s\"\n", argv[o.ind]);
+		return 1;
+	}
+	if (mb_gen_sa_checked(bwt, sa_bit, argv[o.ind]) != 0) { mb_bwt_destroy(bwt); return 1; }
 	if (mb_bwt_save(argv[o.ind+1], bwt) != 0) { mb_bwt_destroy(bwt); return 1; } // writer already reported the error
 	mb_bwt_destroy(bwt);
 	return 0;
@@ -565,7 +577,8 @@ int main_index(int argc, char *argv[])
 		mb_bwtgen(fn_l2b, fn_bwt, block_size);
 		l2b_save(fn_l2b, l2b);
 		bwt = mb_bwt_load_raw(fn_bwt);
-		mb_bwt_gen_sa(bwt, sa_bits[0]);
+		if (bwt == 0) { rc = 1; goto cleanup; } // loader already reported the error
+		if (mb_gen_sa_checked(bwt, sa_bits[0], fn_bwt) != 0) { rc = 1; goto cleanup; }
 		if (mb_bwt_save(fn_bwt, bwt) != 0) { rc = 1; goto cleanup; } // writer already reported the error
 		mb_bwt_destroy(bwt); bwt = 0;
 		// -l always rebuilds the .mbw, so pair it with a matching fingerprint and drop any
@@ -579,7 +592,8 @@ int main_index(int argc, char *argv[])
 			mb_bwtgen(fn_l2b, fn_meth_bwt, block_size);
 			l2b_save(fn_l2b, l2b); // restore the real .l2b; the meth pac above overwrote it (cf. the regular pass)
 			bwt = mb_bwt_load_raw(fn_meth_bwt);
-			mb_bwt_gen_sa(bwt, sa_bits[0]);
+			if (bwt == 0) { rc = 1; goto cleanup; }
+			if (mb_gen_sa_checked(bwt, sa_bits[0], fn_meth_bwt) != 0) { rc = 1; goto cleanup; }
 			if (mb_bwt_save(fn_meth_bwt, bwt) != 0) { rc = 1; goto cleanup; }
 			mb_bwt_destroy(bwt); bwt = 0;
 		}
@@ -636,7 +650,7 @@ int main_index(int argc, char *argv[])
 		for (i = reused? 0 : 1; i < n_sa_bits; ++i) {
 			if (reused && (uint32_t)sa_bits[i] == bundled_sa_bit) continue; // redundant: already bundled in .mbw
 			sprintf(side, "%s.sa.u%d", prefix, sa_bits[i]);
-			mb_bwt_gen_sa(bwt, sa_bits[i]);
+			if (mb_gen_sa_checked(bwt, sa_bits[i], fn_bwt) != 0) { rc = 1; goto cleanup; }
 			if (mb_bwt_save_sa(side, bwt) != 0) { rc = 1; goto cleanup; }
 		}
 		free(side); side = 0;

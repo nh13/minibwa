@@ -51,7 +51,7 @@ extern int mb_verbose;
 
 mb_bwt_t *mb_bwt_init(void);
 void mb_bwt_destroy(mb_bwt_t *bwt);
-mb_bwt_t *mb_bwt_load_raw(const char *fn); // from raw bwt_gen.c output
+mb_bwt_t *mb_bwt_load_raw(const char *fn); // from raw bwt_gen.c output; prints an error and returns 0 on failure
 int mb_bwt_save(const char *fn, const mb_bwt_t *bwt);
 mb_bwt_t *mb_bwt_load(const char *fn);
 mb_bwt_t *mb_bwt_load_mmap(const char *fn, int preload);
@@ -73,7 +73,7 @@ void mb_bwt_count_kmer(const mb_bwt_t *bwt, int32_t depth, mb_sai_t *a);
 int64_t mb_bwt_smem(const mb_bwt_t *f, uint32_t len, const uint8_t *q, int64_t x, int64_t min_len, int64_t min_occ, mb_sai_t *p);
 void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t *a);
 
-void mb_bwt_gen_sa(mb_bwt_t *bwt, uint32_t sa_bit);
+int mb_bwt_gen_sa(mb_bwt_t *bwt, uint32_t sa_bit); // returns -1 if the BWT is corrupt
 uint64_t mb_bwt_sa(const mb_bwt_t *bwt, uint64_t k);
 void mb_bwt_sa_batch(void *km, const mb_bwt_t *bwt, int64_t n, uint64_t *x);
 

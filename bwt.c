@@ -3,6 +3,7 @@
 #include <string.h>
 #include <assert.h>
 #include <stdint.h>
+#include <errno.h>
 #ifdef LIBSAIS_OPENMP
 #include <omp.h>
 #endif
@@ -584,8 +585,10 @@ static inline uint64_t bwt_invPsi(const mb_bwt_t *bwt, uint64_t k) // compute in
 	return k == bwt->primary? 0 : x;
 }
 
-// bwt->bwt and bwt->occ must be precalculated
-void mb_bwt_gen_sa(mb_bwt_t *bwt, uint32_t sa_bit)
+// bwt->bwt and bwt->occ must be precalculated. Returns -1 and leaves no SA if the BWT is corrupt. In a
+// valid BWT, the walk from row 0 visits every other row once and ends at the primary row. Corruption
+// that keeps this property is not detected.
+int mb_bwt_gen_sa(mb_bwt_t *bwt, uint32_t sa_bit)
 {
 	uint64_t isa, sa, i, mask; // S(isa) = sa
 
@@ -594,16 +597,24 @@ void mb_bwt_gen_sa(mb_bwt_t *bwt, uint32_t sa_bit)
 	bwt->sa_bit = sa_bit;
 	bwt->n_sa = (bwt->seq_len + (1ULL<<sa_bit)) >> sa_bit;
 	bwt->sa = kom_calloc(uint64_t, bwt->n_sa);
+	if (bwt->primary > bwt->seq_len) goto corrupt;
 
 	// calculate SA value
 	isa = 0, sa = bwt->seq_len, mask = (1ULL<<sa_bit) - 1;
 	for (i = 0; i < bwt->seq_len; ++i) {
+		if (isa == bwt->primary) goto corrupt; // too early; checking only the end would miss short cycles
 		if ((isa & mask) == 0) bwt->sa[isa >> bwt->sa_bit] = sa;
 		--sa;
 		isa = bwt_invPsi(bwt, isa);
 	}
+	if (isa != bwt->primary) goto corrupt;
 	if ((isa & mask) == 0) bwt->sa[isa >> bwt->sa_bit] = sa;
 	bwt->sa[0] = (uint64_t)-1; // before this line, bwt->sa[0] = bwt->seq_len
+	return 0;
+corrupt:
+	free(bwt->sa);
+	bwt->sa = 0; bwt->n_sa = 0; bwt->sa_bit = (uint32_t)-1;
+	return -1;
 }
 
 uint64_t mb_bwt_sa(const mb_bwt_t *bwt, uint64_t k)
@@ -716,25 +727,54 @@ static uint64_t read_huge(FILE *fp, uint64_t size, void *a)
 	return offset;
 }
 
+// Returns 0 after printing one error if the file can't be read or is not a raw BWT. The layout is that
+// of BWTSaveBwtCodeAndOcc(): primary, L2[1..4], then 16 bases per 32-bit word without any other padding.
+// This checks the file size, the range of the primary index and the base counts. It does not detect a
+// wrong primary index in that range, or changed bases with the same counts; mb_bwt_gen_sa() detects most.
 mb_bwt_t *mb_bwt_load_raw(const char *fn)
 {
-	mb_bwt_t *bwt;
-	uint32_t *raw;
-	uint64_t L2[5], primary, raw_size;
+	const uint64_t hdr_size = sizeof(uint64_t) * 5;
+	const char *err = 0;
+	mb_bwt_t *bwt = 0;
+	uint32_t *raw = 0;
+	uint64_t x[5], len = 0, raw_size;
+	int64_t file_size;
 	FILE *fp;
 
 	fp = fopen(fn, "rb");
-	fseek(fp, 0, SEEK_END);
-	raw_size = (ftell(fp) - sizeof(uint64_t) * 5) >> 2;
-	raw = kom_calloc(uint32_t, raw_size);
-	fseek(fp, 0, SEEK_SET);
-	fread(&primary, sizeof(uint64_t), 1, fp);
-	fread(L2 + 1, sizeof(uint64_t), 4, fp);
-	L2[0] = 0;
-	read_huge(fp, raw_size<<2, raw);
+	if (fp == 0) {
+		fprintf(stderr, "ERROR: cannot open raw BWT file \"%s\": %s\n", fn, strerror(errno));
+		return 0;
+	}
+	if (fread(x, sizeof(uint64_t), 5, fp) != 5) {
+		err = ferror(fp)? strerror(errno) : "it is shorter than the header of a raw BWT";
+	} else if (fseek(fp, 0, SEEK_END) != 0 || (file_size = ftell(fp)) < 0 || fseek(fp, hdr_size, SEEK_SET) != 0) {
+		err = strerror(errno); // for example, a pipe
+	} else {
+		len = x[4];
+		raw_size = (len + 15) / 16 * sizeof(uint32_t);
+		// check the size before allocating; the first test rejects lengths for which raw_size may have wrapped
+		if (len > MB_BWT_MAX_SEQ_LEN || (uint64_t)file_size != hdr_size + raw_size) {
+			err = "its size does not fit the sequence length in its header; it is truncated or not a raw BWT";
+		} else if (x[0] == 0 || x[0] > len) { // row 0 is the empty suffix, so it is not the primary; this also rejects len == 0
+			err = "the primary index in its header is out of range; it is not a raw BWT";
+		} else {
+			raw = kom_calloc(uint32_t, raw_size / sizeof(uint32_t));
+			if (read_huge(fp, raw_size, raw) != raw_size)
+				err = ferror(fp)? strerror(errno) : "it ended early";
+		}
+	}
 	fclose(fp);
-	bwt = mb_bwt_init_from_raw(0, raw, L2[4], primary);
+	if (err == 0) {
+		bwt = mb_bwt_init_from_raw(0, raw, len, x[0]);
+		if (memcmp(&bwt->L2[1], &x[1], sizeof(uint64_t) * 4) != 0) { // L2 was counted from the data
+			err = "the base counts in its header do not match its data; it is corrupt or not a raw BWT";
+			mb_bwt_destroy(bwt);
+			bwt = 0;
+		}
+	}
 	free(raw);
+	if (err) fprintf(stderr, "ERROR: failed to read raw BWT file \"%s\": %s\n", fn, err);
 	return bwt;
 }
 

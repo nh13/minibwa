@@ -284,6 +284,12 @@ ZLIBNG_LIB := $(abspath $(firstword $(wildcard $(ZLIBNG)/lib/libz.a $(ZLIBNG)/li
 ifeq ($(and $(ZLIBNG_H),$(ZLIBNG_LIB)),)
 $(error ZLIBNG=$(ZLIBNG) needs include/zlib.h and lib/libz.a (or lib64/libz.a); build zlib-ng with --static --zlib-compat and install it there)
 endif
+ifeq ($(shell grep -l 'define ZLIBNG_VERSION' $(ZLIBNG_H)),)
+$(error ZLIBNG=$(ZLIBNG) is not zlib-ng: its include/zlib.h does not define ZLIBNG_VERSION. Without ZLIBNG, make links the system's zlib)
+endif
+ifeq ($(shell LC_ALL=C grep -l 'zlib-ng [0-9]' $(ZLIBNG_LIB)),)
+$(error ZLIBNG=$(ZLIBNG) has zlib-ng's header, but $(ZLIBNG_LIB) is another zlib)
+endif
 # Appended to the mode in .build-mode, so that changing ZLIBNG rebuilds.
 BUILD_MODE += zlib-ng:$(ZLIBNG_LIB)
 override CPPFLAGS := -I$(patsubst %/,%,$(dir $(ZLIBNG_H))) $(CPPFLAGS)

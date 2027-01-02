@@ -285,6 +285,99 @@ def test_the_cp_occ_tests_run_only_if_the_feature_is_on_the_stack(present: bool)
     assert ("present=true" in result.stdout) == present
 
 
+ZLIBNG_STEP = "Build with zlib-ng and test it"
+
+
+ZLIBNG_TOML = "minibwa_dist/features/zlib-ng.toml"
+ZLIBNG_CACHED = "zlib-ng/lib/libz.a"
+ZLIBNG_SUITE = "test/zlib-ng/test-zlib-ng.sh"
+ZLIBNG_TESTED = [
+    "make -j1 ZLIBNG=./zlib-ng",
+    f"ZLIBNG=./zlib-ng MB_STOCK=./stock/minibwa sh {ZLIBNG_SUITE}",
+]
+MAP_EXIT_TOML = "minibwa_dist/features/map-exit-code.toml"
+MAP_EXIT_SUITES = ["test/map-exit/test-exit.sh", "test/map-exit/test-other.sh"]
+
+
+def _zlib_ng(*files: str, failing: str = "") -> tuple[int, list[str]]:
+    """Run the zlib-ng step in a checkout (and cache) that holds `files`.
+
+    Returns its exit code and what it ran. The suite `failing` fails, as does one that
+    is not there.
+    """
+    gate = _parsed("gate")
+    setup = "unset ZLIBNG MB_STOCK\n"
+    setup += "".join(f"mkdir -p $(dirname {f}); touch {f}\n" for f in files)
+    script = _run(gate, "identity", ZLIBNG_STEP).replace("/tmp/", "./")
+    configure = "zlib-ng-src/configure"
+    git = f"""if [ "$1" = init ]; then mkdir -p zlib-ng-src
+        printf '#!/bin/bash\necho configure $*' > {configure}; chmod +x {configure}; fi"""
+    sh = f"""echo "${{ZLIBNG:+ZLIBNG=$ZLIBNG }}${{MB_STOCK:+MB_STOCK=$MB_STOCK }}sh $*"
+        [ -f "$1" ] && [ "$1" != "{failing}" ]"""
+    stubs = {"git": f'echo "git $*"\n{git}', "nproc": "echo 1", "make": 'echo "make $*"', "sh": sh}
+    env = {name: gate["env"][name] for name in ("ZLIBNG_SHA", "ZLIBNG_FLAGS")}
+    result = _sh(setup + script, stubs=stubs, extra_env=env)
+    return result.returncode, result.stdout.splitlines()
+
+
+def test_the_zlib_ng_step_does_nothing_if_the_feature_is_not_on_the_stack() -> None:
+    """Otherwise a stack without it could never pass the gate that is already on `dist`."""
+    rc, [notice] = _zlib_ng(MAP_EXIT_TOML, *MAP_EXIT_SUITES)
+    assert rc == 0 and notice.startswith("::notice::")
+
+
+def test_the_zlib_ng_step_builds_the_library_only_if_it_is_not_cached() -> None:
+    files = [ZLIBNG_TOML, ZLIBNG_SUITE, MAP_EXIT_SUITES[0]]
+    tested = [*ZLIBNG_TESTED, f"sh {MAP_EXIT_SUITES[0]}"]
+    sha = _parsed("gate")["env"]["ZLIBNG_SHA"]
+    url = "https://github.com/zlib-ng/zlib-ng.git"
+    assert _zlib_ng(*files) == (
+        0,
+        [
+            "git init -q ./zlib-ng-src",
+            f"git -C ./zlib-ng-src fetch -q --depth 1 {url} {sha}",
+            "git -C ./zlib-ng-src checkout -q FETCH_HEAD",
+            "configure --static --zlib-compat --prefix=./zlib-ng",
+            "make -j1",
+            "make install",
+            *tested,
+        ],
+    )
+    assert _zlib_ng(*files, ZLIBNG_CACHED) == (0, tested)
+
+
+@pytest.mark.parametrize("has_feature", [True, False])
+def test_the_zlib_ng_step_also_runs_every_map_exit_suite(has_feature: bool) -> None:
+    files = [ZLIBNG_TOML, ZLIBNG_CACHED, ZLIBNG_SUITE, *MAP_EXIT_SUITES]
+    files += [MAP_EXIT_TOML] if has_feature else []
+    assert _zlib_ng(*files) == (0, [*ZLIBNG_TESTED, *(f"sh {s}" for s in MAP_EXIT_SUITES)])
+
+
+def test_the_zlib_ng_step_needs_a_map_exit_suite_only_if_the_feature_is_on_the_stack() -> None:
+    files = [ZLIBNG_TOML, ZLIBNG_CACHED, ZLIBNG_SUITE]
+    rc, [*calls, notice] = _zlib_ng(*files)
+    assert (rc, calls) == (0, ZLIBNG_TESTED) and notice.startswith("::notice::")
+    rc, _ = _zlib_ng(*files, MAP_EXIT_TOML)
+    assert rc != 0
+
+
+@pytest.mark.parametrize("failing", [ZLIBNG_SUITE, *MAP_EXIT_SUITES])
+def test_the_zlib_ng_step_fails_if_a_suite_does(failing: str) -> None:
+    files = [ZLIBNG_TOML, ZLIBNG_CACHED, ZLIBNG_SUITE, *MAP_EXIT_SUITES]
+    rc, calls = _zlib_ng(*files, failing=failing)
+    assert rc != 0 and calls[-1].endswith(f"sh {failing}")
+
+
+def test_the_cached_zlib_ng_is_replaced_when_its_version_or_flags_change() -> None:
+    steps = _parsed("gate")["jobs"]["identity"]["steps"]
+    [cache] = [s["with"] for s in steps if s.get("uses", "").startswith("actions/cache@")]
+    # No `restore-keys`, which would restore another version. GitHub also takes an entry whose
+    # key merely starts with this one, so the part that always has the same length is last.
+    parts = ("matrix.os", "env.ZLIBNG_FLAGS", "env.ZLIBNG_SHA")
+    key = "-".join(["zlib-ng", *(f"${{{{ {part} }}}}" for part in parts)])
+    assert cache == {"path": "/tmp/zlib-ng", "key": key}
+
+
 def test_a_run_that_fails_or_times_out_files_an_issue() -> None:
     # GitHub reports a job that hit its time limit as cancelled.
     assert _condition("sync", "report-failure") == (

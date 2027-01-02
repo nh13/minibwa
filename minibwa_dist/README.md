@@ -78,7 +78,7 @@ If a merge loses the trailer, `distro-test` fails on `feature-stack` and no sync
 gh workflow run distro-sync.yml --repo nh13/minibwa -f drop=my-feature
 ```
 
-This removes its commits, and its settings with them. If a later feature needs it, the run fails and its log names that feature; take `my-feature` out by hand, as below. To record why an idea did not work, add it to `withdrawn.toml`, which generates `GRAVEYARD.md`.
+This removes its commits, and its settings with them. If a later feature needs it, the run fails and its log names that feature; take `my-feature` out by hand, as below. Do the same if the feature changed a file in `.github/workflows` and GitHub refuses the bot's push. To record why an idea did not work, add it to `withdrawn.toml`, which generates `GRAVEYARD.md`.
 
 `distro-reconcile` checks weekly for features upstream has merged and lists them in an issue.
 
@@ -120,7 +120,7 @@ For the same reason, never edit upstream's `build.yml` in a feature. List its te
 - **Feature suites.** Runs every script that a feature's `tests` patterns match, from the root of the checkout. `MB_STOCK` and `BASELINE` both name the stock binary, for suites that compare with it.
 - **cp_occ.** Builds with `B2=1` against a pinned bwa-mem3 and runs `make test-b2`, if `cp-occ-backend` is on the stack.
 - **Without OpenMP.** Builds with `omp=0`.
-- **zlib-ng.** Builds with `ZLIBNG` against a pinned zlib-ng, which the other builds do not use, and runs `test/zlib-ng`.
+- **zlib-ng.** Builds with `ZLIBNG` against a pinned zlib-ng, which the other builds do not use, and runs `test/zlib-ng` and `test/map-exit`, if `zlib-ng` is on the stack.
 
 What they do not cover:
 

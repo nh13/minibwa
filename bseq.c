@@ -146,7 +146,7 @@ mb_bseq1_t *mb_bseq_read(mb_bseq_file_t *fp, int64_t chunk_size, int with_qual, 
 	}
 	if (ret == -2) {
 		if (a.n) fprintf(stderr, "[WARNING]\033[1;31m failed to parse the FASTA/FASTQ record next to '%s'. Continue anyway.\033[0m\n", a.a[a.n-1].name);
-		else fprintf(stderr, "[WARNING]\033[1;31m failed to parse the first FASTA/FASTQ record. Continue anyway.\033[0m\n");
+		else fprintf(stderr, "[WARNING]\033[1;31m failed to parse a FASTA/FASTQ record at the start of a batch. Continue anyway.\033[0m\n");
 	}
 	*n_ = a.n;
 	return a.a;

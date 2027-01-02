@@ -120,6 +120,7 @@ For the same reason, never edit upstream's `build.yml` in a feature. List its te
 - **Feature suites.** Runs every script that a feature's `tests` patterns match, from the root of the checkout. `MB_STOCK` and `BASELINE` both name the stock binary, for suites that compare with it.
 - **cp_occ.** Builds with `B2=1` against a pinned bwa-mem3 and runs `make test-b2`, if `cp-occ-backend` is on the stack.
 - **Without OpenMP.** Builds with `omp=0`.
+- **zlib-ng.** Builds with `ZLIBNG` against a pinned zlib-ng, which the other builds do not use, and runs `test/zlib-ng`.
 
 What they do not cover:
 

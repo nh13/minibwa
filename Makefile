@@ -279,6 +279,27 @@ clean:
 depend:
 		(LC_ALL=C; export LC_ALL; makedepend -Y -- $(CFLAGS) $(DFLAGS) -- *.c *.cpp)
 
+# ===================== optional zlib-ng =====================================
+# `make ZLIBNG=<prefix>` links the static zlib-ng installed there instead of the
+# system's zlib (-lz). It must be built with --zlib-compat; README.md says how.
+# Only minibwa itself uses it: the api-test programs keep the system's zlib.
+ifneq ($(strip $(ZLIBNG)),)
+ifeq ($(B2),1)
+$(error ZLIBNG can't be combined with B2=1: bwa-mem3 brings its own zlib-ng, whose internal functions have the same names)
+endif
+ZLIBNG_H   := $(abspath $(firstword $(wildcard $(ZLIBNG)/include/zlib.h)))
+ZLIBNG_LIB := $(abspath $(firstword $(wildcard $(ZLIBNG)/lib/libz.a $(ZLIBNG)/lib64/libz.a)))
+ifeq ($(and $(ZLIBNG_H),$(ZLIBNG_LIB)),)
+$(error ZLIBNG=$(ZLIBNG) needs include/zlib.h and lib/libz.a (or lib64/libz.a); build zlib-ng with --static --zlib-compat and install it there)
+endif
+# Appended to the mode in .build-mode, so that changing ZLIBNG rebuilds.
+BUILD_MODE += zlib-ng:$(ZLIBNG_LIB)
+override CPPFLAGS := -I$(patsubst %/,%,$(dir $(ZLIBNG_H))) $(CPPFLAGS)
+override LIBS := $(patsubst -lz,$(ZLIBNG_LIB),$(LIBS))
+minibwa: $(ZLIBNG_LIB)
+endif
+# ===========================================================================
+
 # Headers the makedepend block below does not list (it predates them):
 # b2idx.h is included under MB_HAVE_B2, regime.h unconditionally.
 seed.o map-algo.o regime.o:b2idx.h l2bit.h

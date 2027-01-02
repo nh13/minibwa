@@ -19,6 +19,8 @@ env:
   UPSTREAM_BRANCH: ${{ vars.DISTRO_UPSTREAM_BRANCH || 'master' }}
   # The bwa-mem3 revision the cp_occ backend is developed against.
   BWAMEM3_SHA: 36131819a32dc4c226e601570dfd866038ec9ac1
+  # zlib-ng 2.3.3, the release README.md tells users to build.
+  ZLIBNG_SHA: 12731092979c6d07f42da27da673a9f6c7b13586
 
 # `-o pipefail` is not in the default shell, and a failure hidden by a pipe would pass.
 defaults:
@@ -70,6 +72,16 @@ jobs:
 
       - name: Build without OpenMP
         run: make clean && make -j"$(nproc)" omp=0
+
+      - name: Build with zlib-ng and run its suite
+        # Optional for users, so nothing above links it.
+        run: |
+          git init -q /tmp/zlib-ng-src
+          git -C /tmp/zlib-ng-src fetch -q --depth 1 https://github.com/zlib-ng/zlib-ng.git "$ZLIBNG_SHA"
+          git -C /tmp/zlib-ng-src checkout -q FETCH_HEAD
+          (cd /tmp/zlib-ng-src && ./configure --static --zlib-compat --prefix=/tmp/zlib-ng && make -j"$(nproc)" && make install)
+          make -j"$(nproc)" ZLIBNG=/tmp/zlib-ng
+          ZLIBNG=/tmp/zlib-ng MB_STOCK=/tmp/stock/minibwa sh test/zlib-ng/test-zlib-ng.sh
 
   # The cp_occ backend is left out of a normal build, so nothing above compiles it.
   cp-occ:

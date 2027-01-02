@@ -286,6 +286,7 @@ l2b_t *l2b_import(const char *fn, uint64_t seed)
 
 	fp = fn == 0 || strcmp(fn, "-") == 0? gzdopen(0, "r") : gzopen(fn, "r");
 	if (fp == 0) return 0;
+	gzbuffer(fp, KOM_GZ_BUFSIZE);
 	ks = kseq_init(fp);
 	l2b = kom_calloc(l2b_t, 1);
 	while (kseq_read(ks) >= 0) {

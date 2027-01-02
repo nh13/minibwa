@@ -4,6 +4,7 @@
 #include <assert.h>
 #define __STDC_LIMIT_MACROS
 #include "bseq.h"
+#include "kommon.h"
 #include "fr_fastq.h"
 #include <zlib.h>
 
@@ -51,6 +52,7 @@ mb_bseq_file_t *mb_bseq_open(const char *fn)
 	gzFile f;
 	f = fn && strcmp(fn, "-")? gzopen(fn, "r") : gzdopen(0, "r");
 	if (f == 0) return 0;
+	gzbuffer(f, KOM_GZ_BUFSIZE);
 	fp = (mb_bseq_file_t*)calloc(1, sizeof(mb_bseq_file_t));
 	fp->fp = f;
 	fp->parser = fr_fastq_init(mb_src_read, fp->fp);

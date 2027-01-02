@@ -1,40 +1,38 @@
 #!/bin/sh
-# The coordinate radix sorts use 5-byte keys, so an index whose reference is too
-# long for them (mb_idx_len_ok() in mbpriv.h) must be refused at load, not only at
-# build: an index built by another binary has not been through the builder check.
-# A real 2^39 bp reference is out of reach, so this builds a chrM index and
-# rewrites its .l2b header to claim that length (the .mbw is left alone).
+# The coordinate radix sorts use 5-byte keys, so an index whose reference is too long for them
+# (mb_idx_len_ok() in mbpriv.h) must be refused at load, not only at build: an index built by another
+# binary has not been through the builder check. A real 2^39 bp reference is out of reach, so this
+# compiles the loaders with a limit near the length of chrM and tries each one on chrM indexes.
+# test/idx-len-check.c checks the real limit.
+# Usage: test/idx-len-load.sh   (from the root of a built checkout; for asan=1, set CFLAGS=-fsanitize=address)
 set -eu
+d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+: > "$d/err"
+fail() { cat "$d/out" "$d/err"; echo "FAIL: $*"; exit 1; }
+gzip -dc test/chrM-human.fa.gz > "$d/ref.fa"
+./minibwa index -u 3,4 "$d/ref.fa" "$d/ref" > "$d/out" 2>&1 || fail "index"
+./minibwa index --meth "$d/ref.fa" "$d/meth" > "$d/out" 2>&1 || fail "index --meth"
+${CC:-cc} ${CFLAGS:-} -I. test/idx-len-check.c -o "$d/check" > "$d/out" 2>&1 || fail "compile idx-len-check.c"
+"$d/check" > "$d/out" 2>&1 || fail "the real limit is wrong"
 
-MINIBWA="${MINIBWA:-./minibwa}"
-TESTDIR="$(cd "$(dirname "$0")" && pwd)"
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
-fail() { echo "FAIL: $*" >&2; exit 1; }
-
-gzip -dc "$TESTDIR/chrM-human.fa.gz" > "$WORK/chrM.fa"
-"$MINIBWA" index "$WORK/chrM.fa" "$WORK/ref" >/dev/null 2>&1 || fail "setup: minibwa index"
-R1="$TESTDIR/chrM-read_1.fa.gz"
-
-echo "# (a) the unmodified index maps"
-"$MINIBWA" map "$WORK/ref" "$R1" > /dev/null 2>&1 || fail "(a) map on the intact index failed"
-
-# .l2b header: magic[4] dummy[4] n_ctg[8] tot_len[8] ... n_pac[8] (64 bytes), then
-# one 8-byte length per contig. chrM has one contig, so tot_len is at 16 and its
-# length at 64; l2b_load requires the two to agree. 2^39 little-endian:
-put_2p39() { # <file> <offset>
-	printf '\000\000\000\000\200\000\000\000' | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
-}
-put_2p39 "$WORK/ref.l2b" 16
-put_2p39 "$WORK/ref.l2b" 64
-
-for mm in "" "--mmap"; do
-	echo "# (b) a 2^39 bp reference is refused at load${mm:+ with $mm}"
-	# map refuses through an assertion (SIGABRT); the subshell keeps the shell's "Abort trap" note quiet
-	if ( "$MINIBWA" map $mm "$WORK/ref" "$R1" > "$WORK/out" 2> "$WORK/err"; exit $? ) 2>/dev/null; then
-		fail "(b) map${mm:+ $mm} loaded an index too long for the 5-byte sort keys"
-	fi
-	grep -q 'minibwa maps at most' "$WORK/err" || fail "(b) expected the length error, got: $(tail -2 "$WORK/err")"
+for bits in 15 16 17; do
+	for omp in -fopenmp ""; do # libminibwa.a may have been built with OpenMP
+		ok=1
+		${CC:-cc} -std=c99 -O1 ${CFLAGS:-} -I. $omp -DMB_COORD_BITS=$bits test/idx-len-load.c map-algo.c regime.c seed.c libminibwa.a -lz -lm -lpthread -o "$d/load$bits" > "$d/out" 2>&1 && break
+		ok=0
+	done
+	[ $ok = 1 ] || fail "compile"
 done
 
-echo "PASS"
+expect() { # <bits> <loads that succeed> <loads tried> <index> [meth]
+	b=$1 want=$2 of=$3; shift 3
+	"$d/load$b" "$d/$1" ${2:-} > "$d/out" 2> "$d/err" || fail "load$b $* exited with an error"
+	grep -qx "$want of $of loads succeeded" "$d/out" || fail "limit 2^$b, $*: expected $want of $of loads to succeed"
+	[ "$(grep -c 'minibwa maps at most' "$d/err")" -eq $((of - want)) ] || fail "limit 2^$b, $*: a refused load did not say why"
+}
+# chrM is 16569 bp. A limit of 2^n allows references shorter than 2^(n-1), or 2^(n-2) with --meth.
+expect 15 0 6 ref
+expect 16 6 6 ref
+expect 16 0 4 meth meth
+expect 17 4 4 meth meth
+echo "ok: every load refuses a reference that is too long and accepts one that fits"

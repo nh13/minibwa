@@ -651,6 +651,34 @@ MD	Z	Difference string in the SAM spec
 cs	Z	Difference string
 .TE
 
+.SH ENVIRONMENT
+.TP 10
+.B MIMALLOC_PURGE_DELAY
+Milliseconds before freed memory is returned to the operating system. By
+default,
+.B map
+and
+.B mem
+never return it
+.RB ( -1 ),
+because the next batch of reads needs it again. Peak memory may be somewhat
+higher as a result. Set it to 1000, the default of the bundled mimalloc
+allocator, to return memory that stays unused for a second.
+
+Give a whole number: 0 returns memory at once and
+.B -1
+never does. mimalloc also reads `off', `no' and `false' as 0, and `on', `yes',
+`true' and an empty value as 1, so use
+.BR -1 ,
+not `off', to keep the memory. It ignores other text, such as `1s', and the
+default of
+.B -1
+then applies.
+
+The output does not depend on this setting. Other commands use mimalloc's
+default. The variable has no effect if minibwa was built with
+.BR mimalloc=0 .
+
 .SH LIMITATIONS
 .TP 2
 *

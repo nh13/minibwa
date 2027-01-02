@@ -145,6 +145,7 @@ endif
 # no sa*-b2 regime). Record the current mode in a stamp file, rewritten only
 # when the mode actually changes; every $(CPPFLAGS) object depends on it, so a
 # mode flip refreshes the stamp's mtime and forces those objects to recompile.
+# mimalloc=0 is recorded too: it sets -DHAVE_KALLOC, and main.o calls mimalloc without it.
 # A B2 mode also records the canonical BWAMEM3_DIR: l2bit.o and b2idx.o compile
 # against its headers, so pointing at another bwa-mem3 checkout must recompile
 # them rather than link objects built against checkout A with libbwa.a from B.
@@ -152,7 +153,7 @@ endif
 # default goal, GNU make would otherwise silently adopt it as the thing a
 # bare `make`/`make B2=1` builds instead of `all`.
 .DEFAULT_GOAL := all
-BUILD_MODE := $(if $(filter 1,$(B2)),b2:$(abspath $(BWAMEM3_DIR)),native)
+BUILD_MODE := $(if $(filter 1,$(B2)),b2:$(abspath $(BWAMEM3_DIR)),native)$(if $(filter 0,$(mimalloc)),:kalloc)
 .PHONY: force_build_mode
 force_build_mode:
 .build-mode: force_build_mode
@@ -282,6 +283,9 @@ depend:
 # b2idx.h is included under MB_HAVE_B2, regime.h unconditionally.
 seed.o map-algo.o regime.o:b2idx.h l2bit.h
 map-algo.o map-main.o regime.o:regime.h
+# main.o passes mimalloc an option by its enum value, so the two must be built from the same version.
+main.o:mimalloc/mimalloc.h
+mimalloc.o:$(wildcard mimalloc/*.[ch] mimalloc/*/*.[ch] mimalloc/*/*/*.[ch]) # all that static.c may include
 
 # DO NOT DELETE
 

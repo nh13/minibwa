@@ -1,5 +1,7 @@
 # Moves work rather than removing it: total CPU is unchanged (medians 102.9-104.4 s either
-# way). See inline-appenders for how the gain depends on input size.
+# way). See inline-appenders for how the gain depends on input size. Freeing the reads on the
+# mapping threads follows lh3/minibwa#79 by Jacob Schreiber.
 output = "identical"
-summary = "format SAM/PAF in the mapping step instead of the output thread; relocates work rather than removing it, so it pays only on inputs small enough to be starvation-bound"
+summary = "format SAM/PAF, and free the reads and hits, in the mapping step instead of the output thread; relocates work rather than removing it, so it pays only on inputs small enough to be starvation-bound"
+tests = ["test/parallel-encode/test-*.sh"]
 upstream = { pr = 33, status = "open" }

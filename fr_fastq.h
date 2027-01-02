@@ -7,7 +7,7 @@
  *
  * The parser is not tied to any one decompressor: it pulls bytes through a
  * caller-supplied callback (fr_read_fn) + opaque context. The one in
- * bseq.c calls inflate(), or passes plaintext through if it is not gzip, so the
+ * gzin.h calls inflate(), or passes plaintext through if it is not gzip, so the
  * same parser serves an in-process .gz file and a decompressed plaintext
  * pipe on stdin.
  *

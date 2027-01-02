@@ -113,6 +113,49 @@ static void *ksw_scr_get(size_t n) // n bytes left as the last call wrote them, 
 	return b + 2;
 }
 
+/* On x86, the exact-max block keeps H[] in int16, 8 cells per vector; s2n-lite.h lacks the min, compare and widening that
+ * this needs, so NEON keeps the int32 array. The int16 array is exact while every H value written lies within
+ * +-KSW_H16_LIM: a new value is an old one plus an int8 difference, so it still fits in int16. After an anti-diagonal with a
+ * value outside that range, H moves to the int32 array for the rest of the call. A smaller KSW_H16_LIM forces that move
+ * early, and a smaller KSW_H16_BOUND the 32-bit bound, for testing. */
+#if !defined(__ARM_NEON)
+#define KSW_H16 1
+#ifndef KSW_H16_LIM
+#define KSW_H16_LIM 32640 // 32767 - 127 and -32768 + 128
+#endif
+#ifndef KSW_H16_BOUND
+#define KSW_H16_BOUND 32000 // ksw_extd2_bound16 needs m * (a + b + 2) below this
+#endif
+
+static inline __m128i ksw_i8x8_to_i16x8(__m128i x) // sign-extend the low 8 bytes
+{
+#if defined(__SSE4_1__)
+	return _mm_cvtepi8_epi16(x);
+#else
+	return _mm_srai_epi16(_mm_unpacklo_epi8(x, x), 8);
+#endif
+}
+
+static inline int32_t ksw_hmax_i16x8(__m128i x) // the largest lane
+{
+	x = _mm_max_epi16(x, _mm_srli_si128(x, 8));
+	x = _mm_max_epi16(x, _mm_srli_si128(x, 4));
+	x = _mm_max_epi16(x, _mm_srli_si128(x, 2));
+	return (int16_t)_mm_cvtsi128_si32(x);
+}
+
+/* Given the byte mask of the int16 cells t, t+1, ... that hold the maximum, return the first one in a lane below *lane, the lowest
+ * lane so far, and lower *lane to it; or max_t if there is none. Cells must come in increasing order and t in lane 0. */
+static inline int32_t ksw_extd2_lane_pos(uint32_t mask, int32_t t, int32_t max_t, int32_t *lane)
+{
+	for (mask &= 0x55555555; mask; mask &= mask - 1) {
+		int32_t i = __builtin_ctz(mask) >> 1;
+		if ((i & 3) < *lane) *lane = i & 3, max_t = t + i;
+	}
+	return max_t;
+}
+#endif
+
 /* Whether ksw_apply_zdrop(ez, 1, max_H, r, max_t, zdrop, e) reads max_t: it stores it when max_H > ez->max, and otherwise
  * uses it only in a Z-drop test that cannot pass unless ez->max - max_H > zdrop (zd_all covers e < 0 and overflow). When
  * this is 0, that call returns 0 and changes nothing, so ksw_extd2_sse finds max_t and makes the call only when it is 1. */
@@ -123,6 +166,14 @@ static inline int ksw_extd2_need_max_t(const ksw_extz_t *ez, int32_t max_H, int 
 
 #define KSW_BOUND_GAP  64 // KSW_EZ_EXTZ_BOUND: the most anti-diagonals between two tries of the bound
 #define KSW_BOUND_DROP 2  // and the fall per anti-diagonal it assumes when spacing them; the result does not depend on either
+
+#define KSW_EXTD2_BOUND_TAIL /* the cells from t on, one at a time */ \
+	for (; t <= en; ++t) { \
+		p = H[t] + m * (a + t < b - t? a + t : b - t), M = M > p? M : p; \
+		p = H[t] - v8[t] + m * (a + 1 + t < b - t? a + 1 + t : b - t), M = M > p? M : p; \
+	} \
+	if (en < en0) p = H[en0] + m * (a + en0 < b - en0? a + en0 : b - en0), M = M > p? M : p; /* en0 of r only */ \
+	if (lo1 < st0) p = H[lo1] + m * (a + 1 + lo1 < b - lo1? a + 1 + lo1 : b - lo1), M = M > p? M : p; /* st0-1 of r-1 only */
 
 /* KSW_EZ_EXTZ_BOUND: the largest H + m * (matches left) over the in-band cells of anti-diagonals r and r-1. A cell (r,t) has
  * a + t query and b - t target bases left, with a = qlen-1-r and b = tlen-1, and every cell's H is at most its diagonal
@@ -146,14 +197,34 @@ static __attribute__((noinline)) int32_t ksw_extd2_bound32(const int32_t *H, con
 		_mm_storeu_si128((__m128i*)mm, _mm_max_epi32(mx_, mx1_));
 		for (i = 0; i < 4; ++i) M = M > mm[i]? M : mm[i];
 	}
-	for (; t <= en; ++t) {
-		p = H[t] + m * (a + t < b - t? a + t : b - t), M = M > p? M : p;
-		p = H[t] - v8[t] + m * (a + 1 + t < b - t? a + 1 + t : b - t), M = M > p? M : p;
-	}
-	if (en < en0) p = H[en0] + m * (a + en0 < b - en0? a + en0 : b - en0), M = M > p? M : p; // en0 of r only
-	if (lo1 < st0) p = H[lo1] + m * (a + 1 + lo1 < b - lo1? a + 1 + lo1 : b - lo1), M = M > p? M : p; // st0-1 of r-1 only
+	KSW_EXTD2_BOUND_TAIL
 	return M;
 }
+
+#ifdef KSW_H16
+/* The same over the int16 H in 8 int16 lanes, for m * (a + b + 2) < KSW_H16_BOUND: the matches-left terms then fit. H + such a
+ * term saturates at 32767, which is at least max on the int16 path, so a saturated bound never stops the loop; the exact one,
+ * which is larger, would not either. */
+static __attribute__((noinline)) int32_t ksw_extd2_bound16(const int16_t *H, const int8_t *v8, int32_t st0, int32_t en0, int32_t lo1, int32_t hi1, int32_t a, int32_t b, int32_t m)
+{
+	int32_t t = st0, M = KSW_NEG_INF, en = hi1 < en0? hi1 : en0, end = st0 + (en - st0 + 1) / 8 * 8, p;
+	if (t < end) {
+		__m128i o_ = _mm_setr_epi16(0, m, 2 * m, 3 * m, 4 * m, 5 * m, 6 * m, 7 * m), m_ = _mm_set1_epi16(m), m8_ = _mm_set1_epi16(8 * m);
+		__m128i A_ = _mm_add_epi16(_mm_set1_epi16(m * (a + t)), o_), B_ = _mm_sub_epi16(_mm_set1_epi16(m * (b - t)), o_), mx_ = _mm_set1_epi16(-0x8000);
+		for (; t < end; t += 8) { // the cells of r and r-1 at t..t+7
+			__m128i h_ = _mm_loadu_si128((const __m128i*)&H[t]);
+			mx_ = _mm_max_epi16(mx_, _mm_adds_epi16(h_, _mm_min_epi16(A_, B_)));
+			h_ = _mm_sub_epi16(h_, ksw_i8x8_to_i16x8(_mm_loadl_epi64((const __m128i*)&v8[t])));
+			mx_ = _mm_max_epi16(mx_, _mm_adds_epi16(h_, _mm_min_epi16(_mm_add_epi16(A_, m_), B_)));
+			A_ = _mm_add_epi16(A_, m8_), B_ = _mm_sub_epi16(B_, m8_);
+		}
+		M = ksw_hmax_i16x8(mx_);
+	}
+	KSW_EXTD2_BOUND_TAIL
+	return M;
+}
+#endif
+#undef KSW_EXTD2_BOUND_TAIL
 
 void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uint8_t *target, int8_t m, const int8_t *mat,
 				   int8_t q, int8_t e, int8_t q2, int8_t e2, int w, int zdrop, int end_bonus, int flag, ksw_extz_t *ez)
@@ -193,6 +264,9 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 	int32_t *H = 0, H0 = 0, last_H0_t = 0;
 	uint8_t *qr, *sf, *mem, *own = 0;
 	size_t n_mem, n_H, n_p, n_off;
+#ifdef KSW_H16
+	int16_t *H16 = 0;
+#endif
 	__m128i q_, q2_, qe_, qe2_, zero_, sc_mch_, pmat_;
 	int use_lut;
 	__m128i *u, *v, *x, *y, *x2, *y2, *s, *p = 0;
@@ -248,6 +322,9 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 	// one block holds the rails, H, the backtrack matrix and the row offsets, in this order
 	n_mem = (size_t)(tlen_ * 8 + qlen_ + 1) * 16; // 16 more than needed: vector reads can run past qr
 	n_H   = approx_max? 0 : (size_t)tlen_ * 16 * 4;
+#ifdef KSW_H16
+	if (!approx_max) n_H += (size_t)tlen_ * 16 * 2; // the int16 row follows the int32 one
+#endif
 	n_p   = with_cigar? (size_t)(qlen + tlen - 1) * n_col_ * 16 : 0;
 	n_off = with_cigar? (size_t)(qlen + tlen - 1) * sizeof(int) * 2 : 0;
 	mem = km == 0? (uint8_t*)ksw_scr_get(n_mem + n_H + n_p + n_off + 15) : 0;
@@ -264,7 +341,11 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 	memset(y2, -q2 - e2, tlen_ * 16);
 	if (!approx_max) {
 		H = (int32_t*)((uint8_t*)u + n_mem);
+#ifdef KSW_H16
+		H16 = (int16_t*)(H + tlen_ * 16); // neither is initialized: only entries 0..en0 are read, and each was written when it was en0
+#else
 		for (t = 0; t < tlen_ * 16; ++t) H[t] = KSW_NEG_INF;
+#endif
 	}
 	if (with_cigar) {
 		p = (__m128i*)((uint8_t*)u + n_mem + n_H);
@@ -470,10 +551,73 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 				_mm_store_si128(&pr[t], d);
 			}
 		}
-		if (!approx_max) { // find the exact max with a 32-bit score array
+		if (!approx_max) { // find the exact max with a 32-bit score array (16-bit while the values fit; KSW_H16)
 			// max_t is found only if ksw_apply_zdrop reads it (need_t). It is -1 until then, unless a scalar tail cell raises max_H
-			int32_t max_H, max_t, need_t;
-			// compute H[], max_H and max_t
+			int32_t max_H, max_t, h_en0, h_st0, need_t;
+#ifdef KSW_H16
+			if (H16) {
+				int32_t lo;
+				__m128i min_H_ = _mm_setzero_si128();
+				if (r > 0) {
+					// the 32-bit block's result exactly: its cells st0..en1-1 in 4 lanes (4-lane j = int16 lanes j and j+4, as
+					// (t-st0)%4 == (t-st0)%8 % 4), H[en0] seeding the max, each lane's first maximum, lanes 0-3 reduced with
+					// strict >, then the same scalar tail
+					int32_t en1 = st0 + (en0 - st0) / 4 * 4, en2 = st0 + (en0 - st0) / 8 * 8, M, j;
+					__m128i max_H_;
+					max_H = H16[en0] = en0 > 0? H16[en0-1] + u8[en0] : H16[en0] + v8[en0]; // special casing the last element
+					max_H_ = min_H_ = _mm_set1_epi16(max_H);
+					t = st0;
+					for (; t < en2; t += 8) { // H[t]+=v8[t]; the lanes' maximum and minimum
+						__m128i H1;
+						H1 = _mm_loadu_si128((__m128i*)&H16[t]);
+						H1 = _mm_add_epi16(H1, ksw_i8x8_to_i16x8(_mm_loadl_epi64((__m128i*)&v8[t])));
+						_mm_storeu_si128((__m128i*)&H16[t], H1);
+						max_H_ = _mm_max_epi16(max_H_, H1);
+						min_H_ = _mm_min_epi16(min_H_, H1);
+					}
+					if (t < en1) { // four more cells, in lanes 0-3; lanes 4-7 hold 0 (harmless to the minimum) and then -32768 (never a maximum)
+						__m128i H1;
+						H1 = _mm_loadl_epi64((__m128i*)&H16[t]);
+						H1 = _mm_add_epi16(H1, ksw_i8x8_to_i16x8(_mm_cvtsi32_si128(*(int32_t*)&v8[t])));
+						_mm_storel_epi64((__m128i*)&H16[t], H1);
+						min_H_ = _mm_min_epi16(min_H_, H1);
+						H1 = _mm_or_si128(H1, _mm_setr_epi16(0, 0, 0, 0, -0x8000, -0x8000, -0x8000, -0x8000));
+						max_H_ = _mm_max_epi16(max_H_, H1);
+						t += 4;
+					}
+					// M: the lanes' maximum (at least H[en0])
+					M = ksw_hmax_i16x8(max_H_);
+					max_H = M, max_t = -1;
+					lo = H16[en0];
+					for (; t < en0; ++t) { // for the rest of values that haven't been computed with SSE
+						int32_t h = H16[t] + v8[t];
+						H16[t] = h;
+						if (h > max_H)
+							max_H = h, max_t = t;
+						lo = lo < h? lo : h;
+					}
+					need_t = ksw_extd2_need_max_t(ez, max_H, zdrop, zd_all);
+					if (need_t && max_t < 0 && M == H16[en0]) max_t = en0; // no lane is above the last element
+					else if (need_t && max_t < 0) { // M is the maximum: its first position in the lowest of the 4 lanes that holds it
+						__m128i M_ = _mm_set1_epi16(M);
+						t = st0, j = 4;
+						for (; t < en2 && j > 0; t += 8)
+							max_t = ksw_extd2_lane_pos(_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_loadu_si128((__m128i*)&H16[t]), M_)), t, max_t, &j);
+						if (t < en1 && j > 0)
+							max_t = ksw_extd2_lane_pos(_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_loadl_epi64((__m128i*)&H16[t]), M_)) & 0xff, t, max_t, &j);
+					}
+				} else {
+					H16[0] = v8[0] - qe, max_H = H16[0], max_t = 0, lo = max_H; // special casing r==0
+					need_t = ksw_extd2_need_max_t(ez, max_H, zdrop, zd_all);
+				}
+				if (max_H > KSW_H16_LIM || lo < -KSW_H16_LIM || _mm_movemask_epi8(_mm_cmpgt_epi16(_mm_set1_epi16(-KSW_H16_LIM), min_H_))) {
+					// a value near the int16 limits: continue with the 32-bit array, holding what it would hold now
+					for (t = 0; t <= en0; ++t) H[t] = H16[t];
+					for (; t < tlen_ * 16; ++t) H[t] = KSW_NEG_INF;
+					H16 = 0;
+				}
+			} else
+#endif
 			if (r > 0) {
 				int32_t HH[4], en1 = st0 + (en0 - st0) / 4 * 4, i;
 				__m128i max_H_;
@@ -522,14 +666,19 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 				H[0] = v8[0] - qe, max_H = H[0], max_t = 0; // special casing r==0
 				need_t = ksw_extd2_need_max_t(ez, max_H, zdrop, zd_all);
 			}
+#ifdef KSW_H16
+			if (H16) h_en0 = H16[en0], h_st0 = H16[st0];
+			else
+#endif
+			h_en0 = H[en0], h_st0 = H[st0];
 			// update ez
-			if (en0 == tlen - 1 && H[en0] > ez->mte)
-				ez->mte = H[en0], ez->mte_q = r - en0;
-			if (r - st0 == qlen - 1 && H[st0] > ez->mqe)
-				ez->mqe = H[st0], ez->mqe_t = st0;
+			if (en0 == tlen - 1 && h_en0 > ez->mte)
+				ez->mte = h_en0, ez->mte_q = r - en0;
+			if (r - st0 == qlen - 1 && h_st0 > ez->mqe)
+				ez->mqe = h_st0, ez->mqe_t = st0;
 			if (need_t && ksw_apply_zdrop(ez, 1, max_H, r, max_t, zdrop, e2)) break; // !need_t: it would return 0 and change nothing
 			if (r == qlen + tlen - 2 && en0 == tlen - 1)
-				ez->score = H[tlen - 1];
+				ez->score = h_en0; // en0 == tlen - 1
 			// early stopping in the extension-only mode; this block should not change the alignment
 			if (flag & KSW_EZ_EXTZ_ONLY) {
 				int32_t rH = last_max_H > max_H? last_max_H : max_H; // NB: if diagonal r is on the optimal path, r-1 or r+1 is not on the optimal path
@@ -548,7 +697,16 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 					if ((int32_t)ez->max > bmax) bmax = ez->max, bnext = r;
 					if (r >= bnext) {
 						int32_t B, x, g = q + (r + 1) * e < q2 + (r + 1) * e2? q + (r + 1) * e : q2 + (r + 1) * e2;
+#ifdef KSW_H16
+						if (H16 && max_sc * (qlen + tlen - r) < KSW_H16_BOUND)
+							B = ksw_extd2_bound16(H16, v8, st0, en0, last_st0, last_en0, qlen - 1 - r, tlen - 1, max_sc);
+						else {
+							if (H16) for (t = last_st0 < st0? last_st0 : st0; t <= en0; ++t) H[t] = H16[t]; // H is unused until H16 is dropped
+#endif
 						B = ksw_extd2_bound32(H, v8, st0, en0, last_st0, last_en0, qlen - 1 - r, tlen - 1, max_sc);
+#ifdef KSW_H16
+						}
+#endif
 						if (r + 1 <= w && r + 1 <= tlen - 1) // later cells at offset t-i > r lead back to row -1
 							x = -g + max_sc * (qlen < tlen - 1 - r? qlen : tlen - 1 - r), B = B > x? B : x;
 						if (r + 1 <= w && r + 1 <= qlen - 1) // later cells at offset t-i < -r lead back to column -1

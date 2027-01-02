@@ -9,7 +9,14 @@ set -eu
 want=2349a57123e22b31
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
 omp=; ! nm libminibwa.a 2> /dev/null | grep -qE 'GOMP_|__kmpc_' || omp=-fopenmp # the library is built with OpenMP where the compiler has it
-${CC:-cc} -O2 -I. test/extd2-exact/check-exact.c libminibwa.a -lz -lm -lpthread $omp -o "$d/check"
-"$d/check" > "$d/out" || { rc=$?; cat "$d/out"; echo "FAIL: check-exact stopped with status $rc"; exit 1; }
-grep -q "^$want " "$d/out" || { cat "$d/out"; echo "FAIL: want checksum $want"; exit 1; }
-echo "ok: $(cut -d' ' -f2- "$d/out")"
+for lim in "" "-DKSW_H16_LIM=300 -DKSW_H16_BOUND=500"; do
+	src=
+	if [ -n "$lim" ]; then # low limits make x86 leave 16-bit scores in many calls, not only in long high-scoring ones
+		[ "$(uname -m)" = x86_64 ] || continue # others always use 32 bits
+		src="-msse4.2 ksw2_extd2_sse.c" # as in the Makefile
+	fi
+	${CC:-cc} -O2 -I. $lim test/extd2-exact/check-exact.c $src libminibwa.a -lz -lm -lpthread $omp -o "$d/check"
+	"$d/check" > "$d/out" || { rc=$?; cat "$d/out"; echo "FAIL${lim:+ $lim}: check-exact stopped with status $rc"; exit 1; }
+	grep -q "^$want " "$d/out" || { cat "$d/out"; echo "FAIL${lim:+ $lim}: want checksum $want"; exit 1; }
+	echo "ok${lim:+ $lim}: $(cut -d' ' -f2- "$d/out")"
+done

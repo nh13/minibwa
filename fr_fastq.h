@@ -72,7 +72,8 @@ void fr_fastq_destroy(fr_fastq_t *p);
  *                 resumes at the following record. A byte-source error
  *                 (fr_read_fn returning -1) also returns -2; nothing is
  *                 skipped, and later calls keep returning -2 while the source
- *                 keeps failing. */
+ *                 keeps failing. rec->name is the name of the malformed record,
+ *                 valid until the next call, or NULL after a source error. */
 int fr_fastq_next(fr_fastq_t *p, fr_fastq_rec_t *rec);
 
 /* 1 once the byte source has signalled EOF and every buffered byte is consumed. */

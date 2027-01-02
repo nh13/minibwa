@@ -1,5 +1,7 @@
-# Fork PR #98. The records are the same as stock's; the exit status and messages on errors are not.
-output = "identical"
+# Fork PR #98. Except under the condition, the records are the same as stock's; the exit status and messages on errors are not.
+output = "conditional"
+condition = "with two or more read files, the parser rejects a record in any of them as malformed"
+negative = "align the chrM fixture (no malformed records); SAM must be byte-identical to stock"
 summary = "map and mem exit 1 instead of 0 when a read or write fails, and a bad read path no longer overwrites the -o file"
 tests = ["test/map-exit/test-*.sh"]
 upstream = { status = "unsubmitted" }

@@ -1,4 +1,5 @@
 # Split out of lh3/minibwa#79. Fork PR #66.
 output = "identical"
-summary = "score runs of exact matches in one step in mb_update_extra() when there is no log_gap and the diagonal is uniform and non-negative"
+summary = "score runs of exact matches in one step in mb_update_extra() when there is no log_gap and the diagonal is uniform and non-negative, finding the end of a run 8 bases at a time"
+tests = ["test/exact-run/test-*.sh"]
 upstream = { status = "unsubmitted" }

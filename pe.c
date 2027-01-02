@@ -311,15 +311,28 @@ static void mb_pair_hits(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 
 #define MB_RESCUE_K 7 // k-mer size in mate rescue; the cached query tables are only valid for this k
 
-static int32_t mb_ungap(void *km, int32_t qlen, const uint8_t *qseq, int32_t tlen, const uint8_t *tseq, int32_t kmer, l2b_meth_t mt, int32_t *max_i, int32_t *n_good, int32_t *n_kmer, uint16_t **qh)
-{ // a linear algorithm to find ungapped alignment; if *qh==0, build the query k-mer table to *qh and set *n_kmer; otherwise reuse both
+/**
+ * A linear algorithm to find an ungapped alignment, from the k-mer hits on each diagonal
+ *
+ * @param qh      query k-mer table; built, with *n_kmer set, if *qh is 0, and reused otherwise
+ * @param max_i   (out) the diagonal with the most hits, or -1 if there are none
+ * @param n_good  (out) number of diagonals with more than half of the most hits
+ * @param n_kmer  number of distinct k-mers on the query
+ * @param dc      if not 0, tlen+qlen zeros; dc[i-p+qlen] is incremented for each hit between target end i and query end p,
+ *                counting all the occurrences of a k-mer on the query while max_i, n_good and the return value use its last one
+ * @param dc_ok   (out) whether dc[] is complete; 0 if dc is 0, qlen is too large, tseq has an ambiguous base, or it has more hits than bases, which may cost more to count than ksw_ll
+ *
+ * @return the most hits on a diagonal
+ */
+static int32_t mb_ungap(void *km, int32_t qlen, const uint8_t *qseq, int32_t tlen, const uint8_t *tseq, int32_t kmer, l2b_meth_t mt, int32_t *max_i, int32_t *n_good, int32_t *n_kmer, uint16_t **qh, uint16_t *dc, int32_t *dc_ok)
+{
 	static uint8_t c2t[4] = { 0, 3, 2, 3 };
 	static uint8_t g2a[4] = { 0, 1, 0, 3 };
-	int32_t i, l, cap = 1 << kmer*2, mask = cap - 1, max, *a;
-	uint16_t *h, x;
-	*max_i = -1, *n_good = 0;
+	int32_t i, l, p, n = 0, cap = 1 << kmer*2, mask = cap - 1;
+	uint16_t *h, *a, x, max;
+	*max_i = -1, *n_good = 0, *dc_ok = 0;
 	if (qlen >= UINT16_MAX) return 0;
-	a = Kcalloc(km, int32_t, tlen);
+	a = Kcalloc(km, uint16_t, tlen); // no more than qlen hits on a diagonal
 	if (*qh == 0) {
 		h = *qh = Kcalloc(km, uint16_t, cap + qlen); // h[cap+i]: the previous end of the k-mer ending at i
 		for (i = l = 0, x = 0, *n_kmer = 0; i < qlen; ++i) {
@@ -339,17 +352,25 @@ static int32_t mb_ungap(void *km, int32_t qlen, const uint8_t *qseq, int32_t tle
 		if (tseq[i] < 4) {
 			uint8_t c = mt == L2B_METH_C2T? c2t[tseq[i]] : mt == L2B_METH_G2A? g2a[tseq[i]] : tseq[i];
 			x = (x << 2 | c) & mask;
-			if (++l >= kmer) {
-				if (h[x] > 0 && i >= h[x])
-					++a[i - h[x]]; // inspired by the Hough transform for line finding
+			if (++l >= kmer && (p = h[x]) > 0) {
+				if (i >= p)
+					++a[i - p]; // inspired by the Hough transform for line finding
+				if (dc && n <= tlen)
+					for (; p > 0; p = h[cap + p], ++n)
+						++dc[i - p + qlen];
 			}
-		} else x = 0, l = 0;
+		} else x = 0, l = 0, n = tlen + 1; // stop counting
 	}
-	for (i = 0, max = 0; i < tlen; ++i)
-		if (max < a[i])
-			max = a[i], *max_i = i;
-	for (i = 0, *n_good = 0; i < tlen; ++i)
-		if (a[i] > max>>1) ++*n_good;
+	*dc_ok = dc && n <= tlen;
+	for (i = 0, max = 0; i < tlen; ++i) // a separate loop, as compilers can vectorize it
+		max = max > a[i]? max : a[i];
+	if (max > 0) {
+		for (i = 0; a[i] != max; ++i) {}
+		*max_i = i;
+	}
+	for (i = 0, l = 0; i < tlen; ++i)
+		l += a[i] > max>>1;
+	*n_good = l;
 	kfree(km, a);
 	return max;
 }
@@ -482,26 +503,14 @@ static int32_t mb_rescue_min_hit(const mb_opt_t *opt, int32_t qlen, const uint8_
 	return qlen - (k - 1) - w;
 }
 
-static int32_t mb_rescue_hit_ok(void *km, int32_t qlen, const uint16_t *h, int32_t tlen, const uint8_t *tseq, int32_t k, int32_t min_hit, int32_t span)
-{ // whether span+1 adjacent diagonals may hold min_hit k-mer hits; 1 if unsure: an ambiguous base or a low-complexity query
-	int32_t i, l, p, s, n = 0, cap = 1 << k*2, mask = cap - 1, ret = 1;
-	uint16_t x, *dc = Kcalloc(km, uint16_t, tlen + qlen); // hits of all query occurrences, by diagonal
-	for (i = l = 0, x = 0; i < tlen; ++i) {
-		if (tseq[i] > 3) goto end_hit_ok;
-		x = (x << 2 | tseq[i]) & mask;
-		if (++l >= k)
-			for (p = h[x]; p > 0 && n <= tlen; p = h[cap + p], ++n)
-				++dc[i - p + qlen];
-		if (n > tlen) goto end_hit_ok; // too many hits; counting them may cost more than ksw_ll
-	}
-	for (i = s = 0; i < tlen + qlen && s < min_hit; ++i) {
+static int32_t mb_rescue_hit_ok(int32_t n, const uint16_t *dc, int32_t min_hit, int32_t span)
+{ // whether some span+1 adjacent diagonals in dc[0..n) hold min_hit k-mer hits or more
+	int32_t i, s;
+	for (i = s = 0; i < n && s < min_hit; ++i) {
 		s += dc[i];
 		if (i > span) s -= dc[i - span - 1];
 	}
-	ret = s >= min_hit;
-end_hit_ok:
-	kfree(km, dc);
-	return ret;
+	return s >= min_hit;
 }
 
 typedef struct {
@@ -538,7 +547,8 @@ static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t
 		if (te > l2b->ctg[h0->tid].len) te = l2b->ctg[h0->tid].len;
 		if (te - ts > len) {
 			int64_t ts2 = ts, te2 = te;
-			int32_t max_ug, max_i, n_good;
+			int32_t max_ug, max_i, n_good, dc_ok;
+			uint16_t *dc = 0;
 			uint8_t *ref;
 			l2b_meth_t mt = mt0;
 			mb_hit_t ht;
@@ -546,15 +556,17 @@ static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t
 			ref = Kmalloc(km, uint8_t, te - ts);
 			if (is_rev) mt = l2b_meth_rev(mt0);
 			l2b_getseq(l2b, h0->tid, ts, te, ref);
-			max_ug = mb_ungap(km, len, seq[is_rev], te - ts, ref, MB_RESCUE_K, mt, &max_i, &n_good, &n_kmer[is_rev], &qh[is_rev]);
+			if (min_hit > 0) dc = Kcalloc(km, uint16_t, te - ts + len);
+			max_ug = mb_ungap(km, len, seq[is_rev], te - ts, ref, MB_RESCUE_K, mt, &max_i, &n_good, &n_kmer[is_rev], &qh[is_rev], dc, &dc_ok);
 			if (max_ug >= 10 && max_ug >= len>>1 && n_good == 1) {
 				ts2 = ts + max_i - len / 2;
 				te2 = ts2 + len * 2;
 				if (ts2 < ts) ts2 = ts;
 				if (te2 > te) te2 = te;
 			}
-			if ((max_ug >= 10 || max_ug >= n_kmer[is_rev] * 0.33) && (min_hit <= 0 || mb_rescue_hit_ok(km, len, qh[is_rev], te - ts, ref, MB_RESCUE_K, min_hit, span)))
+			if ((max_ug >= 10 || max_ug >= n_kmer[is_rev] * 0.33) && (!dc_ok || mb_rescue_hit_ok(te - ts + len, dc, min_hit, span)))
 				mb_matesw_align(km, opt, len, seq[is_rev], te2 - ts2, &ref[ts2 - ts], &ht, min_sc, mt, is_rev, ez);
+			kfree(km, dc);
 			if (ht.p) { // a good hit found
 				ht.tid = h0->tid;
 				/* Stamp is_alt from the contig: mb_matesw_align memset(h,0) cleared

@@ -289,6 +289,7 @@ l2b_t *l2b_import(const char *fn, uint64_t seed)
 	kseq_t *ks;
 	l2b_t *l2b;
 	uint64_t rng = seed;
+	const char *malformed = 0;
 
 	fp = mb_gz_open(fn);
 	if (fp == 0) {
@@ -298,18 +299,34 @@ l2b_t *l2b_import(const char *fn, uint64_t seed)
 	fp->strict = 1;
 	ks = kseq_init(fp);
 	l2b = kom_calloc(l2b_t, 1);
-	while (kseq_read(ks) >= 0) {
+	for (;;) {
+		ssize_t ret;
+		int c = ks->last_char; // the first character of the next header; 0 at the start and after a record with a '+' line
+		if (c == 0) // then find it as kseq_read() would, which doesn't tell which one it found
+			while ((c = ks_getc(ks->f)) != -1 && c != '>' && c != '@') {}
+		if (c == -1) break;
+		ks->last_char = c;
+		if ((ret = kseq_read(ks)) == -1) break;
+		// kseq_read() takes the lines after a '+' line for quality in a FASTA record too, and would lose those bases
+		if (c == '>' && (ret < 0 || ks->last_char == 0)) malformed = "'+' line in a FASTA record";
+		else if (ret < 0) malformed = "quality is missing or not as long as the sequence";
+		if (malformed) break;
 		l2b_format_seq(ks->seq.l, ks->seq.s, &rng);
 		l2b_add_seq(l2b, ks->seq.l, ks->seq.s, ks->name.s, ks->comment.l? ks->comment.s : 0, &rng);
 	}
-	while (mb_gz_read(fp, ks->f->buf, ks->f->bufsize) > 0) {} // kseq_read() also stops at a malformed record; find any error after it
-	kseq_destroy(ks);
-	if (fp->err) { // l2b holds what came before the error
-		if (kom_verbose >= 1) fprintf(stderr, "ERROR: failed to read file: %s\n", fp->err); // err has the file name
+	while (mb_gz_read(fp, ks->f->buf, ks->f->bufsize) > 0) {} // after a malformed record, find any read error in the rest: it comes first
+	if (fp->err || malformed) { // l2b holds what came before the error
+		if (kom_verbose >= 1) {
+			if (fp->err) fprintf(stderr, "ERROR: failed to read file: %s\n", fp->err); // err has the file name
+			else if (ks->name.l == 0) fprintf(stderr, "ERROR: failed to read file: %s: malformed record %ld: %s\n", fp->fn, (long)l2b->n_ctg + 1, malformed);
+			else fprintf(stderr, "ERROR: failed to read file: %s: malformed record %ld, '%s': %s\n", fp->fn, (long)l2b->n_ctg + 1, ks->name.s, malformed);
+		}
+		kseq_destroy(ks);
 		mb_gz_close(fp);
 		l2b_destroy_uncollated(l2b);
 		return 0;
 	}
+	kseq_destroy(ks);
 	mb_gz_close(fp);
 	l2b_collate_str(l2b);
 	if (l2b->n_ctg && l2b->cat_name == 0) {

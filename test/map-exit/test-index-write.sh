@@ -129,20 +129,19 @@ for opt in "" --meth -l "-l --meth"; do
 	esac
 	name="index $opt"
 
-	# .l2b can't be opened. The old one, put back afterwards, is what an unwritable file leaves.
-	old_index
-	rm "$IDX.l2b"; mkdir "$IDX.l2b"
-	run "$MINIBWA" index $opt "$TMPD/b.fa" "$IDX"
-	reported "$name, open" "$IDX.l2b"
-	emptied "$name, open" $new_bwt
-	rmdir "$IDX.l2b"; cp "$TMPD/good/ref.l2b" "$IDX.l2b"
-	case $opt in
-	-l*) # the pac data goes to .l2b before anything else is written
-		for ext in mbw mbw.fp meth.mbw; do
-			cmp -s "$TMPD/good/ref.$ext" "$IDX.$ext" || fail "$name, open: changed .$ext"
-		done;;
-	*) not_mapped "$name, open" "$meth";;
-	esac
+	# If a file can't be opened, the run stops before it changes the others. test-index-rebuild.sh has more cases.
+	for ext in l2b meth.mbw; do
+		[ "$ext $meth" != "meth.mbw " ] || continue
+		old_index
+		rm "$IDX.$ext"; mkdir "$IDX.$ext"
+		run "$MINIBWA" index $opt "$TMPD/b.fa" "$IDX"
+		reported "$name, open .$ext" "$IDX.$ext"
+		emptied "$name, open .$ext"
+		rmdir "$IDX.$ext"
+		for ext2 in l2b mbw mbw.fp meth.mbw; do
+			[ $ext2 = $ext ] || cmp -s "$TMPD/good/ref.$ext2" "$IDX.$ext2" || fail "$name, open .$ext: changed .$ext2"
+		done
+	done
 
 	# The BWT files fit within the limit, .l2b does not.
 	old_index
@@ -168,20 +167,6 @@ for opt in -l "-l --meth"; do
 	limited 1 "$MINIBWA" index $opt "$TMPD/a.fa" "$IDX"
 	reported "index $opt, write pac" "$IDX.l2b"
 	not_mapped "index $opt, write pac" ""
-done
-
-# A file written after .mbw can't be opened, so the run never gets to .l2b and the old one stays.
-for ext in mbw.fp meth.mbw; do
-	old_index
-	rm "$IDX.$ext"; mkdir "$IDX.$ext"
-	run "$MINIBWA" index --meth "$TMPD/b.fa" "$IDX"
-	case $ext in
-	mbw.fp) reported "index --meth, open .$ext" "$IDX.$ext";;
-	*) [ $rc -eq 1 ] || fail "index --meth, open .$ext: exit $rc, expected 1";; # mb_bwt_save() prints nothing if it can't open the file
-	esac
-	emptied "index --meth, open .$ext" mbw
-	cmp -s "$TMPD/good/ref.l2b" "$IDX.l2b" || fail "index --meth, open .$ext: changed .l2b"
-	not_mapped "index --meth, open .$ext" ""
 done
 
 # A reused .mbw was not written by the failed run, so it must stay.

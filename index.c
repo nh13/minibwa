@@ -33,23 +33,6 @@ static int mb_check_idx_len(const l2b_t *l2b, int is_meth)
 	return 0;
 }
 
-static inline uint8_t l2b_c2t(uint8_t b) { return b == 1? 3 : b; } // C(1) -> T(3)
-static inline uint8_t l2b_g2a(uint8_t b) { return b == 2? 0 : b; } // G(2) -> A(0)
-
-// Base at position `in` of the (possibly meth-converted) concatenated reference.
-// Non-meth: forward copy then its reverse complement. Meth: c2t_f, g2a_f, g2a_r,
-// c2t_r. Shared by the parallel seq fill and the parallel BWT inversion so the
-// two stay byte-for-byte consistent with the previous serial fill.
-static inline uint8_t l2b_seqbase(const l2b_t *l2b, int is_meth, int both_strand, int64_t n_fwd, int64_t in)
-{
-	if (!is_meth)
-		return (both_strand && in >= n_fwd)? 3 - l2b_get0(l2b, 2*n_fwd - 1 - in) : l2b_get0(l2b, in);
-	if (in < n_fwd)        return l2b_c2t(l2b_get0(l2b, in));                    // c2t forward
-	else if (in < 2*n_fwd) return l2b_g2a(l2b_get0(l2b, in - n_fwd));            // g2a forward
-	else if (in < 3*n_fwd) return 3 - l2b_g2a(l2b_get0(l2b, 3*n_fwd - 1 - in));  // g2a reverse
-	else                   return 3 - l2b_c2t(l2b_get0(l2b, 4*n_fwd - 1 - in));  // c2t reverse
-}
-
 // Build the FM-index from the libsais suffix array, parallelised across threads
 // when compiled with -DLIBSAIS_OPENMP (no-op otherwise). Pipeline: parallel seq
 // fill -> libsais -> free seq -> fused SSA sampling + BWT inversion (reads bases
@@ -469,6 +452,47 @@ static int mb_fp_matches(const char *fn, uint64_t seq_len, uint64_t hash)
 	return ok && stored_len == seq_len && stored_hash == hash;
 }
 
+// Decide what index without --meth does with the .meth.mbw of an earlier run: returns 0 to keep it, or
+// the reason to remove it. It is kept only if the old .l2b holds the same reference as l2b, the one being
+// indexed, and the two pass mb_meth_bwt_matches(). That check alone can miss references that are nearly
+// the same. So a file that does go with l2b is removed too if the old .l2b is gone or of another
+// reference: making it again costs one run, and keeping a wrong one means wrong mapping without a
+// message. Call this before .l2b is overwritten.
+static const char *mb_meth_stale_reason(const char *fn_meth_bwt, const char *fn_l2b, const l2b_t *l2b)
+{
+	mb_bwt_t *bwt;
+	l2b_t *old;
+	const char *reason = 0;
+	if (access(fn_meth_bwt, F_OK) != 0) return 0;
+	bwt = mb_bwt_load_mmap(fn_meth_bwt, 0);
+	if (bwt == 0) { // map refuses it as well
+		fprintf(stderr, "WARNING: cannot read \"%s\", which is left as it is; to replace it, use --meth\n", fn_meth_bwt);
+		return 0;
+	}
+	old = l2b_load(fn_l2b);
+	if (old == 0)
+		reason = "the old .l2b file is missing or unreadable, so it may be of another reference";
+	else if (old->tot_len != l2b->tot_len || memcmp(old->pac, l2b->pac, l2b->n_pac * 8) != 0)
+		reason = "the old .l2b file is of another reference, so it may be too";
+	else if (!mb_meth_bwt_matches(l2b, bwt, 1<<20))
+		reason = "it does not match the reference";
+	if (old) l2b_destroy(old);
+	mb_bwt_destroy(bwt);
+	return reason;
+}
+
+// Call this before anything of the old index is changed or removed. Returns 0 on success. On failure the
+// caller must stop, and the old index is still whole.
+static int mb_remove_stale_meth(const char *fn_meth_bwt, const char *reason)
+{
+	if (unlink(fn_meth_bwt) != 0) {
+		fprintf(stderr, "ERROR: cannot remove \"%s\" (%s): %s\n", fn_meth_bwt, reason, strerror(errno));
+		return -1;
+	}
+	fprintf(stderr, "WARNING: removed \"%s\": %s; to make a new one, use --meth\n", fn_meth_bwt, reason);
+	return 0;
+}
+
 // Remove every <prefix>.sa.u<N> sidecar (N in [0,32), the range index accepts).
 // Called only on a detected reference change: those sidecars were built against
 // the old BWT and must not be paired with the rebuilt one. Returns 0 on success;
@@ -497,6 +521,7 @@ int main_index(int argc, char *argv[])
 	int sa_bits[8] = {3}, n_sa_bits = 0; // sa_bits[0] carries the -u default until a -u arg overrides it; single source for both --help and the build
 	int64_t block_size = 10000000;
 	uint64_t seed = 11;
+	const char *stale_meth = 0; // set if the old .meth.mbw is to be removed, to the reason
 	// fn_l2b/fn_bwt/fn_meth_bwt/fn_fp/l2b/bwt/side are hoisted to function scope (rather
 	// than declared where first assigned) so the single `cleanup:` label below can unwind
 	// whichever of them are live regardless of which branch/save call failed.
@@ -547,10 +572,8 @@ int main_index(int argc, char *argv[])
 	strcat(strcpy(fn_bwt, prefix), ".mbw");
 	fn_fp = kom_calloc(char, strlen(prefix) + 10);
 	strcat(strcpy(fn_fp, prefix), ".mbw.fp");
-	if (is_meth) {
-		fn_meth_bwt = kom_calloc(char, strlen(prefix) + 10);
-		strcat(strcpy(fn_meth_bwt, prefix), ".meth.mbw");
-	}
+	fn_meth_bwt = kom_calloc(char, strlen(prefix) + 10);
+	strcat(strcpy(fn_meth_bwt, prefix), ".meth.mbw");
 
 	l2b = l2b_import(argv[o.ind], seed);
 	kom_assert(l2b, "failed to read the genome FASTA.");
@@ -559,8 +582,16 @@ int main_index(int argc, char *argv[])
 		free(fn_meth_bwt); free(fn_bwt); free(fn_l2b);
 		return 1;
 	}
+	if (!is_meth) stale_meth = mb_meth_stale_reason(fn_meth_bwt, fn_l2b, l2b); // with --meth, it is rewritten
 	if (low_mem) {
 #ifdef USE_GPL
+		// .l2b is overwritten after this, so that the old index still works if a step here fails
+		if (stale_meth && mb_remove_stale_meth(fn_meth_bwt, stale_meth) != 0) { rc = 1; goto cleanup; }
+		if (is_meth) { // empty the old one, or a failure before it is rewritten would leave it beside the new .l2b
+			FILE *fp = fopen(fn_meth_bwt, "wb");
+			if (fp == 0) { fprintf(stderr, "ERROR: cannot open \"%s\" for writing: %s\n", fn_meth_bwt, strerror(errno)); rc = 1; goto cleanup; }
+			fclose(fp);
+		}
 		l2b_save_pac(fn_l2b, l2b, 1);
 		mb_bwtgen(fn_l2b, fn_bwt, block_size);
 		l2b_save(fn_l2b, l2b);
@@ -601,6 +632,7 @@ int main_index(int argc, char *argv[])
 		// guards against (a new .l2b silently paired with a stale BWT).
 		have_mbw = (access(fn_bwt, R_OK) == 0);
 		reused = have_mbw && mb_fp_matches(fn_fp, l2b->tot_len, cur_hash);
+		if (stale_meth && mb_remove_stale_meth(fn_meth_bwt, stale_meth) != 0) { rc = 1; goto cleanup; } // before the sidecars go
 		if (have_mbw && !reused)
 			fprintf(stderr, "WARNING: \"%s\" exists but its fingerprint is missing, unreadable, or "
 				"doesn't match the current reference; rebuilding the BWT from scratch\n", fn_bwt);

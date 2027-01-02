@@ -106,7 +106,25 @@ caps it). Minibwa needs to be compiled with OpenMP to enable this option.
 Generate an index for aligning bisulfite sequencing reads. Minibwa will
 additionally generate
 .IR idxPrefix .meth.mbw
-which combines C-to-T and G-to-A converted reference genomes.
+which combines C-to-T and G-to-A converted reference genomes. Without this option,
+.B index
+removes an existing
+.IR idxPrefix .meth.mbw
+unless the existing
+.IR idxPrefix .l2b
+holds the same reference and the two files match.
+It leaves a file that it cannot read, which
+.B map
+refuses too.
+.B map --meth
+refuses a pair that does not match, but it checks only a sample: it can miss
+references that differ in very few positions, and it checks nothing but the
+length if
+.B -u
+is so large that the suffix array has fewer than two samples. To repair an index
+that may be mixed, run
+.B index --meth
+again.
 
 .SH THE MAP COMMAND
 .SS Summary

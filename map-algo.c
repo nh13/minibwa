@@ -41,6 +41,46 @@ static int mb_idx_len_check(const char *prefix, const l2b_t *l2b, int32_t is_met
 	return 0;
 }
 
+// Returns 0 if the BWT of a .meth.mbw can't have been built from l2b. Each
+// sampled SA entry says where in the converted reference the suffix of that rank
+// starts, and the C array says which base such a suffix starts with, so a
+// matching pair always passes, whichever minibwa built it. For an unrelated
+// reference of the same length, about a third of the entries would agree. Up to
+// n_probe entries, spread evenly, are checked.
+//
+// Passing is not proof of a match: references that differ in a fraction f of
+// their positions are missed with a probability of about exp(-0.6*f*n_probe).
+// With an SA so sparse that it has one entry (4*tot_len < 2^sa_bit), only the
+// length is checked, and with a few entries the check is weak.
+int mb_meth_bwt_matches(const l2b_t *l2b, const mb_bwt_t *bwt, uint64_t n_probe)
+{
+	uint64_t i, n;
+	if (bwt->seq_len != l2b->tot_len * 4) return 0;
+	if (bwt->sa == 0 || bwt->n_sa < 2) return 1;
+	n = bwt->n_sa - 1 < n_probe? bwt->n_sa - 1 : n_probe;
+	for (i = 0; i < n; ++i) {
+		uint64_t j = 1 + (bwt->n_sa - 1) * i / n; // sa[0] is for the sentinel and holds no position
+		uint64_t k = j << bwt->sa_bit, x = bwt->sa[j];
+		uint8_t c;
+		if (x >= bwt->seq_len) return 0;
+		c = l2b_seqbase(l2b, 1, 1, l2b->tot_len, x);
+		if (k <= bwt->L2[c] || k > bwt->L2[c+1]) return 0; // ranks are off by one for the sentinel
+	}
+	return 1;
+}
+
+// An older minibwa index without --meth, or one that failed, can leave the
+// .meth.mbw of another reference beside the .l2b. With --mmap, each probe can
+// cost two page faults, so there are fewer of them.
+static int mb_idx_meth_check(const char *prefix, const l2b_t *l2b, const mb_bwt_t *bwt)
+{
+	if (mb_meth_bwt_matches(l2b, bwt, bwt->mmap? 4096 : 65536)) return 1;
+	if (kom_verbose >= 1)
+		fprintf(stderr, "[ERROR] '%s.meth.mbw' does not match '%s.l2b' and may have been made from another reference; "
+				"run 'minibwa index --meth <ref.fa> %s'\n", prefix, prefix, prefix);
+	return 0;
+}
+
 mb_idx_t *mb_idx_load(const char *prefix, int32_t is_meth)
 {
 	char *buf;
@@ -58,6 +98,7 @@ mb_idx_t *mb_idx_load(const char *prefix, int32_t is_meth)
 	if (is_meth) strcat(strcpy(buf, prefix), ".meth.mbw");
 	else strcat(strcpy(buf, prefix), ".mbw");
 	bwt = mb_bwt_load(buf);
+	if (bwt && is_meth && !mb_idx_meth_check(prefix, l2b, bwt)) { mb_bwt_destroy(bwt); bwt = 0; }
 	if (bwt == 0) {
 		l2b_destroy(l2b);
 		goto end_idx_load;
@@ -87,6 +128,7 @@ mb_idx_t *mb_idx_load_mmap(const char *prefix, int32_t is_meth, int preload)
 	if (is_meth) strcat(strcpy(buf, prefix), ".meth.mbw");
 	else strcat(strcpy(buf, prefix), ".mbw");
 	bwt = mb_bwt_load_mmap(buf, preload);
+	if (bwt && is_meth && !mb_idx_meth_check(prefix, l2b, bwt)) { mb_bwt_destroy(bwt); bwt = 0; }
 	if (bwt == 0) {
 		l2b_destroy(l2b);
 		goto end_idx_load_mmap;
@@ -202,6 +244,7 @@ mb_idx_t *mb_idx_load_regime(const char *prefix, const mb_regime_t *rg, int use_
 		bwt = mb_bwt_load_nosa(buf);
 		if (bwt && mb_bwt_load_sa(bwt, rg->sa_path) != 0) { mb_bwt_destroy(bwt); bwt = 0; }
 	}
+	if (bwt && rg->is_meth && !mb_idx_meth_check(prefix, l2b, bwt)) { mb_bwt_destroy(bwt); bwt = 0; }
 	free(buf);
 	if (!bwt) { l2b_destroy(l2b); return 0; }
 	mb_bwt_cache(bwt, 10); // TODO: don't hard code this

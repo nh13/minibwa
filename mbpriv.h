@@ -149,6 +149,7 @@ void mb_filter_hits(const mb_opt_t *opt, int qlen, int *n_regs, mb_hit_t *regs);
 int mb_squeeze_a(void *km, int n_regs, mb_hit_t *regs, mb_anchor_t *a);
 void mb_split_hit(mb_hit_t *r, mb_hit_t *r2, int n, int qlen, mb_anchor_t *a, const l2b_t *l2b);
 void mb_set_mapq(void *km, int32_t qlen, int n_regs, mb_hit_t *regs, int min_chain_sc, int match_sc, int is_sr, int max_sr_len);
+int mb_meth_bwt_matches(const l2b_t *l2b, const mb_bwt_t *bwt, uint64_t n_probe);
 
 mb_hit_t *mb_map_sai(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, const char *seq, l2b_meth_t mt, mb_sai_v *u, int32_t *n_hit_, mb_tbuf_t *b, const char *qname);
 
@@ -172,6 +173,24 @@ void radix_sort_mb128x_b4(mb128_t *st, mb128_t *en); // 4-byte key: int32 chain 
 static inline int mb_idx_len_ok(uint64_t tot_len, int is_meth)
 {
 	return tot_len < (1ULL << MB_COORD_BITS) / (is_meth? 4 : 2);
+}
+
+static inline uint8_t l2b_c2t(uint8_t b) { return b == 1? 3 : b; } // C(1) -> T(3)
+static inline uint8_t l2b_g2a(uint8_t b) { return b == 2? 0 : b; } // G(2) -> A(0)
+
+// Base at position `in` of the (possibly meth-converted) concatenated reference.
+// Non-meth: forward copy then its reverse complement. Meth: c2t_f, g2a_f, g2a_r,
+// c2t_r. Shared by the parallel seq fill and the parallel BWT inversion, so the
+// two stay byte-for-byte consistent with the previous serial fill, and by the
+// check of a loaded .meth.mbw.
+static inline uint8_t l2b_seqbase(const l2b_t *l2b, int is_meth, int both_strand, int64_t n_fwd, int64_t in)
+{
+	if (!is_meth)
+		return (both_strand && in >= n_fwd)? 3 - l2b_get0(l2b, 2*n_fwd - 1 - in) : l2b_get0(l2b, in);
+	if (in < n_fwd)        return l2b_c2t(l2b_get0(l2b, in));                    // c2t forward
+	else if (in < 2*n_fwd) return l2b_g2a(l2b_get0(l2b, in - n_fwd));            // g2a forward
+	else if (in < 3*n_fwd) return 3 - l2b_g2a(l2b_get0(l2b, 3*n_fwd - 1 - in));  // g2a reverse
+	else                   return 3 - l2b_c2t(l2b_get0(l2b, 4*n_fwd - 1 - in));  // c2t reverse
 }
 
 // in cs.c

@@ -1,33 +1,65 @@
 
 <!-- DISTRO:BEGIN -->
+> ⚡ **Benchmark numbers are hidden pending re-measurement** — the distribution's feature set has changed since they were last measured (2026-09-06).
+
 > **This is a downstream build of [lh3/minibwa](https://github.com/lh3/minibwa).**
 > It carries changes upstream declined, plus a few not yet offered. Upstream remains the source
 > of truth for everything else.
 >
 > **Install from a release tag, not from a branch.** Tags such as `v0.6-nh13.1` are immutable;
-> the `dist` branch is rebuilt and force-pushed on every upstream change and will rewind under
-> you. `minibwa version` reports the downstream version, and it appears in the `@PG VN:` tag of
-> every SAM file this build writes, so output is always traceable to the build that produced it.
+> the `dist` branch is rebuilt and force-pushed whenever upstream or a feature changes, and will
+> rewind under you. `minibwa version` reports the downstream version, and it appears in the
+> `@PG VN:` tag of every SAM file this build writes, so output is always traceable to the build
+> that produced it.
 >
 > Bug reports for anything in the table below belong here, not upstream.
 > Changes investigated and deliberately not shipped are in [`GRAVEYARD.md`](GRAVEYARD.md).
 
 | feature | upstream | status | output | summary |
 |---|---|---|---|---|
-| `ops-distro` | — | unsubmitted | identical | distribution manifest, assembly engine and workflows |
-| `cli-exit-status` | [lh3/minibwa#67](https://github.com/lh3/minibwa/pull/67) | open | identical | return the subcommand exit status from main() instead of always 0 |
+| `ops-distro` | — | unsubmitted | identical | the settings, tooling and workflows that build this distribution |
 | `ll-affine-reassoc` | [lh3/minibwa#37](https://github.com/lh3/minibwa/pull/37) | rejected | identical | reassociate the affine-gap recurrence in ksw2_ll for arm64 |
+| `ll-avx2` | — | unsubmitted | identical | 32-lane AVX2 ksw_ll_u8 for mate rescue, selected at run time on x86 CPUs with AVX2 (1.17-1.19x rescue kernel at 150-250 bp); x86-only, so arm64 is unchanged |
 | `ksw2-extension-kernels` | [lh3/minibwa#64](https://github.com/lh3/minibwa/pull/64) | open | identical | shuffle-LUT prepass, one-vext rail shift, 16-wide exact-max and NEON BIT direction bytes in ksw2_extd2/extz2; +11% HiFi and +10% ONT on arm64, +7% on x86 |
 | `single-copy-parser` | — | unsubmitted | identical | read FASTQ records with a single copy instead of two; 0.67-1.24 pp whole-stack ladder increment |
 | `index-threads-v2` | — | unsubmitted | identical | parallelize the SA-to-BWT pipeline (OpenMP, gated on the existing LIBSAIS_OPENMP probe) |
 | `extd2-avx512` | [lh3/minibwa#20](https://github.com/lh3/minibwa/pull/20) | open | identical | AVX2/AVX-512 ksw_extd2 with runtime dispatch; pays on HiFi/ONT |
+| `radix-key-width` | — | unsubmitted | identical | right-size klib radix key widths -- 5-byte genome-coordinate and 4-byte int32 chain-score sorts; byte-identical, 1.5-4.9x per-sort but <~1% of map CPU |
+| `radix-skip-digit` | — | unsubmitted | identical | klib radix sort skips levels where every key shares the digit |
 | `inline-appenders` | [lh3/minibwa#32](https://github.com/lh3/minibwa/pull/32) | rejected | identical | format SAM/PAF records with inline appenders; with parallel-encode worth +3.7 pp at the default -K on wgs-1M but ~0 above ~10M pairs (input-size dependent, see notes) |
 | `parallel-encode` | [lh3/minibwa#33](https://github.com/lh3/minibwa/pull/33) | open | identical | format SAM/PAF in the mapping step instead of the output thread; relocates work rather than removing it, so it pays only on inputs small enough to be starvation-bound |
 | `meth-cleanups` | [lh3/minibwa#19](https://github.com/lh3/minibwa/pull/19) | rejected | identical | a --meth CI test; documents the mb_align1_inv strand flip and b_ts (comments only) |
 | `meth-sam-tags` | [lh3/minibwa#15](https://github.com/lh3/minibwa/pull/15) | open | conditional | emit Bismark-compatible XR/XG/XM tags |
 | `soft-clip-penalty` | [lh3/minibwa#13](https://github.com/lh3/minibwa/pull/13) | rejected | conditional | 5'/3' soft-clip penalty (-L) |
 | `submem-ablation` | [lh3/minibwa#12](https://github.com/lh3/minibwa/pull/12) | rejected | conditional | expose --max-sub-occ and --min-sub-occ ablation flags |
+| `sa-default-u3` | — | unsubmitted | identical | default the SA sample rate to 1/8 (-u 3); the mapping phase is ~12% faster on hg38 for ~+3 GB RAM, all native densities byte-identical |
+| `sa-regime-picker` | — | unsubmitted | identical | --index-regime picker with auto speed/memory selection over byte-identical native SA densities (--index-mem, --list-regimes) |
+| `cp-occ-backend` | — | unsubmitted | conditional | compile-optional cp_occ (bwa-mem2/mem3 FM-index) seeding backend (make B2=1); ~5-12% faster at matched density, differs from native for ~0.05% of reads (MAPQ-0 multimappers) |
+| `sa-batch-128` | — | unsubmitted | identical | raise the SA-lookup batch depth in mb_anchor 20 -> 128 so more SA walks overlap; +1.9% WGS / +3.9% HiFi on arm64, +0.5% on x86 AVX2 |
+| `popcount-rank` | — | unsubmitted | identical | count BWT occurrences with popcount instead of the byte-count table |
+| `exact-run-score` | — | unsubmitted | identical | score runs of exact matches in one step in mb_update_extra() when there is no log_gap and the diagonal is uniform and non-negative, finding the end of a run 8 bases at a time |
+| `hit-prefetch` | — | unsubmitted | identical | prefetch the reference window of short-read hits before mb_align1() extracts it |
+| `rescue-kmer-once` | — | unsubmitted | identical | build the mate-rescue 7-mer tables once per mate and strand instead of once per rescue window |
+| `rescue-kmer-bound` | — | unsubmitted | identical | skip mate-rescue windows whose 7-mer hits rule out a rescue score, before ksw_ll runs; the hits are counted in the same pass over the window as those of the ungapped check (that pass: 1.4% less CPU time on short-read pairs) |
+| `log-gap-polarity` | — | unsubmitted | conditional | score the inverted segment of a long read with log gaps, as mb_align1() does, and drop an INV hit covered by a regular hit on the same strand |
+| `mate-rescue-log-gap` | — | unsubmitted | conditional | use the rescued read's mode for maximum-segment gap rescoring, matching regular alignment |
+| `l2b-bucket` | — | unsubmitted | identical | narrow contig and ambiguity lookups with an in-memory 1Mb bucket index; the saved reference format is unchanged |
+| `l2b-decode` | — | unsubmitted | identical | decode four packed reference bases per lookup through a 256-entry table, preserving scalar handling of unaligned ends and ambiguity masking |
+| `l2b-trailing-ambi` | [lh3/minibwa#85](https://github.com/lh3/minibwa/pull/85) | open | conditional | record ambiguous and soft-mask runs through contig ends; rebuild existing .l2b indexes to correct their intervals |
 | `alt-liftgroup` | — | unsubmitted | conditional | ALT-aware mapping via post-extension liftover groups |
+| `sam-pos-64bit` | — | unsubmitted | conditional | print SAM positions past 2^31 in full instead of truncated to 32 bits; TLEN is 0 if it does not fit |
+| `map-exit-code` | — | unsubmitted | identical | map and mem exit 1 instead of 0 when a read or write fails, and a bad read path no longer overwrites the -o file |
+| `soft-clip-penalty-rescue` | — | unsubmitted | conditional | apply the 5'/3' soft-clip penalty (-L) to mates placed by mate rescue |
+| `map-scoring` | — | unsubmitted | conditional | reject map scores that crash ksw2 or overflow its 8-bit lanes, and order the -O/-E pairs so that alignments are optimal |
+| `extd2-thread-scratch` | — | unsubmitted | identical | reuse the 128-bit ksw_extd2 kernel's working memory across calls on each thread instead of allocating it every call (on x86, the AVX2/AVX-512 gap-fill kernels still allocate); about 1-2% faster on short reads and 0.5-1% on long reads |
+| `extd2-max-on-demand` | — | unsubmitted | identical | in ksw_extd2's exact-maximum mode, find the position of an anti-diagonal's maximum only when the maximum rises or the Z-drop test could pass |
+| `max-occ-range` | — | unsubmitted | conditional | reject a -c (max seed occurrences) that is out of range or not a number; a negative one could corrupt memory while mapping |
+| `chaining-cleanups` | — | unsubmitted | identical | backtrack chains once instead of twice, copy anchors once instead of three times, and stop computing chain peak scores that nothing reads; 0.3-0.5% less wall time on HG002 WGS, HiFi and ONT reads |
+| `never-purge` | — | unsubmitted | identical | map and mem keep freed memory for the next batch instead of returning it to the OS; 0.6% less wall time on WGS and 1.1% on HiFi reads (M3 Ultra); set MIMALLOC_PURGE_DELAY=1000 for the old behaviour |
+| `early-first-batch` | — | unsubmitted | conditional | read the first batch while the index loads, and start -x lr and other single-end modes with small batches (about 5% less time for 1M short-read pairs or 11x 10k HiFi reads); in a single input file, a malformed record at the start of a batch no longer ends the input |
+| `ll-neon` | — | unsubmitted | identical | faster ksw_ll for mate rescue on arm64 (1.53-1.77x rescue kernel when most windows don't match, 1.28-1.47x when all do; about 3% less wall time on 150 bp WGS; M3 Ultra, Apple clang); the 16-bit loop also serves the inversion checks in align.c; arm64-only, so the code for x86 is unchanged |
+| `extd2-early-stop` | — | unsubmitted | identical | stop a dual-gap extension once no later cell can raise the maximum or reach the read end with a better score |
+| `zlib-ng` | — | unsubmitted | identical | optional `make ZLIBNG=<prefix>` to link zlib-ng instead of the system's zlib, for faster gzip input; lh3/minibwa#28 measured 7% less wall time at -t 96 and none at -t 32 or below, on upstream without single-copy-parser |
 <!-- DISTRO:END -->
 
 [![GitHub Downloads](https://img.shields.io/github/downloads/lh3/minibwa/total.svg?style=social&logo=github&label=Download)](https://github.com/lh3/minibwa/releases)

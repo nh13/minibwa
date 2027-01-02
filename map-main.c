@@ -8,16 +8,16 @@
 #include <string.h>
 #include <pthread.h>
 #include <sys/stat.h>
-#include <zlib.h>
 #include "kommon.h"
 #include "mbpriv.h"
 #include "bseq.h"
 #include "kalloc.h"
 #include "kthread.h"
 #include "ketopt.h"
+#include "gzin.h"
 #include "kseq.h"
 #include "regime.h"
-KSTREAM_INIT(gzFile, gzread, 0x10000)
+KSTREAM_INIT(mb_gz_t*, mb_gz_read_ks, 0x10000)
 
 #define MB_MAX_PEN_CLIP 32767 // upper bound for -L
 
@@ -433,30 +433,42 @@ static int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, mb_input_t 
  * Arbitrary header *
  ********************/
 
-static void mb_insert_hdr(kstring_t *out, const char *str)
+// Parse -H, shared by `map` and `mem`: set out to the line in str, or to the header lines of the file it names. The last
+// -H wins, but each file must be readable. Return -1 after printing an error if it isn't.
+static int mb_insert_hdr(kstring_t *out, const char *str)
 {
+	int ret = 0;
 	out->l = 0;
 	if (str[0] == '@' && strlen(str) > 4) {
 		char *dup;
 		dup = mb_escape(kom_strdup(str));
 		kom_sprintf_lite(out, "%s\n", dup);
 		free(dup);
-	} else if (str[0] != '@') {
+	} else if (str[0] != '@' && str[0] != '\0') {
 		int dret;
 		kstring_t tmp = {0,0,0};
-		gzFile fp;
+		mb_gz_t *fp;
 		kstream_t *ks;
-		fp = gzopen(str, "r");
-		if (fp == 0) return;
-		gzbuffer(fp, KOM_GZ_BUFSIZE);
+		fp = mb_gz_open(strcmp(str, "-")? str : "./-"); // here "-" is a file name; the reads may be on stdin
+		if (fp == 0) {
+			if (kom_verbose >= 1) fprintf(stderr, "ERROR: failed to open file '%s': %s\n", str, strerror(errno));
+			return -1;
+		}
+		free(fp->fn), fp->fn = kom_strdup(str); // for the error message
+		fp->strict = 1; // nothing else would show that lines are missing
 		ks = ks_init(fp);
 		while (ks_getuntil(ks, KS_SEP_LINE, &tmp, &dret) >= 0)
 			if (tmp.s[0] == '@' && tmp.l > 4 && tmp.s[3] == '\t')
 				kom_sprintf_lite(out, "%s\n", tmp.s);
 		free(tmp.s);
 		ks_destroy(ks);
-		gzclose(fp);
+		if (fp->err) {
+			if (kom_verbose >= 1) fprintf(stderr, "ERROR: failed to read file: %s\n", fp->err); // err has the file name
+			ret = -1;
+		}
+		mb_gz_close(fp);
 	}
+	return ret;
 }
 
 /*******
@@ -855,7 +867,7 @@ int main_map(int argc, char *argv[])
 		else if (c == 'o') fn_out = o.arg;
 		else if (c == 't') mo.n_thread = atoi(o.arg);
 		else if (c == 'R') rg_line = o.arg;
-		else if (c == 'H') mb_insert_hdr(&hdr_ins, o.arg);
+		else if (c == 'H') { if (mb_insert_hdr(&hdr_ins, o.arg) < 0) return 1; }
 		else if (c == 'I') set_ins_size(&mo, o.arg);
 		else if (c == 301) { // --kalloc
 			yes_or_no(&mo, MB_F_NO_KALLOC, o.longidx, o.arg, 0);
@@ -1231,7 +1243,7 @@ int main_mem(int argc, char *argv[])
 		else if (c == 'h') mo.xa_max = atoi(o.arg);
 		else if (c == 'z') mo.out_s = atof(o.arg);
 		else if (c == 'R') rg_line = o.arg;
-		else if (c == 'H') mb_insert_hdr(&hdr_ins, o.arg);
+		else if (c == 'H') { if (mb_insert_hdr(&hdr_ins, o.arg) < 0) return 1; }
 		else if (c == 'o') fn_out = o.arg;
 		else if (c == '5') mo.flag |= MB_F_PRIMARY5;
 		else if (c == 'v') kom_verbose = atoi(o.arg);

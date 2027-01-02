@@ -50,11 +50,6 @@ def git(
     return subprocess.CompletedProcess(result.args, result.returncode, out, err)
 
 
-def git_ok(repo: Path, *args: str) -> bool:
-    """True when `git *args` exits zero."""
-    return git(repo, *args, check=False).returncode == 0
-
-
 def stdout(repo: Path, *args: str) -> str:
     """Stripped stdout of a successful git command."""
     return git(repo, *args).stdout.strip()

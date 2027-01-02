@@ -251,11 +251,11 @@ def run_gates(
     """Run every gate implied by the manifest.
 
     The comparisons cover all `identical` features and the NEGATIVE case of every
-    `conditional` feature at once: with no feature flag set and a reference
-    carrying no ALT contigs, none of them may alter a single record -- under any
-    of the upstream invocations in `_MODES`, not merely the default one.
+    `conditional` feature at once: with no feature flag set and only short reads, none
+    of them may alter a single record -- under any of the upstream invocations in
+    `_MODES`, not merely the default one.
 
-    The POSITIVE case of a conditional feature (`--meth`, `-L`, an ALT index) changes
+    The POSITIVE case of a conditional feature (`--meth`, `-L`, `--alt`) changes
     output on purpose, so only that feature's own suites, run from `repo`, cover it.
     """
     results: list[GateResult] = []

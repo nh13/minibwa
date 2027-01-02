@@ -9,6 +9,7 @@ Validation is strict: a file that loads needs no further checks downstream.
 
 from __future__ import annotations
 
+import re
 import tomllib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -20,6 +21,13 @@ WITHDRAWN_FILE = f"{PACKAGE}/withdrawn.toml"
 
 VALID_STATUSES = frozenset({"unsubmitted", "open", "rejected"})
 VALID_OUTPUTS = frozenset({"identical", "conditional", "changes-output"})
+VALID_KINDS = frozenset({"speed", "fix", "option", "tooling"})
+# Why the output of a `conditional` feature differs from stock's:
+#   default      ordinary use, with no option of this distribution
+#   stock-error  stock mishandles that case: a wrong number, lost reads or a crash
+#   new-option   someone passed an option that only this distribution has
+VALID_TRIGGERS = frozenset({"default", "stock-error", "new-option"})
+MAX_TITLE = 80
 
 
 class ManifestError(ValueError):
@@ -49,16 +57,33 @@ class Feature:
     tests: tuple[str, ...] = ()
     # False for work that upstream should never be offered, such as this tooling.
     upstreamable: bool = True
+    # What FEATURES.md needs to sort and describe the feature. `title` and `kind` come
+    # together, and a `conditional` feature with them needs `trigger` too.
+    title: str | None = None
+    kind: str | None = None
+    trigger: str | None = None
+    # Command-line options the feature adds.
+    options: tuple[str, ...] = ()
+    # How to get stock's output or behaviour back, if there is a way.
+    restore: str | None = None
+    # What differs apart from the records: exit status, memory, defaults.
+    behaviour: str | None = None
 
 
 @dataclass(frozen=True)
 class Withdrawn:
-    """An idea investigated and deliberately not shipped."""
+    """An idea investigated and not shipped.
+
+    `report` is a file in this repository and `pr` a PR on the fork. At least one of them
+    is given, so that the reader can check the summary. `branch` is kept for as long as
+    the entry names it.
+    """
 
     name: str
-    branch: str
-    report: str
     summary: str
+    branch: str | None = None
+    report: str | None = None
+    pr: int | None = None
 
 
 @dataclass(frozen=True)
@@ -69,28 +94,37 @@ class Manifest:
     withdrawn: tuple[Withdrawn, ...]
 
 
-_FEATURE_KEYS = frozenset(
-    {"output", "summary", "upstream", "condition", "negative", "tests", "upstreamable"}
+_FEATURE_KEYS = frozenset(Feature.__dataclass_fields__) - {"name"}
+_OPTIONAL_TEXT = (
+    "condition",
+    "negative",
+    "title",
+    "kind",
+    "trigger",
+    "restore",
+    "behaviour",
 )
 _UPSTREAM_KEYS = frozenset(Upstream.__dataclass_fields__)
 _WITHDRAWN_KEYS = frozenset(Withdrawn.__dataclass_fields__)
 
 
-def _load_toml(text: str, where: str) -> dict[str, object]:
+def load_toml(text: str, where: str) -> dict[str, object]:
+    """`text` as a table. Raises `ManifestError`, naming `where`."""
     try:
         return tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise ManifestError(f"{where}: not valid TOML: {exc}") from exc
 
 
-def _text(table: Mapping[str, object], key: str, where: str) -> str:
+def required_text(table: Mapping[str, object], key: str, where: str) -> str:
+    """The string under `key` on one line. Raises `ManifestError` if it is missing or blank."""
     value = table.get(key)
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value.strip():
         raise ManifestError(f"{where}: '{key}' must be a non-empty string")
-    return value
+    return " ".join(value.split())
 
 
-def _known(table: Mapping[str, object], keys: frozenset[str], where: str) -> None:
+def known_keys(table: Mapping[str, object], keys: frozenset[str], where: str) -> None:
     """Refuse other keys. A misspelt one would silently turn off whatever it configures."""
     if unknown := sorted(table.keys() - keys):
         raise ManifestError(f"{where}: unknown key(s): {', '.join(unknown)}")
@@ -105,17 +139,46 @@ def _is_pattern(value: object) -> bool:
     return bool(path.parts) and not path.is_absolute() and whole
 
 
+def _is_option(value: object) -> bool:
+    return (
+        isinstance(value, str) and re.fullmatch(r"-[A-Za-z]|--[a-z][a-z0-9-]*", value) is not None
+    )
+
+
+def _check_description(
+    fields: Mapping[str, str], output: str, has_options: bool, where: str
+) -> None:
+    """Check the fields that place a feature in FEATURES.md. Raises `ManifestError`."""
+    kind, trigger = fields.get("kind"), fields.get("trigger")
+    if kind is not None and kind not in VALID_KINDS:
+        raise ManifestError(f"{where}: unknown kind '{kind}'")
+    if trigger is not None and trigger not in VALID_TRIGGERS:
+        raise ManifestError(f"{where}: unknown trigger '{trigger}'")
+    if len(fields.get("title", "")) > MAX_TITLE:
+        raise ManifestError(f"{where}: 'title' is longer than {MAX_TITLE} characters")
+    if ("title" in fields) != (kind is not None):
+        raise ManifestError(f"{where}: 'title' and 'kind' must be given together")
+    if trigger is not None and output != "conditional":
+        raise ManifestError(f"{where}: 'trigger' is only for output='conditional'")
+    if output == "conditional" and (kind is None) != (trigger is None):
+        raise ManifestError(
+            f"{where}: a conditional feature gives 'title', 'kind' and 'trigger' together"
+        )
+    if trigger == "new-option" and not has_options:
+        raise ManifestError(f"{where}: trigger='new-option' must name the option in 'options'")
+
+
 def parse_feature(name: str, text: str) -> Feature:
     """Parse the settings of the feature called `name`. Raises `ManifestError`."""
     where = f"feature '{name}'"
-    table = _load_toml(text, where)
-    _known(table, _FEATURE_KEYS, where)
+    table = load_toml(text, where)
+    known_keys(table, _FEATURE_KEYS, where)
 
     upstream = table.get("upstream")
     if not isinstance(upstream, dict):
         raise ManifestError(f"{where}: 'upstream' must be a table")
-    _known(upstream, _UPSTREAM_KEYS, f"{where}: upstream")
-    status = _text(upstream, "status", where)
+    known_keys(upstream, _UPSTREAM_KEYS, f"{where}: upstream")
+    status = required_text(upstream, "status", where)
     if status not in VALID_STATUSES:
         raise ManifestError(
             f"{where}: unknown status '{status}'; a feature that upstream took, or that "
@@ -127,14 +190,18 @@ def parse_feature(name: str, text: str) -> Feature:
     if status == "open" and pr is None:
         raise ManifestError(f"{where}: status 'open' needs the number of the PR, 'pr'")
 
-    output = _text(table, "output", where)
+    output = required_text(table, "output", where)
     if output not in VALID_OUTPUTS:
         raise ManifestError(f"{where}: unknown output class '{output}'")
-    optional = {k: _text(table, k, where) for k in ("condition", "negative") if k in table}
+    optional = {k: required_text(table, k, where) for k in _OPTIONAL_TEXT if k in table}
     if output == "conditional" and not {"condition", "negative"} <= optional.keys():
         # Nothing runs these strings. They tell a reader which negative case the
         # default-flags comparison is standing in for.
         raise ManifestError(f"{where}: output='conditional' requires 'condition' and 'negative'")
+    options = table.get("options", [])
+    if not isinstance(options, list) or not all(map(_is_option, options)):
+        raise ManifestError(f"{where}: 'options' must be a list of options, such as \"--alt\"")
+    _check_description(optional, output, bool(options), where)
     tests = table.get("tests", [])
     if not isinstance(tests, list) or not all(map(_is_pattern, tests)):
         raise ManifestError(f"{where}: 'tests' must be a list of patterns relative to the repo")
@@ -144,25 +211,39 @@ def parse_feature(name: str, text: str) -> Feature:
     return Feature(
         name=name,
         output=output,
-        summary=_text(table, "summary", where),
+        summary=required_text(table, "summary", where),
         upstream=Upstream(status=status, pr=pr),
         tests=tuple(tests),
         upstreamable=upstreamable,
+        options=tuple(options),
         **optional,
     )
 
 
 def parse_withdrawn(text: str) -> tuple[Withdrawn, ...]:
     """Parse `withdrawn.toml`. Raises `ManifestError`."""
-    table = _load_toml(text, "withdrawn.toml")
-    _known(table, frozenset({"withdrawn"}), "withdrawn.toml")
+    table = load_toml(text, "withdrawn.toml")
+    known_keys(table, frozenset({"withdrawn"}), "withdrawn.toml")
     entries = table.get("withdrawn", [])
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
         raise ManifestError("withdrawn.toml: 'withdrawn' must be a list of tables")
-    for entry in entries:
-        _known(entry, _WITHDRAWN_KEYS, "withdrawn.toml")
-    return tuple(
-        Withdrawn(**{k: _text(e, k, "withdrawn.toml") for k in _WITHDRAWN_KEYS}) for e in entries
+    return tuple(_withdrawn(entry) for entry in entries)
+
+
+def _withdrawn(entry: Mapping[str, object]) -> Withdrawn:
+    known_keys(entry, _WITHDRAWN_KEYS, "withdrawn.toml")
+    name = required_text(entry, "name", "withdrawn.toml")
+    where = f"withdrawn.toml: '{name}'"
+    pr = entry.get("pr")
+    if pr is not None and type(pr) is not int:
+        raise ManifestError(f"{where}: 'pr' must be a number")
+    if pr is None and "report" not in entry:
+        raise ManifestError(f"{where}: needs a 'report' or a 'pr' that backs the summary")
+    return Withdrawn(
+        name=name,
+        summary=required_text(entry, "summary", where),
+        pr=pr,
+        **{k: required_text(entry, k, where) for k in ("branch", "report") if k in entry},
     )
 
 

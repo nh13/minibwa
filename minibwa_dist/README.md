@@ -37,8 +37,10 @@ gh workflow run distro-sync.yml --repo nh13/minibwa
 2. Include a settings file, `minibwa_dist/features/my-feature.toml`:
 
    ```toml
+   title = "What changes, in a few words"
+   kind = "speed"              # speed, fix, option or tooling
    output = "identical"        # see the table below
-   summary = "what it does, and the measured gain if there is one"
+   summary = "What it does, and the measured gain if there is one"
    tests = ["test/my-feature/test-*.sh"]   # optional: shell suites to run
    upstream = { status = "unsubmitted" }
    ```
@@ -53,6 +55,15 @@ The settings file travels with the feature, so the stack is the list of features
 | `identical` | same output as upstream, always | any differing SAM record fails |
 | `conditional` | same output unless a condition holds; needs `condition` and `negative` | checks the case where the condition does not hold |
 | `changes-output` | always different | always fails: nothing can measure it yet |
+
+These fields sort and describe the feature in `FEATURES.md`. `title` and `kind` go together, and a `conditional` feature that has them also needs `trigger`. A feature without them is listed under a "not sorted yet" heading. Write `title` and `summary` with a capital, as they are printed unchanged.
+
+| field | meaning |
+|---|---|
+| `trigger` | why the output can differ: `default` (ordinary use), `stock-error` (only where stock is wrong) or `new-option` |
+| `options` | the command-line options the feature adds; required for `new-option` |
+| `restore` | how to get stock's output or behaviour back, if there is a way |
+| `behaviour` | what differs apart from the records, such as memory use or the exit status |
 
 `upstream.status` is `unsubmitted`, `open` or `rejected`, with `pr = N` for the lh3 PR; `open` requires it. Set `upstreamable = false` for work that should never be offered.
 
@@ -78,7 +89,7 @@ If a merge loses the trailer, `distro-test` fails on `feature-stack` and no sync
 gh workflow run distro-sync.yml --repo nh13/minibwa -f drop=my-feature
 ```
 
-This removes its commits, and its settings with them. If a later feature needs it, the run fails and its log names that feature; take `my-feature` out by hand, as below. To record why an idea did not work, add it to `withdrawn.toml`, which generates `GRAVEYARD.md`.
+This removes its commits, and its settings with them. If a later feature needs it, the run fails and its log names that feature; take `my-feature` out by hand, as below. To record why an idea did not work, add it to `withdrawn.toml`, which fills the last section of `FEATURES.md`. Give it a `report` (a file in `reports/`) or the `pr` on the fork. Never delete a branch that `withdrawn.toml` names, because it is what lets a reader check the result.
 
 `distro-reconcile` checks weekly for features upstream has merged and lists them in an issue.
 
@@ -128,6 +139,10 @@ What they do not cover:
 - A `conditional` feature with no suite is checked only with its condition off.
 - SIMD kernels are picked at run time, so AVX-512 code runs only if the machine has it. The run summary says.
 
+## Generated files
+
+The last commit of `dist` holds what the sync generates: `FEATURES.md`, the front page of `README.md`, the version in `minibwa.h`, and `dist-manifest.json`. `feature-stack` has no copy of the first, and its `README.md` holds only upstream's text and the features' own edits. Publishing adds the block with our badges and summary, removes upstream's badges for its downloads, packages and build, and changes the `git clone` address to this repository. If upstream rewords one of those lines, it is published as it is, and a test in `test_render.py` fails on the next PR.
+
 ## Releases
 
 Upstream's `v0.6` becomes `v0.6-nh13.1`; another release of the same base is `v0.6-nh13.2`.
@@ -142,7 +157,24 @@ The sync only builds on upstream's newest commit, so this works until the first 
 gh workflow run distro-release.yml --repo nh13/minibwa -f base_sha=74bdd48 -f revision=1
 ```
 
-That gives `v0.7-r427-nh13.1`, taken from upstream's `MB_VERSION`. It sorts after every `v0.7-nh13.N` and before `v0.8-nh13.1`. It runs every gate before it creates the tag.
+Each release needs its own benchmark numbers. To add them:
+
+1. Choose the version, and measure the current `dist` against stock built from the same upstream commit.
+2. In a PR with `Feature: ops-distro`, add `minibwa_dist/bench/<version>.toml`:
+
+   ```toml
+   measured = 2027-01-15
+   commit = "<full sha of the dist commit that was measured>"
+   setup = "Time of stock lh3/minibwa r429 divided by time of this build; hg38, `-t 16`, 3 runs"
+   columns = ["reads", "M3 Ultra", "x86 (AVX-512)"]
+   rows = [["WGS, 2x150 bp", "1.0x", "1.0x"]]
+   ```
+
+3. Merge it, let the sync publish it, then start the release.
+
+`distro-release` stops if the file is missing, or if the code has changed since `commit`. Changes to documentation, tests and the version don't count. The release notes show the release's own numbers, and the front page shows the newest ones with the version they belong to. From the sync that publishes the file until the release is tagged, the front page therefore names a release that doesn't exist yet.
+
+Giving `base_sha` produces a version such as `v0.7-r427-nh13.1`, taken from upstream's `MB_VERSION`. It sorts after every `v0.7-nh13.N` and before `v0.8-nh13.1`. `distro-release` runs every gate before it creates the tag.
 
 `MB_VERSION` ends up in the `@PG VN:` tag, so any SAM file can be traced to its build. Unreleased builds are `<upstream>-nh13.dev+<sha>`, where the sha is the tip of the stack.
 
@@ -193,12 +225,14 @@ CodeRabbit reviews PRs to the default branch only, unless `.coderabbit.yaml` lis
 ```
 minibwa_dist/
   features/       settings, one file per feature
-  withdrawn.toml  ideas that did not work out
+  withdrawn.toml  ideas that were not shipped
+  bench/          benchmark numbers, one file per release
   manifest.py     read and check the settings
   stack.py        read, check, rebase, fold and drop commits
   candidate.py    build and publish a candidate
   gates.py        compare output with stock, run the feature suites
-  render.py       README block, GRAVEYARD.md, release notes
+  bench.py        read the benchmark numbers, check that they fit a release
+  render.py       README block, FEATURES.md, release notes
   reconcile.py    compare recorded statuses with the live PRs
   version.py      read and set MB_VERSION
   cli.py          the commands the workflows call

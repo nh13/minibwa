@@ -1,6 +1,6 @@
 """Build and publish a candidate: the feature stack on current upstream, plus generated files.
 
-The generated files (README block, GRAVEYARD.md, version, dist-manifest.json) go in one
+The generated files (README, FEATURES.md, version, dist-manifest.json) go in one
 last commit that never lands on the stack, so the stack holds only hand-written work.
 
 That commit's trailers record what `feature-stack` and `dist` pointed at when it was
@@ -17,9 +17,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from minibwa_dist.gitutil import blob, git, git_ok, resolve, stdout
+from minibwa_dist.bench import load_benchmarks
+from minibwa_dist.gitutil import blob, git, resolve, stdout
 from minibwa_dist.manifest import Manifest
-from minibwa_dist.render import CTA_ARTEFACT, UPSTREAM, render_graveyard, update_readme
+from minibwa_dist.render import FEATURES_FILE, UPSTREAM, render_features_page, update_readme
 from minibwa_dist.stack import (
     StackCommit,
     StackError,
@@ -174,14 +175,12 @@ def _generate(
         "version": version,
         "features": [f.name for f in manifest.features],
     }
-    has_cta = git_ok(repo, "cat-file", "-e", f"{tip}:{CTA_ARTEFACT}")
+    benchmarks = load_benchmarks(repo, tip)
     files = {
         "README.md": update_readme(
-            blob(repo, tip, "README.md"),
-            manifest,
-            blob(repo, tip, CTA_ARTEFACT) if has_cta else None,
+            blob(repo, tip, "README.md"), manifest, benchmarks[-1] if benchmarks else None
         ),
-        "GRAVEYARD.md": render_graveyard(manifest) + "\n",
+        FEATURES_FILE: render_features_page(manifest, base),
         HEADER: replace_version(blob(repo, tip, HEADER), version),
         RECORD: json.dumps(record, indent=2) + "\n",
     }

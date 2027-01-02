@@ -32,6 +32,14 @@ SETTINGS = (
 )
 
 
+def benchmark_file(commit: str) -> str:
+    """The text of a benchmark file measured on `commit`."""
+    return (
+        f'measured = 2027-01-15\ncommit = "{commit}"\nsetup = "hg38, -t 16"\n'
+        'columns = ["reads", "arm64"]\nrows = [["WGS", "1.73x"]]\n'
+    )
+
+
 def add(repo: Path, feature: str, files: dict[str, str], subject: str = "") -> str:
     """Commit `files` as part of `feature`, with its settings file if it has none yet."""
     settings = f"{FEATURES_DIR}/{feature}.toml"

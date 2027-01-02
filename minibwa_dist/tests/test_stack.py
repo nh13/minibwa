@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from minibwa_dist.manifest import FEATURES_DIR
+from minibwa_dist.manifest import FEATURES_DIR, ManifestError
 from minibwa_dist.stack import (
     StackCommit,
     StackConflict,
@@ -302,6 +302,14 @@ def test_check_pr_refuses_a_malformed_result(stack: Path) -> None:
     pr(stack)
     commit_file(stack, "three.c", "1\n", "no settings\n\nFeature: three")
     with pytest.raises(StackError, match="do not match"):
+        check_pr(stack, "master", "stack", "pr")
+
+
+def test_check_pr_refuses_a_bad_benchmark_file(stack: Path) -> None:
+    """Nothing else reads it before the sync, which would then fail every day."""
+    pr(stack)
+    add(stack, "one", {"minibwa_dist/bench/v0.7-nh13.1.toml": "x = 1\n"})
+    with pytest.raises(ManifestError, match="must be named <version>.toml"):
         check_pr(stack, "master", "stack", "pr")
 
 

@@ -519,8 +519,45 @@ def test_a_release_is_gated_before_anything_is_pushed() -> None:
         for step in [job, *job.get("steps", [])]:
             assert "if" not in step and "continue-on-error" not in step
     names = [step.get("name", step.get("uses", "")) for step in jobs["release"]["steps"]]
+    checks = [step.get("name") for step in jobs["base"]["steps"]]
+    assert checks[-2:] == ["Choose the version", "Require benchmark numbers for this version"]
     build = names.index("Build it and check the version it reports")
     assert build < names.index("Tag and push") < len(names) - 1
+
+
+@pytest.mark.parametrize("rc", [0, 1])
+def test_a_release_without_benchmark_numbers_stops(rc: int) -> None:
+    result, calls, _ = _trace(
+        "release",
+        "base",
+        "Require benchmark numbers for this version",
+        env={"VERSION": "0.6-nh13.1"},
+        python=f"exit {rc}",
+    )
+    assert result.returncode == rc
+    assert calls == ["python -m minibwa_dist.cli check-bench --version 0.6-nh13.1"]
+
+
+def test_a_release_checks_and_describes_the_version_it_tags() -> None:
+    jobs = _release()["jobs"]
+    version = "${{ steps.version.outputs.version }}"
+    [check] = [s for s in jobs["base"]["steps"] if "check-bench" in s.get("run", "")]
+    assert check["env"]["VERSION"] == jobs["base"]["outputs"]["version"] == version
+    assert jobs["release"]["env"]["VERSION"] == "${{ needs.base.outputs.version }}"
+
+
+@pytest.mark.parametrize("ref", ["", "abc"])
+def test_the_release_notes_are_for_the_version_being_released(ref: str) -> None:
+    result, calls, _ = _trace(
+        "release",
+        "release",
+        "Render release notes",
+        env={"VERSION": "0.6-nh13.1", "NEAREST_TAG": "v0.6", "UPSTREAM_REF": ref},
+    )
+    assert result.returncode == 0
+    [call] = [c for c in calls if c.startswith("python")]
+    assert " notes --version 0.6-nh13.1 " in call and "--upstream-tag v0.6" in call
+    assert ("--upstream-ref abc" in call) == bool(ref)
 
 
 @pytest.mark.parametrize(("reported", "expected"), [("0.6-nh13.1", 0), ("0.6", 1)])

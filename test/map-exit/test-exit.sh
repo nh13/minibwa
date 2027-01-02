@@ -47,6 +47,75 @@ size=$(wc -c < "$R1")
 head -c $((size / 2)) "$R1" > "$TMPD/bad-trunc.fa.gz"
 { head -c $((size - 8)) "$R1"; printf '\000\000\000\000\000\000\000\000'; } > "$TMPD/bad-crc.fa.gz"
 
+# valid gzip files that a reader could take for damaged ones, or stop reading too early
+head -n 40 "$TMPD/r1.fa" > "$TMPD/p1.fa"
+tail -n +41 "$TMPD/r1.fa" > "$TMPD/p2.fa"
+gzip -c "$TMPD/p1.fa" > "$TMPD/p1.gz"
+gzip -c "$TMPD/p2.fa" > "$TMPD/p2.gz"
+cat "$TMPD/p1.gz" "$TMPD/p2.gz" > "$TMPD/good-members.fa.gz"
+{ cat "$R1"; head -c 1000 /dev/zero; } > "$TMPD/good-padded.fa.gz"
+# a size that is a multiple of zlib's buffer: gzip stores the file name, so its length sets the size
+gzip -nc "$TMPD/r1.fa" > "$TMPD/n.gz"
+n=$(wc -c < "$TMPD/n.gz")
+pad=$(((8192 - (n + 1) % 8192) % 8192))
+{ printf '\037\213\010\010'; head -c 10 "$TMPD/n.gz" | tail -c 6; head -c $pad /dev/zero | tr '\000' x; printf '\000'; tail -c +11 "$TMPD/n.gz"; } > "$TMPD/good-8k.fa.gz"
+[ $(($(wc -c < "$TMPD/good-8k.fa.gz") % 8192)) -eq 0 ] || fail "setup: good-8k.fa.gz has the wrong size"
+gzip -t "$TMPD/good-8k.fa.gz" || fail "setup: good-8k.fa.gz is not valid"
+# truncated in the second member: at its first byte, in its header, in its data and in its trailer
+n1=$(wc -c < "$TMPD/p1.gz")
+n2=$(wc -c < "$TMPD/good-members.fa.gz")
+head -c $((n1 + 1)) "$TMPD/good-members.fa.gz" > "$TMPD/bad-first.fa.gz"
+head -c $((n1 + 5)) "$TMPD/good-members.fa.gz" > "$TMPD/bad-head.fa.gz"
+head -c $((n1 + 3000)) "$TMPD/good-members.fa.gz" > "$TMPD/bad-data.fa.gz"
+head -c $((n2 - 3)) "$TMPD/good-members.fa.gz" > "$TMPD/bad-tail.fa.gz"
+: > "$TMPD/empty.fa"
+mkdir "$TMPD/bad-dir" # it can be opened, but read() fails
+
+run "$MINIBWA" map "$IDX" "$TMPD/r1.fa" > "$TMPD/good.sam"
+[ $rc -eq 0 ] || fail "map: exit $rc on valid $TMPD/r1.fa"
+grep -v '^@PG' "$TMPD/good.sam" > "$TMPD/want.sam"
+for f in "$TMPD"/good-*; do
+	run "$MINIBWA" map "$IDX" "$f" > "$TMPD/good.sam"
+	[ $rc -eq 0 ] || fail "map: exit $rc on valid $f"
+	grep -v '^@PG' "$TMPD/good.sam" | cmp -s - "$TMPD/want.sam" || fail "map: different records for $f"
+	cat "$f" | "$MINIBWA" map "$IDX" - > "$TMPD/good.sam" 2> /dev/null || fail "map: failed on valid $f from a pipe"
+	grep -v '^@PG' "$TMPD/good.sam" | cmp -s - "$TMPD/want.sam" || fail "map: different records for $f from a pipe"
+done
+for f in "$TMPD"/bad-*; do
+	bad_reads map "$f"
+	grep -v '^@' "$TMPD/bad.sam" > "$TMPD/${f##*/}.rec" || true
+	[ -d "$f" ] && continue
+	rc=0; cat "$f" | "$MINIBWA" map "$IDX" - > /dev/null 2> "$TMPD/err" || rc=$?
+	[ $rc -eq 1 ] || fail "map: exit $rc on $f from a pipe, expected 1"
+	grep -q "^ERROR: failed to read file: stdin: " "$TMPD/err" || fail "map: read error not reported for $f from a pipe"
+done
+grep -v '^@' "$TMPD/want.sam" | cmp -s - "$TMPD/bad-tail.fa.gz.rec" || fail "map: lost records before the damage"
+# the read that is cut by damaged data must not be mapped. A stored block shows where the damage is: after the first
+# reads and half of the next one, there is an invalid block type.
+head -n 3 "$TMPD/r1.fa" > "$TMPD/half.fa"
+head -n 4 "$TMPD/r1.fa" | tail -n 1 | head -c 100 >> "$TMPD/half.fa"
+n=$(wc -c < "$TMPD/half.fa")
+byte() { printf "\\$(printf %o "$1")"; }
+{ printf '\037\213\010\000\000\000\000\000\000\003\000'; byte $((n % 256)); byte $((n / 256)); byte $((255 - n % 256)); byte $((255 - n / 256)); cat "$TMPD/half.fa"; printf '\377\377\377\377\377\377'; } > "$TMPD/bad-data2.fa.gz"
+bad_reads map "$TMPD/bad-data2.fa.gz"
+[ "$(grep -v '^@' "$TMPD/bad.sam" | cut -f1 | sort -u | wc -l)" -eq 1 ] || fail "map: mapped a read that is cut by damaged data"
+
+# input that takes many read() calls and more than one call of the parser's source
+i=0; while [ $i -lt 8 ]; do cat "$TMPD/r1.fa"; i=$((i + 1)); done > "$TMPD/long.fa"
+gzip -1c "$TMPD/long.fa" > "$TMPD/long.fa.gz"
+n=$(grep -c '>' "$TMPD/long.fa")
+for f in "$TMPD/long.fa" "$TMPD/long.fa.gz"; do
+	run "$MINIBWA" map "$IDX" "$f" > "$TMPD/good.sam"
+	[ $rc -eq 0 ] || fail "map: exit $rc on $f"
+	grep -v '^@' "$TMPD/good.sam" > "$TMPD/a" || true
+	# one primary record per read; the names repeat, so they cannot be used to count
+	[ "$(awk -F'\t' 'int($2 / 256) % 2 == 0 && int($2 / 2048) % 2 == 0' "$TMPD/a" | wc -l)" -eq $n ] || fail "map: lost reads of $f"
+	cat "$f" | "$MINIBWA" map "$IDX" - > "$TMPD/good.sam" 2> /dev/null || fail "map: failed on $f from a pipe"
+	grep -v '^@' "$TMPD/good.sam" | cmp -s - "$TMPD/a" || fail "map: different records for $f from a pipe"
+done
+run "$MINIBWA" map "$IDX" "$TMPD/empty.fa" > /dev/null
+[ $rc -eq 0 ] || fail "map: exit $rc on an empty file"
+
 for cmd in map mem; do
 	run "$MINIBWA" $cmd -o "$TMPD/$cmd.sam" "$IDX" "$R1" "$R2"
 	[ $rc -eq 0 ] || fail "$cmd: exit $rc on valid input"

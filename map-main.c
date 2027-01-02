@@ -1024,12 +1024,13 @@ int main_map(int argc, char *argv[])
 		int b2_available = 0;
 #endif
 		int nrg = mb_regime_discover(argv[o.ind], is_meth, b2_available, rgs, (int)(sizeof rgs / sizeof rgs[0]));
+		if (nrg == 0) {
+			fprintf(stderr, "[ERROR] index not found: '%s' has no usable .l2b and %s; build them with 'minibwa index%s'\n",
+			        argv[o.ind], is_meth? ".meth.mbw" : ".mbw", is_meth? " --meth" : "");
+			if (hdr_ins.s) free(hdr_ins.s);
+			return 1;
+		}
 		if (list_regimes) {
-			if (nrg == 0) {
-				fprintf(stderr, "[ERROR] index not found (missing .l2b/.mbw); build one with 'minibwa index'\n");
-				if (hdr_ins.s) free(hdr_ins.s);
-				return 1;
-			}
 			mb_regime_list_print(stdout, rgs, nrg);
 #ifdef MB_HAVE_B2
 			for (int i = 0; i < nrg; ++i)
@@ -1041,7 +1042,6 @@ int main_map(int argc, char *argv[])
 			if (hdr_ins.s) free(hdr_ins.s);
 			return 0;
 		}
-		kom_assert(nrg > 0, "index not found (missing .l2b/.mbw); build one with 'minibwa index'");
 #ifdef MB_HAVE_B2
 		/* cp_occ is opt-in: it differs from native for a small fraction of reads,
 		 * so auto-selection (no --index-regime) never considers it, whatever
@@ -1107,7 +1107,11 @@ int main_map(int argc, char *argv[])
 		in = mb_input_start(&mo, argc - (o.ind + 1), (const char**)&argv[o.ind+1]);
 		idx = mb_idx_load_regime(argv[o.ind], &rgs[pick], use_mmap, mmap_preload);
 	}
-	kom_assert(idx, "failed to load the index.");
+	if (idx == 0) {
+		fprintf(stderr, "[ERROR] failed to load the index '%s'\n", argv[o.ind]);
+		free(hdr_ins.s);
+		return 1;
+	}
 	/* Resolve the .alt here rather than inside the loaders, so that --mmap and the
 	 * normal path cannot disagree about whether this index is ALT-aware.  --no-alt
 	 * loads nothing at all, which leaves every ALT code path inert -- is_alt is set
@@ -1287,7 +1291,11 @@ int main_mem(int argc, char *argv[])
 
 	in = mb_input_start(&mo, argc - (o.ind + 1), (const char**)&argv[o.ind+1]);
 	idx = mb_idx_load(argv[o.ind], !!(mo.flag & MB_F_METH));
-	kom_assert(idx, "failed to load the index.");
+	if (idx == 0) {
+		fprintf(stderr, "[ERROR] failed to load the index '%s'\n", argv[o.ind]);
+		free(hdr_ins.s);
+		return 1;
+	}
 	if (mb_load_alt(idx, argv[o.ind], alt_fn, no_alt) != 0) {
 		mb_idx_destroy(idx);
 		free(hdr_ins.s);

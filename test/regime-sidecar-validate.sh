@@ -4,7 +4,7 @@
 # sa_bit field, so a malformed sidecar (wrong magic, truncated SA payload) became
 # a selectable regime. mb_regime_pick() can prefer a sparser sidecar (higher
 # speed_rank), and mb_bwt_load_sa() then fails on the corrupt file with no
-# fallback -- map aborts. discover now mirrors the loader's checks (MB_SA_MAGIC,
+# fallback -- map exits 1. discover now mirrors the loader's checks (MB_SA_MAGIC,
 # the SA count expected from seq_len, and a complete on-disk payload), so a
 # corrupt sidecar is skipped at discovery and never listed or selected.
 # Generates all FASTA inline (no committed test data).

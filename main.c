@@ -115,7 +115,10 @@ int main_getref(int argc, char *argv[])
 	l2b_t *l2b;
 	if (argc == 1) return usage_getref(stderr);
 	l2b = l2b_load(argv[1]);
-	assert(l2b);
+	if (l2b == 0) {
+		fprintf(stderr, "[ERROR] failed to load the .l2b file '%s'\n", argv[1]);
+		return 1;
+	}
 	for (i = 0; i < l2b->n_ctg; ++i) {
 		const l2b_ctg_t *ctg = &l2b->ctg[i];
 		uint8_t *seq;
@@ -175,6 +178,11 @@ int main_bench(int argc, char *argv[])
 	if (argc - o.ind < 1) return usage_bench(stderr, intv);
 
 	bwt = mb_bwt_load(argv[o.ind]);
+	if (bwt == 0 || bwt->seq_len == 0) {
+		fprintf(stderr, bwt? "[ERROR] the BWT in '%s' has no sequence\n" : "[ERROR] failed to load the BWT file '%s'\n", argv[o.ind]);
+		mb_bwt_destroy(bwt);
+		return 1;
+	}
 	t = kom_cputime();
 	if (type == MB_BENCH_2A) {
 		for (i = 0; i < n; ++i) {

@@ -165,7 +165,7 @@ If memory runs out earlier, while the bwa-mem3 index is being discovered or
 loaded, `map` prints `[ERROR] out of memory while loading the bwa-mem3 index` and
 exits with status 1; it never falls back to another regime. (Rebuilding the
 reference when there is no usable `ref.l2b` reports `out of memory loading the
-cp_occ index` and aborts instead.) A `make B2=1` build
+cp_occ index` instead.) A `make B2=1` build
 inspects a bwa-mem3 index at the prefix even when no `-b2` regime is named, so
 such a run ends the same way if memory runs out during that brief check. (Reading
 a usable `ref.l2b` is the exception: that loader is shared with the native regimes

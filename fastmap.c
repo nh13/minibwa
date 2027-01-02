@@ -114,6 +114,7 @@ int main_fastmap(int argc, char *argv[])
 	bwt = idx->bwt;
 	kom_assert(bwt, "failed to open the BWT file.");
 	fp = strcmp(argv[o.ind+1], "-")? gzopen(argv[o.ind+1], "rb") : gzdopen(0, "rb");
+	gzbuffer(fp, KOM_GZ_BUFSIZE);
 	ks = kseq_init(fp);
 	sa = kom_calloc(uint64_t, max_size_out);
 	if (max_seq > 1) seq = kom_calloc(batch_seq1_t, max_seq);

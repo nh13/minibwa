@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <assert.h>
 #include <sys/stat.h>
 #include <pthread.h>
@@ -1032,36 +1033,52 @@ int l2b_lift(const l2b_t *l2b, int64_t alt_tid, uint64_t alt_pos,
 	return 1;
 }
 
+static FILE *l2b_open_write(const char *fn) // stdout if fn is NULL or "-"; reports the error if it returns NULL
+{
+	FILE *fp = fn == 0 || strcmp(fn, "-") == 0? stdout : fopen(fn, "wb");
+	if (fp == 0) fprintf(stderr, "ERROR: cannot open reference file \"%s\" for writing: %s\n", fn, strerror(errno));
+	return fp;
+}
+
+static int l2b_close_write(FILE *fp, const char *fn, int ok) // ok is 0 if a write failed; returns 0 on success, or reports the error and returns -1
+{
+	const char *name = fp == stdout? "stdout" : fn;
+	if (fclose(fp) != 0) ok = 0; // the last writes may happen here
+	if (ok) return 0;
+	fprintf(stderr, "ERROR: failed to write reference file \"%s\" (disk full or write error)\n", name);
+	return -1;
+}
+
+// A .l2b cut short by a write error is left in place: l2b_load and l2b_load_mmap check its size and reject it.
 int l2b_save(const char *fn, const l2b_t *l2b)
 {
 	FILE *fp;
 	uint64_t i, len_name = 0, len_comm = 0;
 	uint32_t dummy = 0;
-	fp = fn == 0 || strcmp(fn, "-") == 0? stdout : fopen(fn, "wb");
-	if (fp == 0) return -1;
+	int ok = 1;
+	if ((fp = l2b_open_write(fn)) == 0) return -1;
 	for (i = 0; i < l2b->n_ctg; ++i) {
 		const l2b_ctg_t *ctg = &l2b->ctg[i];
 		len_name += strlen(ctg->name) + 1;
 		len_comm += ctg->comm? strlen(ctg->comm) + 1 : 1;
 	}
-	fwrite(L2B_MAGIC, 1, 4, fp);
-	fwrite(&dummy, 4, 1, fp);
-	fwrite(&l2b->n_ctg, 8, 1, fp);
-	fwrite(&l2b->tot_len, 8, 1, fp);
-	fwrite(&l2b->n_ambi, 8, 1, fp);
-	fwrite(&l2b->n_mask, 8, 1, fp);
-	fwrite(&len_name, 8, 1, fp);
-	fwrite(&len_comm, 8, 1, fp);
-	fwrite(&l2b->n_pac, 8, 1, fp);
+	ok = ok && fwrite(L2B_MAGIC, 1, 4, fp) == 4;
+	ok = ok && fwrite(&dummy, 4, 1, fp) == 1;
+	ok = ok && fwrite(&l2b->n_ctg, 8, 1, fp) == 1;
+	ok = ok && fwrite(&l2b->tot_len, 8, 1, fp) == 1;
+	ok = ok && fwrite(&l2b->n_ambi, 8, 1, fp) == 1;
+	ok = ok && fwrite(&l2b->n_mask, 8, 1, fp) == 1;
+	ok = ok && fwrite(&len_name, 8, 1, fp) == 1;
+	ok = ok && fwrite(&len_comm, 8, 1, fp) == 1;
+	ok = ok && fwrite(&l2b->n_pac, 8, 1, fp) == 1;
 	for (i = 0; i < l2b->n_ctg; ++i)
-		fwrite(&l2b->ctg[i].len, 8, 1, fp);
-	fwrite(l2b->ambi, 16, l2b->n_ambi, fp);
-	fwrite(l2b->mask, 16, l2b->n_mask, fp);
-	fwrite(l2b->pac, 8, l2b->n_pac, fp);
-	fwrite(l2b->cat_name, 1, len_name, fp); // put strings at the end to make sure uint64_t are all aligned
-	fwrite(l2b->cat_comm, 1, len_comm, fp);
-	fclose(fp);
-	return 0;
+		ok = ok && fwrite(&l2b->ctg[i].len, 8, 1, fp) == 1;
+	ok = ok && fwrite(l2b->ambi, 16, l2b->n_ambi, fp) == l2b->n_ambi;
+	ok = ok && fwrite(l2b->mask, 16, l2b->n_mask, fp) == l2b->n_mask;
+	ok = ok && fwrite(l2b->pac, 8, l2b->n_pac, fp) == l2b->n_pac;
+	ok = ok && fwrite(l2b->cat_name, 1, len_name, fp) == len_name; // put strings at the end to make sure uint64_t are all aligned
+	ok = ok && fwrite(l2b->cat_comm, 1, len_comm, fp) == len_comm;
+	return l2b_close_write(fp, fn, ok);
 }
 
 l2b_t *l2b_load(const char *fn)
@@ -1192,15 +1209,31 @@ mmap_failure:
  * Save .paf files for bwtgen *
  ******************************/
 
+static int l2b_write_pac(FILE *fp, const char *fn, const uint8_t *pac, uint64_t x) // write x bases and close fp
+{
+	uint64_t n = (x>>2) + ((x&3) == 0? 0 : 1);
+	uint8_t ct;
+	int ok;
+	ok = fwrite(pac, 1, n, fp) == n;
+	// the following codes make the pac file size always (x/4+1+1)
+	if (x % 4 == 0) {
+		ct = 0;
+		ok = ok && fwrite(&ct, 1, 1, fp) == 1;
+	}
+	ct = x % 4;
+	ok = ok && fwrite(&ct, 1, 1, fp) == 1;
+	return l2b_close_write(fp, fn, ok);
+}
+
 int l2b_save_pac(const char *fn, const l2b_t *l2b, int both_strand)
 {
 	FILE *fp;
 	uint64_t n_pac, x;
 	int64_t i;
-	uint8_t *pac, ct;
+	uint8_t *pac;
+	int ret;
 
-	fp = fn == 0 || strcmp(fn, "-") == 0? stdout : fopen(fn, "wb");
-	if (fp == 0) return -1;
+	if ((fp = l2b_open_write(fn)) == 0) return -1;
 
 	// fill pac[]
 	n_pac = ((both_strand? l2b->tot_len * 2 : l2b->tot_len) + 3) / 4;
@@ -1211,19 +1244,9 @@ int l2b_save_pac(const char *fn, const l2b_t *l2b, int both_strand)
 		for (i = l2b->tot_len - 1; i >= 0; --i, ++x)
 			pac[x>>2] |= (3 - l2b_get0(l2b, i)) << (~x&3) * 2;
 
-	// write pac
-	fwrite(pac, 1, (x>>2) + ((x&3) == 0? 0 : 1), fp);
-	// the following codes make the pac file size always (x/4+1+1)
-	if (x % 4 == 0) {
-		ct = 0;
-		fwrite(&ct, 1, 1, fp);
-	}
-	ct = x % 4;
-	fwrite(&ct, 1, 1, fp);
-
-	fclose(fp);
+	ret = l2b_write_pac(fp, fn, pac, x);
 	free(pac);
-	return 0;
+	return ret;
 }
 
 static inline uint8_t l2b_c2t(uint8_t b) { return b == 1? 3 : b; } // C(1) -> T(3)
@@ -1234,10 +1257,10 @@ int l2b_save_pac_meth(const char *fn, const l2b_t *l2b, int both_strand)
 	FILE *fp;
 	uint64_t n_pac, x, len;
 	int64_t i;
-	uint8_t *pac, ct, b;
+	uint8_t *pac, b;
+	int ret;
 
-	fp = fn == 0 || strcmp(fn, "-") == 0? stdout : fopen(fn, "wb");
-	if (fp == 0) return -1;
+	if ((fp = l2b_open_write(fn)) == 0) return -1;
 
 	len = l2b->tot_len * 2; // c2t + g2a
 	if (both_strand) len *= 2; // forward + reverse
@@ -1267,15 +1290,7 @@ int l2b_save_pac_meth(const char *fn, const l2b_t *l2b, int both_strand)
 		}
 	}
 
-	fwrite(pac, 1, (x>>2) + ((x&3) == 0? 0 : 1), fp);
-	if (x % 4 == 0) {
-		ct = 0;
-		fwrite(&ct, 1, 1, fp);
-	}
-	ct = x % 4;
-	fwrite(&ct, 1, 1, fp);
-
-	fclose(fp);
+	ret = l2b_write_pac(fp, fn, pac, x);
 	free(pac);
-	return 0;
+	return ret;
 }

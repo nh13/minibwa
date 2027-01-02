@@ -206,7 +206,7 @@ int main_fa2bit(int argc, char *argv[])
 	}
 	if (argc - o.ind < 2) return usage_fa2bit(stderr, seed);
 	l2b = l2b_import(argv[o.ind], seed);
-	kom_assert(l2b, "failed to read the genome FASTA.");
+	if (l2b == 0) return 1; // l2b_import reported the error
 	// no mb_check_idx_len() here: conversion does not use the 5-byte sort keys, and
 	// both output formats hold longer references. genbwt, index and the index
 	// loaders enforce the mapping limit.
@@ -553,7 +553,7 @@ int main_index(int argc, char *argv[])
 	}
 
 	l2b = l2b_import(argv[o.ind], seed);
-	kom_assert(l2b, "failed to read the genome FASTA.");
+	if (l2b == 0) { rc = 1; goto cleanup; } // l2b_import reported the error; no file has been written or removed yet
 	if (!mb_check_idx_len(l2b, is_meth)) {
 		l2b_destroy(l2b);
 		free(fn_meth_bwt); free(fn_bwt); free(fn_l2b);

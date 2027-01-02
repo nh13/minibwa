@@ -96,6 +96,11 @@ int l2b_set_alt(l2b_t *l2b, const char *fn);
 int l2b_lift(const l2b_t *l2b, int64_t alt_tid, uint64_t alt_pos,
              int64_t *pri_tid, uint64_t *pri_pos, uint8_t *rev);
 
+/* Read a FASTA or FASTQ file, gzip'd or not; NULL or "-" is stdin. If the file
+ * can't be opened or read, or its gzip data is cut short or damaged, print the
+ * reason (if kom_verbose >= 1) and return NULL. Not reported: the cases that
+ * gzin.h lists, and a malformed record, which ends the import there. Most failed
+ * allocations are not checked. */
 l2b_t *l2b_import(const char *fn, uint64_t seed);
 int l2b_save(const char *fn, const l2b_t *l2b);
 int l2b_save_pac(const char *fn, const l2b_t *l2b, int both_strand);

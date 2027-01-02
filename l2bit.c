@@ -1,6 +1,5 @@
 #define _DEFAULT_SOURCE // expose fileno() under -std=c99 (glibc)
 #define _POSIX_C_SOURCE 200809L
-#include <zlib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,8 +9,15 @@
 #include "kommon.h"
 #include "l2bit.h"
 #include "md5.h"
+#include "gzin.h"
 #include "kseq.h"
-KSEQ_INIT(gzFile, gzread)
+
+static int l2b_read(mb_gz_t *fp, unsigned char *buf, int len) // kseq.h takes a negative count for a buffer length; l2b_import checks fp->err
+{
+	int n = mb_gz_read(fp, buf, len);
+	return n > 0? n : 0;
+}
+KSEQ_INIT(mb_gz_t*, l2b_read)
 
 #define L2B_BKT_SHIFT 20
 
@@ -279,24 +285,38 @@ static void l2b_destroy_uncollated(l2b_t *l2b) // l2b_destroy for an l2b whose c
 
 l2b_t *l2b_import(const char *fn, uint64_t seed)
 {
-	gzFile fp;
+	mb_gz_t *fp;
 	kseq_t *ks;
 	l2b_t *l2b;
 	uint64_t rng = seed;
 
-	fp = fn == 0 || strcmp(fn, "-") == 0? gzdopen(0, "r") : gzopen(fn, "r");
-	if (fp == 0) return 0;
-	gzbuffer(fp, KOM_GZ_BUFSIZE);
+	fp = mb_gz_open(fn);
+	if (fp == 0) {
+		if (kom_verbose >= 1) fprintf(stderr, "ERROR: failed to open file '%s': %s\n", fn? fn : "stdin", strerror(errno));
+		return 0;
+	}
+	fp->strict = 1;
 	ks = kseq_init(fp);
 	l2b = kom_calloc(l2b_t, 1);
 	while (kseq_read(ks) >= 0) {
 		l2b_format_seq(ks->seq.l, ks->seq.s, &rng);
 		l2b_add_seq(l2b, ks->seq.l, ks->seq.s, ks->name.s, ks->comment.l? ks->comment.s : 0, &rng);
 	}
+	while (mb_gz_read(fp, ks->f->buf, ks->f->bufsize) > 0) {} // kseq_read() also stops at a malformed record; find any error after it
 	kseq_destroy(ks);
-	gzclose(fp);
+	if (fp->err) { // l2b holds what came before the error
+		if (kom_verbose >= 1) fprintf(stderr, "ERROR: failed to read file: %s\n", fp->err); // err has the file name
+		mb_gz_close(fp);
+		l2b_destroy_uncollated(l2b);
+		return 0;
+	}
+	mb_gz_close(fp);
 	l2b_collate_str(l2b);
-	if (l2b->n_ctg && l2b->cat_name == 0) { l2b_destroy_uncollated(l2b); return 0; }
+	if (l2b->n_ctg && l2b->cat_name == 0) {
+		if (kom_verbose >= 1) fprintf(stderr, "ERROR: out of memory\n");
+		l2b_destroy_uncollated(l2b);
+		return 0;
+	}
 	return l2b;
 }
 

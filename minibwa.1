@@ -419,7 +419,12 @@ or
 .B sr
 presets. Disabled with the
 .B lr
-preset.
+preset. When it is enabled, and always with two or more read files, more than
+two reads in a row with the same name are an error, even with
+.BR -P ,
+.B --hic
+or
+.BR --chain-only .
 .TP
 .B -I \fIINT1\fR[,\fIINT2\fR[,\fIINT3\fR[,\fIINT4\fR]]]
 Mean, standard deviation, max and min of the expected insert size distribution [inferred].

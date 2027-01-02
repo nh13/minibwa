@@ -1,5 +1,7 @@
-# Fork PR #98. The records are the same as stock's; the exit status and messages on errors are not.
-output = "identical"
-summary = "map and mem exit 1 instead of 0 when a read or write fails, and a bad read path no longer overwrites the -o file"
+# Fork PR #98. Except under the condition, the records are the same as stock's; the exit status and messages on errors are not.
+output = "conditional"
+condition = "more than two reads in a row have the same name, with pairing on or with two or more read files; stock normally aborts, but can map them if a batch ends inside the run"
+negative = "align the chrM fixture (at most two reads in a row with the same name); SAM must be byte-identical to stock"
+summary = "map and mem exit 1 instead of 0 when a read or write fails, and a bad read path no longer overwrites the -o file; with pairing on or with two or more read files, more than two reads in a row with the same name are an error, not an abort"
 tests = ["test/map-exit/test-*.sh"]
 upstream = { status = "unsubmitted" }

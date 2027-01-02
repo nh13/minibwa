@@ -417,7 +417,7 @@ int mb_regime_discover(const char *prefix, int is_meth, int b2_available, mb_reg
 					/* Fully validate the sidecar before registering it. mb_regime_pick()
 					 * may prefer a sparser sidecar (higher speed_rank) over the bundled
 					 * regime; a malformed one registered here would then be selected only
-					 * to fail at mb_bwt_load_sa(), which aborts with no fallback. Mirror
+					 * to fail at mb_bwt_load_sa(), which ends map with no fallback. Mirror
 					 * the loader's own checks -- the MB_SA_MAGIC header, the SA count
 					 * expected from seq_len, and a complete on-disk payload -- so a corrupt
 					 * sidecar is skipped at discovery instead. The reference fingerprint is

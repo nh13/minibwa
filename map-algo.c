@@ -28,11 +28,27 @@ KRADIX_SORT_INIT(mb64, uint64_t, key_64, 8)
  * Index loading *
  *****************/
 
+// A BWT without sequence holds nothing but $, and a rank lookup would read far outside
+// it. The .l2b beside it can still have sequence, if the two are from different builds.
+static int mb_idx_bwt_check(const char *prefix, const mb_bwt_t *bwt, int32_t is_meth)
+{
+	if (bwt->seq_len > 0) return 1;
+	if (kom_verbose >= 1)
+		fprintf(stderr, "[ERROR] the %sBWT in index '%s' is empty; rebuild the index\n", is_meth? "--meth " : "", prefix);
+	return 0;
+}
+
 // The coordinate sorts use 5-byte keys (see mb_idx_len_ok() in mbpriv.h). The
 // index builders reject longer references, but an index built elsewhere (e.g. by
 // a stock minibwa) has not been through that check, so the loaders apply it too.
+// They also refuse a reference without sequence, which the builders accept.
 static int mb_idx_len_check(const char *prefix, const l2b_t *l2b, int32_t is_meth)
 {
+	if (l2b->tot_len == 0) {
+		if (kom_verbose >= 1)
+			fprintf(stderr, "[ERROR] the reference in index '%s' has no sequence\n", prefix);
+		return 0;
+	}
 	if (mb_idx_len_ok(l2b->tot_len, is_meth)) return 1;
 	if (kom_verbose >= 1)
 		fprintf(stderr, "[ERROR] the reference in index '%s' is %llu bp long; minibwa maps at most %llu bp%s\n",
@@ -62,6 +78,11 @@ mb_idx_t *mb_idx_load(const char *prefix, int32_t is_meth)
 		l2b_destroy(l2b);
 		goto end_idx_load;
 	}
+	if (!mb_idx_bwt_check(prefix, bwt, is_meth)) {
+		mb_bwt_destroy(bwt);
+		l2b_destroy(l2b);
+		goto end_idx_load;
+	}
 	mb_bwt_cache(bwt, 10); // TODO: don't hard code this
 	idx = kom_calloc(mb_idx_t, 1);
 	idx->is_meth = !!is_meth, idx->l2b = l2b, idx->bwt = bwt;
@@ -88,6 +109,11 @@ mb_idx_t *mb_idx_load_mmap(const char *prefix, int32_t is_meth, int preload)
 	else strcat(strcpy(buf, prefix), ".mbw");
 	bwt = mb_bwt_load_mmap(buf, preload);
 	if (bwt == 0) {
+		l2b_destroy(l2b);
+		goto end_idx_load_mmap;
+	}
+	if (!mb_idx_bwt_check(prefix, bwt, is_meth)) {
+		mb_bwt_destroy(bwt);
 		l2b_destroy(l2b);
 		goto end_idx_load_mmap;
 	}
@@ -148,7 +174,7 @@ static mb_idx_t *mb_idx_load_b2(const char *prefix, int32_t is_meth)
 	free(fn_l2b);
 	/* The cp_occ positions are resolved against l2b, so a stale bwa-mem3 index
 	 * at this prefix would silently leave every read unmapped; refuse it. */
-	if (mb_b2_check_ref(prefix, l2b, /*check_bases=*/!l2b_from_pac) != 0 || mb_b2_probe_ref(b2, l2b, prefix) != 0) { l2b_destroy(l2b); mb_b2_destroy(b2); return 0; }
+	if (!mb_idx_len_check(prefix, l2b, is_meth) || mb_b2_check_ref(prefix, l2b, /*check_bases=*/!l2b_from_pac) != 0 || mb_b2_probe_ref(b2, l2b, prefix) != 0) { l2b_destroy(l2b); mb_b2_destroy(b2); return 0; }
 	idx = kom_calloc(mb_idx_t, 1);
 	if (!idx) {
 		fprintf(stderr, "[ERROR] out of memory loading the cp_occ index\n");
@@ -204,6 +230,7 @@ mb_idx_t *mb_idx_load_regime(const char *prefix, const mb_regime_t *rg, int use_
 	}
 	free(buf);
 	if (!bwt) { l2b_destroy(l2b); return 0; }
+	if (!mb_idx_bwt_check(prefix, bwt, rg->is_meth)) { mb_bwt_destroy(bwt); l2b_destroy(l2b); return 0; }
 	mb_bwt_cache(bwt, 10); // TODO: don't hard code this
 	idx = kom_calloc(mb_idx_t, 1);
 	idx->l2b = l2b; idx->bwt = bwt; idx->is_meth = rg->is_meth; /* preserve meth selection */

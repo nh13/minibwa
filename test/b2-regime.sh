@@ -77,13 +77,17 @@ awk 'NR==1{print; next} {s=s $0} END{print substr(s,5001) substr(s,1,5000)}' "$W
 awk 'BEGIN{print ">decoy"; x=7; for(i=0;i<3000;i++){x=(1103515245*x+12345)%2147483648; printf "%s", substr("ACGT",(x%4)+1,1)} print ""} {print}' "$WORK/chrM.fa" > "$WORK/decoy.fa"
 for kind in rot decoy; do
 	both_index "$WORK/chrM.fa" "$WORK/$kind.fa" "$WORK/$kind"
-	# the loader refuses through an assertion (SIGABRT); the subshell keeps the shell's "Abort trap" note quiet
-	# ("; exit $?" stops the shell from exec'ing minibwa in place of the subshell, which would leak the note)
-	if ( "$MINIBWA" map -a -x sr --index-regime sa8-b2 "$WORK/$kind" "$R1" "$R2" > "$WORK/$kind.sam" 2> "$WORK/$kind.err"; exit $? ) 2>/dev/null; then
-		fail "(e) $kind: map succeeded on a mismatched bwa-mem3 index ($(records "$WORK/$kind.sam") records)"
-	fi
+	rc=0; "$MINIBWA" map -a -x sr --index-regime sa8-b2 "$WORK/$kind" "$R1" "$R2" > "$WORK/$kind.sam" 2> "$WORK/$kind.err" || rc=$?
+	[ "$rc" -eq 1 ] || fail "(e) $kind: map exited $rc on a mismatched bwa-mem3 index, expected 1 ($(records "$WORK/$kind.sam") records)"
 	grep -q 'does not match\|different references' "$WORK/$kind.err" || fail "(e) $kind: expected a mismatch error, got: $(cat "$WORK/$kind.err")"
 done
+
+echo "# (e2) a .l2b without sequence beside a real bwa-mem3 index is refused"
+: > "$WORK/empty.fa"
+both_index "$WORK/empty.fa" "$WORK/chrM.fa" "$WORK/mix"
+rc=0; "$MINIBWA" map -a -x sr --index-regime sa8-b2 "$WORK/mix" "$R1" "$R2" > "$WORK/mix.sam" 2> "$WORK/mix.err" || rc=$?
+[ "$rc" -eq 1 ] || fail "(e2) map exited $rc, expected 1"
+grep -q 'has no sequence' "$WORK/mix.err" || fail "(e2) expected the error to say that there is no sequence, got: $(cat "$WORK/mix.err")"
 
 echo "# (f) a malformed .bwt.2bit.64 is not offered as a regime"
 for kind in trunc badtag; do

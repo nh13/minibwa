@@ -301,7 +301,10 @@ int fr_fastq_next(fr_fastq_t *p, fr_fastq_rec_t *rec)
             if (r == 1 || r == -2) p->beg = new_beg;
             return r;
         }
-        if (fr_refill(p) < 0) return -2;         /* decode error: stop the batch */
+        if (fr_refill(p) < 0) {                  /* decode error: stop the batch */
+            rec->name = NULL; rec->name_l = 0;
+            return -2;
+        }
         /* on EOF, scan_record will now resolve (no more underruns possible). */
     }
 }

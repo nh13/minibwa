@@ -146,6 +146,10 @@ struct mb_bseq_file_s {
 	mb_gz_t *fp;
 	fr_fastq_t *parser;
 	mb_bseq1_t s;
+	// for mb_bseq_read_frag() only
+	int64_t n_rec;   // records read
+	int8_t is_done;  // set in the first file: don't read from any of them again
+	char *malformed; // file name and message, if there was a malformed record
 };
 
 mb_bseq_file_t *mb_bseq_open(const char *fn)
@@ -164,12 +168,13 @@ void mb_bseq_close(mb_bseq_file_t *fp)
 	fr_fastq_destroy(fp->parser);
 	mb_gz_close(fp->fp);
 	free(fp->s.name); free(fp->s.seq); free(fp->s.qual); free(fp->s.comment);
+	free(fp->malformed);
 	free(fp);
 }
 
 const char *mb_bseq_error(mb_bseq_file_t *fp)
 {
-	return fp->fp->err;
+	return fp->malformed? fp->malformed : fp->fp->err; // reading ended at a malformed record, so that comes first
 }
 
 /* Length-aware dup: malloc len+1 and NUL-terminate (fr_fastq slices are not
@@ -252,6 +257,25 @@ mb_bseq1_t *mb_bseq_read(mb_bseq_file_t *fp, int64_t chunk_size, int with_qual, 
 	return a.a;
 }
 
+/* Keep an error for the record that fr_fastq_next() has just failed to parse,
+ * unless the cause is an error of the byte source: then the record could not be
+ * read, or it is cut short by the end of a truncated file. If the gzip data is
+ * already known to be damaged, say so too, as that may be why the record is
+ * malformed. */
+static void mb_bseq_set_malformed(mb_bseq_file_t *fp, const fr_fastq_rec_t *r)
+{
+	kstring_t s = {0,0,0};
+	char *name;
+	if (r->name == 0 || (fr_fastq_eof(fp->parser) && mb_bseq_error(fp))) return;
+	name = fr_dup(r->name, r->name_l);
+	kom_sprintf_lite(&s, "%s: malformed record %ld", fp->fp->fn, (long)fp->n_rec + 1);
+	if (*name) kom_sprintf_lite(&s, ", '%s'", name);
+	free(name);
+	kom_sprintf_lite(&s, ": quality is missing or not as long as the sequence");
+	if (fp->fp->is_bad) kom_sprintf_lite(&s, " (the file is also damaged: %s)", fp->fp->err + strlen(fp->fp->fn) + 2); // +2: skip "<fn>: "
+	fp->malformed = s.s;
+}
+
 mb_bseq1_t *mb_bseq_read_frag(int n_fp, mb_bseq_file_t **fp, int64_t chunk_size, int with_qual, int with_comment, int *n_)
 {
 	int i;
@@ -259,19 +283,27 @@ mb_bseq1_t *mb_bseq_read_frag(int n_fp, mb_bseq_file_t **fp, int64_t chunk_size,
 	fr_fastq_rec_t *rec;
 	kvec_t(mb_bseq1_t) a = {0,0,0};
 	*n_ = 0;
-	if (n_fp < 1) return 0;
+	if (n_fp < 1 || fp[0]->is_done) return 0;
 	/* One record slot per file: each file has its own parser, so the slices
 	 * stay valid across the per-file reads until we copy them out below. */
 	rec = (fr_fastq_rec_t*)calloc(n_fp, sizeof(fr_fastq_rec_t));
 	while (1) {
-		int n_read = 0;
-		for (i = 0; i < n_fp; ++i)
-			if (fr_fastq_next(fp[i]->parser, &rec[i]) == 1)
-				++n_read;
+		int n_read = 0, n_err = 0;
+		for (i = 0; i < n_fp; ++i) {
+			int ret = fr_fastq_next(fp[i]->parser, &rec[i]);
+			if (ret == 1) {
+				++n_read, ++fp[i]->n_rec;
+				continue;
+			}
+			if (ret == -2) mb_bseq_set_malformed(fp[i], &rec[i]);
+			if (mb_bseq_error(fp[i])) ++n_err;
+		}
 		if (n_read < n_fp) {
-			if (n_read > 0)
+			/* Don't read on: after a malformed record, the files may be out of step. */
+			fp[0]->is_done = 1;
+			if (n_read > 0 && n_err == 0) // the caller reports errors
 				fprintf(stderr, "[W::%s]\033[1;31m query files have different number of records; extra records skipped.\033[0m\n", __func__);
-			break; // some file reaches the end
+			break; // some file reaches the end or has an error
 		}
 		if (a.m == 0) kv_resize(mb_bseq1_t, a, 256);
 		for (i = 0; i < n_fp; ++i) {
